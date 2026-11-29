@@ -943,6 +943,8 @@ def verify_claude(run, meta, cwd):
     verification = blank_verification()
     verification.update(tools_ok=False, sandbox_evidence="transcript-tools", attestation_evidence="transcript")
     data = json.loads(read_bytes(run / "events.jsonl"))
+    if isinstance(data, list):  # `verbose: true` makes --output-format json print every event
+        data = next((e for e in reversed(data) if isinstance(e, dict) and e.get("type") == "result"), {})
     transcript = None
     if data.get("is_error") is not False:
         verification["issues"].append("Claude is_error is not false")

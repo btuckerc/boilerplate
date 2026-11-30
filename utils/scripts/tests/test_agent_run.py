@@ -2641,6 +2641,7 @@ def test_local_ask_is_read_only_on_a_local_slot(tmp_path, environment, monkeypat
         assert "read-only consult" in prompt and "checks_run list" not in prompt
         overlay = runner.read_bytes(Path(command[command.index("--config") + 1])).decode()
         assert "fetch:\n  enabled: false\n" in overlay  # no URL reads over the shared network
+        assert "mcp:\n  enableProjectConfig: false\n" in overlay and "tools:\n  xdev: false\n" in overlay
         raise ValueError("inspected command")
     monkeypatch.setattr(runner, "execute", inspect)
     evidence = tmp_path / "evidence"
@@ -2976,7 +2977,9 @@ def test_verify_local_keeps_a_final_array_for_the_schema_to_judge(tmp_path):
                                       "content": [{"type": "toolCall", "name": "edit"}]}}, "prohibited tool in events: edit"),
     ({"type": "tool_execution_update", "toolCallId": "t", "toolName": "bash"}, "prohibited tool in events: bash"),
     ({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_end", "toolCall": {"type": "toolCall", "name": "write"}}},
-     "prohibited tool in events: write")])
+     "prohibited tool in events: write"),
+    ({"type": "agent_end", "messages": [{"role": "assistant", "provider": "vllm", "model": "other", "content": []}]},
+     "local events model mismatch")])
 def test_verify_local_checks_every_event_shape(tmp_path, event, issue):
     verification = _local_reply(tmp_path, '{"score": 9}', extra_events=[event])
     assert issue in verification["issues"]
@@ -2997,3 +3000,19 @@ def test_show_never_reemits_non_strict_json(environment):
     shown = invoke(environment, "show", meta["run"], "--json")
     assert "not strict JSON" in shown.stderr
     assert json.loads(shown.stdout, parse_constant=lambda c: pytest.fail(c))["result"] is None
+
+
+def test_real_local_sandbox_cannot_run_ssh_clients(host_tmp, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap") or not shutil.which("ssh"):
+        pytest.skip("bwrap or ssh unavailable")
+    home = host_tmp / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    export = host_tmp / "export"
+    export.mkdir()
+    run = host_tmp / "run"
+    run.mkdir()
+    command = runner.local_sandbox(None, run, export)
+    child = subprocess.run(command + ["ssh", "-V"], capture_output=True, text=True)
+    assert child.returncode != 0

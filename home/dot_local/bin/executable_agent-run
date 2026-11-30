@@ -274,6 +274,12 @@ def local_sandbox(worktree, run, repo, readable=()):
                 path = Path(git(tree, "rev-parse", "--path-format=absolute", option).decode().strip()).resolve()
                 command += ["--ro-bind", str(path), str(path)]
         command += ["--ro-bind", str(worktree / ".git"), str(worktree / ".git")]
+    # read reaches ssh:// paths by starting OpenSSH clients; make them unexecutable.
+    clients = {(Path(folder) / name).resolve() for name in ("ssh", "scp", "sftp", "sshfs")
+               for folder in [*os.environ.get("PATH", "").split(os.pathsep), "/usr/bin", "/bin"]
+               if folder and (Path(folder) / name).is_file()}
+    for client in sorted(clients):
+        command += ["--ro-bind", "/dev/null", str(client)]
     # /var/run is normally a symlink to /run; mask it independently otherwise.
     if Path("/var/run").resolve() != Path("/run"):
         command += ["--tmpfs", "/var/run"]
@@ -1074,20 +1080,26 @@ def _finite_float(text):
 strict_json = json.JSONDecoder(parse_constant=_no_constant, parse_float=_finite_float)
 
 
-def event_tool_names(value, depth=0):
-    """Tool names anywhere in an OMP event: toolCall/tool_use parts and toolName fields."""
+def event_parts(value, depth=0):
+    """Every object anywhere in an OMP event (bounded depth)."""
     if depth > 64:
-        yield "<nested too deep>"
+        yield {"type": "toolCall", "name": "<nested too deep>"}
     elif isinstance(value, dict):
-        if value.get("type") in {"tool_use", "toolCall"}:
-            yield value.get("name")
-        if "toolName" in value:
-            yield value["toolName"]
+        yield value
         for item in value.values():
-            yield from event_tool_names(item, depth + 1)
+            yield from event_parts(item, depth + 1)
     elif isinstance(value, list):
         for item in value:
-            yield from event_tool_names(item, depth + 1)
+            yield from event_parts(item, depth + 1)
+
+
+def event_tool_names(value):
+    """Tool names anywhere in an OMP event: toolCall/tool_use parts and toolName fields."""
+    for part in event_parts(value):
+        if part.get("type") in {"tool_use", "toolCall"}:
+            yield part.get("name")
+        if "toolName" in part:
+            yield part["toolName"]
 
 
 def verify_local(run, meta):
@@ -1120,11 +1132,13 @@ def verify_local(run, meta):
         if record.get("type") == "session" and isinstance(record.get("id"), str):
             sessions.add(record["id"])
         message = record.get("message")
-        if isinstance(message, dict) and message.get("role") == "assistant":
-            if record.get("type") == "message_end":
-                messages.append(message)
-            if ("model" in message or record.get("type") == "message_end") and (
-                    message.get("model") != meta["model"] or message.get("provider") != "vllm"):
+        if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
+            messages.append(message)
+            if message.get("model") != meta["model"] or message.get("provider") != "vllm":
+                flag("local events model mismatch")
+        for part in event_parts(record):  # assistant messages nested anywhere (agent_end.messages, ...)
+            if part.get("role") == "assistant" and "model" in part and (
+                    part.get("model") != meta["model"] or part.get("provider") != "vllm"):
                 flag("local events model mismatch")
         for name in event_tool_names(record):
             if name not in allowed:
@@ -1653,7 +1667,10 @@ def launch_locked(args, root, slot, runs):
             # reads, and expose only basic coding tools. No fallback, hooks or cloud selector.
             overlay = run / "local.yml"
             # fetch: read would otherwise fetch URLs over the shared host network.
+            # mcp/xdev: a repository's MCP config would otherwise start its servers and
+            # mount their tools (plus a write transport) as xd:// devices behind --tools.
             atomic_bytes(overlay, ("retry:\n  modelFallback: false\n  enabled: false\nfetch:\n  enabled: false\n"
+                                   "mcp:\n  enableProjectConfig: false\ntools:\n  xdev: false\n"
                                    "modelRoles:\n" +
                                   "".join(f"  {role}: vllm/{meta['model']}:medium\n" for role in
                                           ("default", "slow", "plan", "vision", "task", "commit", "smol", "tiny"))).encode())

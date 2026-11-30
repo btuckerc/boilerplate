@@ -399,8 +399,9 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
             command += ["--symlink", os.readlink(path), str(path)]
         elif path.is_dir():
             command += ["--ro-bind", str(path), str(path)]
-    command += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--symlink", "../run", "/var/run",
-                "--tmpfs", str((Path.home() / ".cache").resolve())]  # private, empty cache (before the binds below)
+    command += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--symlink", "../run", "/var/run"]
+    cache = (Path.home() / ".cache").resolve()
+    cache.mkdir(parents=True, exist_ok=True)  # the mount point must exist if an ancestor is bound read-only
     search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
     runtimes = {Path(sys.base_prefix).resolve()}  # the launcher's Python
     for name in ("omp-local", "omp"):
@@ -409,9 +410,9 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
             runtimes.add(Path(found).resolve() if name == "omp-local" else Path(found).resolve().parent)
             if name == "omp-local":
                 runtimes.add(Path(found).absolute())
-    for path in sorted(runtimes):
-        if not any(path.is_relative_to(Path("/") / name) for name in ("usr", "etc", "opt")):
-            command += ["--ro-bind", str(path), str(path)]
+    runtime_binds = [arg for path in sorted(runtimes)
+                     if not any(path.is_relative_to(Path("/") / name) for name in ("usr", "etc", "opt"))
+                     for arg in ("--ro-bind", str(path), str(path))]
     resolver = Path(os.path.realpath("/etc/resolv.conf"))
     if resolver.is_relative_to(Path("/run")) and resolver.is_file():
         # Restore DNS configuration only, never host runtime sockets/directories.
@@ -425,17 +426,27 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
                              "/tmp, /run, /proc or /dev")
         overlays.append(path.resolve())
     later = []
-    for path in dict.fromkeys(Path(str(p)).resolve() for p in
-                              ([*readable, repo] if worktree is None else readable)):
+    inputs = list(dict.fromkeys(Path(str(p)).expanduser().absolute() for p in
+                                ([*readable, repo] if worktree is None else readable)))
+    sources = [p.resolve() for p in inputs]
+    for given in inputs:
+        path = given.resolve()
         if covers_private_root(path):
             raise ValueError(f"readable path {path} is or reaches into the sandbox's private /tmp, /run, "
                              "/proc or /dev; copy the evidence elsewhere (e.g. ~/.local/state)")
-        # An ancestor of an overlay goes first so the overlay stays writable;
-        # anything else is bound after the overlays so it stays read-only.
-        if any(o.is_relative_to(path) for o in overlays):
-            command += ["--ro-bind", str(path), str(path)]
+        # Bound at its target and, for a symlinked path, at the name it was given too, unless
+        # that name lies inside another bound input (where the link itself already resolves).
+        aliased = ".." not in given.parts and not any(given.is_relative_to(other) for other in sources)
+        binds = [arg for dest in dict.fromkeys([path, *([given] if aliased else [])])
+                 for arg in ("--ro-bind", str(path), str(dest))]
+        # An ancestor of an overlay or of the cache goes first, so the overlay stays writable
+        # and the cache private; anything else is bound after the overlays so it stays read-only.
+        if any(o.is_relative_to(path) for o in [*overlays, cache]):
+            command += binds
         else:
-            later += ["--ro-bind", str(path), str(path)]
+            later += binds
+    # A private, empty cache, then the runtimes (which may live under it), then the overlays.
+    command += ["--tmpfs", str(cache), *runtime_binds]
     for path in overlays:
         command += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
     command += later
@@ -1749,14 +1760,16 @@ def prepare(args, root):
         refuse_temporary_repo(repo)
         args.worker_path = refuse_overlapping_layout(repo, root, args.worktree_root, args.run_id)
     if args.lane == "ask" and getattr(args, "model", None) == "local":  # before a slot or run directory
-        brief = Path(args.brief).expanduser()
-        # The seat reads by the given names: walking each (the brief file too, so its directory,
-        # every link hop and its target) must never visit a private root.
-        for path in (args.repo or os.getcwd(), *getattr(args, "add_dir", []), brief):
+        # The seat reads by the given names: walking each, through every link hop, must never
+        # enter a private root. The brief is inlined; nothing beside it is bound.
+        for path in (args.repo or os.getcwd(), *getattr(args, "add_dir", [])):
             if reaches_private_root(path):
                 raise ValueError(f"local consult path {path} is or reaches into the sandbox's private /tmp, /run, "
-                                 "/proc or /dev; keep the brief, repo and evidence elsewhere (e.g. ~/.local/state)")
+                                 "/proc or /dev; keep the repo and evidence elsewhere (e.g. ~/.local/state)")
     if args.lane == "local":  # before any worktree exists; local_sandbox checks the same binds again
+        if reaches_private_root(args.repo or os.getcwd()):
+            raise ValueError(f"local worker repo {args.repo or os.getcwd()} is or reaches into the sandbox's private "
+                             "/tmp, /run, /proc or /dev")
         for option in ("--show-toplevel", "--git-common-dir", "--absolute-git-dir"):
             path = Path(git(repo, "rev-parse", "--path-format=absolute", option).decode().strip()).resolve()
             if covers_private_root(path):
@@ -1925,8 +1938,6 @@ def launch_locked(args, root, slot, runs):
                        "--session-dir", str(child / "sessions"), "--max-time", str(args.timeout),
                        "@" + str(run / "prompt.md")]
             readable = [] if lane == "local" else [*getattr(args, "add_dir", [])]
-            if lane == "ask":  # the brief is inlined; its directory is bound for evidence beside it
-                readable.insert(0, brief_path.parent)
             command = local_sandbox(cwd if lane == "local" else None, run, repo,
                                     [Path(d).expanduser() for d in readable], *LOCAL_ENDPOINT) + command
             meta["sandbox_probe_ok"] = True

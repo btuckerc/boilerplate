@@ -2674,7 +2674,7 @@ def test_local_ask_is_read_only_on_a_local_slot(tmp_path, environment, monkeypat
     _, meta = last_run(environment)
     assert meta["error"] == "inspected command"
     assert slots == [True] and sandboxes[0][0] is None and Path(sandboxes[0][2]) == export.resolve()
-    assert sandboxes[0][3] == [brief.parent, evidence]
+    assert sandboxes[0][3] == [evidence]  # the brief is inlined; its directory is never bound
 
 
 def test_real_local_ask_sandbox_writes_only_child(host_tmp, monkeypatch):
@@ -2947,27 +2947,6 @@ def test_validator_unique_items_is_linear():
     assert time.monotonic() - start < 2
 
 
-def test_local_ask_refuses_a_brief_in_tmp_before_any_run(tmp_path, environment, monkeypatch, capsys):
-    env, _ = environment
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    brief = Path("/tmp") / f"agent-run-brief-{os.getpid()}-{tmp_path.name}.md"
-    brief.write_text("Review.\n")
-    sandboxes = []
-    monkeypatch.setattr(runner, "local_configuration", lambda: "test-local")
-    monkeypatch.setattr(runner, "local_sandbox", lambda *args: sandboxes.append(args) or [])
-    monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
-    monkeypatch.setattr(runner, "execute", lambda *a, **k: (_ for _ in ()).throw(ValueError("inspected")))
-    export = tmp_path / "export"
-    export.mkdir()
-    try:
-        assert runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(brief)]) != 0
-    finally:
-        brief.unlink()
-    assert sandboxes == [] and "private /tmp" in capsys.readouterr().err  # evidence beside it would be hidden
-    assert not list(Path(env["AGENT_RUN_HOME"]).glob("*/meta.json"))
-
-
 def test_local_ask_does_not_bind_a_brief_under_run(tmp_path, monkeypatch):
     assert runner.covers_private_root(Path("/run/user/1000"))
     assert runner.covers_private_root(Path("/tmp")) and runner.covers_private_root(Path("/tmp/x"))
@@ -3180,24 +3159,6 @@ def test_local_configuration_refuses_a_dangling_private_root_profile_link(tmp_pa
         runner.local_configuration()
 
 
-def test_local_ask_refuses_a_symlinked_brief_given_in_tmp(tmp_path, environment, monkeypatch, capsys):
-    env, _ = environment
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    real = tmp_path / "brief.md"
-    real.write_text("Review.\n")
-    link = Path("/tmp") / f"agent-run-brief-link-{os.getpid()}-{tmp_path.name}.md"
-    link.symlink_to(real)
-    export = tmp_path / "export"
-    export.mkdir()
-    try:
-        assert runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(link)]) != 0
-    finally:
-        link.unlink()
-    assert "private /tmp" in capsys.readouterr().err
-    assert not list(Path(env["AGENT_RUN_HOME"]).glob("*/meta.json"))
-
-
 def test_local_ask_refuses_an_add_dir_symlink_given_in_tmp(tmp_path, environment, monkeypatch, capsys):
     env, brief = environment
     for key, value in env.items():
@@ -3283,26 +3244,6 @@ def test_reaches_private_root_follows_links_through_private_directories(tmp_path
         middle.unlink()
 
 
-def test_local_ask_refuses_a_brief_whose_link_chain_visits_run(tmp_path, environment, monkeypatch, capsys):
-    env, _ = environment
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    runtime = Path(f"/run/user/{os.getuid()}")
-    if not os.access(runtime, os.W_OK):
-        pytest.skip("no writable runtime directory")
-    real = tmp_path / "real.md"
-    real.write_text("Review.\n")
-    middle = runtime / f"agent-run-brief-{os.getpid()}-{tmp_path.name}.md"
-    middle.symlink_to(real)
-    brief = tmp_path / "request.md"
-    brief.symlink_to(middle)
-    try:
-        assert runner.main(["ask", "--model", "local", "--repo", str(tmp_path), "--brief", str(brief)]) != 0
-    finally:
-        middle.unlink()
-    assert "private /tmp" in capsys.readouterr().err
-
-
 def test_reaches_private_root_allows_passing_through_the_root(tmp_path):
     assert not runner.reaches_private_root(Path("/var/../") / tmp_path.relative_to("/"))
     assert runner.reaches_private_root("/")  # the final path itself would cover /tmp and /run
@@ -3335,3 +3276,78 @@ def test_real_local_sandbox_shows_nothing_outside_its_inputs(host_tmp, monkeypat
 def test_relay_target_refuses_an_ipv6_zone_id():
     with pytest.raises(RuntimeError, match="IP address"):
         runner.relay_target("http://[fe80::1%25eth0]:8080/v1")
+
+
+def test_local_ask_inlines_a_brief_anywhere_and_never_binds_its_directory(tmp_path, environment, monkeypatch):
+    env, _ = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    brief = Path("/tmp") / f"agent-run-brief-{os.getpid()}-{tmp_path.name}.md"
+    brief.write_text("Review.\n")
+    sandboxes = []
+    monkeypatch.setattr(runner, "local_configuration", lambda: "test-local")
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args: sandboxes.append(args) or [])
+    monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
+    monkeypatch.setattr(runner, "execute", lambda *a, **k: (_ for _ in ()).throw(ValueError("inspected")))
+    export = tmp_path / "export"
+    export.mkdir()
+    try:
+        runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(brief)])
+    finally:
+        brief.unlink()
+    assert sandboxes and sandboxes[0][3] == []
+
+
+def test_real_local_sandbox_symlinked_add_dir_and_home_repo(host_tmp, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = host_tmp / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    (home / ".cache").mkdir()
+    (home / ".cache/host-cache.txt").write_text("host cache\n")
+    monkeypatch.setenv("HOME", str(home))
+    target = host_tmp / "release42"
+    target.mkdir()
+    (target / "report.md").write_text("report\n")
+    link = home / "latest-evidence"
+    link.symlink_to(target)
+    run = host_tmp / "run"
+    run.mkdir()
+    command = runner.local_sandbox(None, run, home, [link])
+    script = ("import os\n"
+              f"print(open({str(link / 'report.md')!r}).read().strip(), os.path.exists({str(home / '.cache/host-cache.txt')!r}))\n")
+    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.split() == ["report", "False"]
+
+
+def test_local_worker_walks_its_repo_path_for_private_roots(repo, environment, capsys):
+    env, brief = environment
+    via_proc = Path("/proc/self/root") / repo.relative_to("/")
+    p = invoke(environment, "local", "--repo", via_proc, "--brief", brief)
+    assert p.returncode != 0 and "private /tmp" in p.stderr, p.stdout + p.stderr
+    assert not list(Path(env["AGENT_RUN_HOME"]).glob("*/meta.json"))
+
+
+def test_real_local_sandbox_symlinked_add_dir_outside_other_inputs(host_tmp, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = host_tmp / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    target = host_tmp / "release42"
+    target.mkdir()
+    (target / "report.md").write_text("report\n")
+    link = home / "latest-evidence"
+    link.symlink_to(target)
+    export = host_tmp / "export"
+    export.mkdir()
+    run = host_tmp / "run"
+    run.mkdir()
+    command = runner.local_sandbox(None, run, export, [link])
+    script = f"print(open({str(link / 'report.md')!r}).read().strip())\n"
+    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip() == "report"

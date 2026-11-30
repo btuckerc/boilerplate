@@ -1158,7 +1158,7 @@ def verify_local(run, meta):
     text = "\n".join(p.get("text", "") for p in final.get("content", []) if p.get("type") == "text").strip()
     # Master's extraction (a whole fence, a raw object, else the last fenced
     # block) plus one case seen in real replies: no fence, prose, then the raw
-    # answer from the first line start where one JSON value runs to the end.
+    # answer: the first line from which the rest of the reply is one JSON value.
     if text.startswith("```") and text.endswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
     elif not text.startswith("{"):
@@ -1166,12 +1166,14 @@ def verify_local(run, meta):
         if fenced:
             text = fenced[-1].strip()
         else:
-            for raw in re.finditer(r"(?m)^[{\[]", text):
+            lines = text.split("\n")
+            for start in range(1, len(lines)):
+                rest = "\n".join(lines[start:])
                 try:
-                    strict_json.decode(text[raw.start():])
+                    strict_json.decode(rest)
                 except ValueError:
                     continue
-                text = text[raw.start():]
+                text = rest
                 break
     atomic_json(run / "result.json", strict_json.decode(text))
     return verification

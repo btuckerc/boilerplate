@@ -148,11 +148,14 @@ def read_seat(home: Path, slug: str, seat: str) -> dict:
         match = pattern.search(path.name)
         if match and path.is_dir():
             receipt = _receipt(path)
-            if seat in HARNESS and receipt["harness"] != HARNESS[seat]:
-                raise ReceiptError(f"{path.name}: a {seat} seat run must use the {HARNESS[seat]} harness, "
-                                   f"not {receipt['harness']}")
-            if seat != "local" and seat not in receipt["model"].lower():
-                raise ReceiptError(f"{path.name}: a {seat} seat run served {receipt['model']}")
+            problem = (f"must use the {HARNESS[seat]} harness, not {receipt['harness']}"
+                       if seat in HARNESS and receipt["harness"] != HARNESS[seat] else
+                       f"served {receipt['model']}" if seat != "local" and seat not in receipt["model"].lower()
+                       else None)
+            if problem and receipt["score"] is not None:
+                raise ReceiptError(f"{path.name}: a {seat} seat run {problem}")
+            if problem:
+                continue  # an unverified launch of another seat or model is not this seat's run
             grouped[int(match["round"])].append((receipt, bool(match["bounce"])))
     if not grouped:
         if seat == "neon":

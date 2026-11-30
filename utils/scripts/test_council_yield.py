@@ -326,3 +326,13 @@ def test_neon_credit_requires_a_neon_receipt(receipts, capsys):
     create("2026-11-08-demo-neon-r1", model="gpt-6.2-sol")
     assert module.main(["add", "2026-11-08-demo", "5", "neon=1/0/0", "--dry-run"]) == 1
     assert "a neon seat run served" in capsys.readouterr().err
+
+
+def test_failed_launch_of_another_model_does_not_block_the_verified_retry(receipts, capsys):
+    _, create = receipts
+    create("2026-11-08-demo-sol-r1", model="gpt-6.2-astra", effort="high", score=None, state="timeout")
+    create("2026-11-08-demo-sol-r1", model="gpt-6.2-sol", score=8.2)
+    create("2026-11-08-demo-fable-r1", harness="claude", cost=0.1)
+    assert module.main(["add", "2026-11-08-demo", "0", "sol=0/0/0", "fable=0/0/0", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "8.2" in out and "gpt-6.2-sol:xhigh" in out and "astra" not in out

@@ -2773,10 +2773,16 @@ def test_verify_local_rejects_prohibited_tool_seen_only_in_events(tmp_path):
     ('Draft:\n```json\n{"score": 9}\n```\nFinal:\n```json\n{"score": 6}\n```', 6),
     ('See [1] and {braces}.\n{"score": 6}', 6),
     ('Checked:\n{braces in prose}\n{"score": 6, "nested": {"a": 1}}\n', 6),
-    ('Answer:\n[\n{"score": 9}\n{"score": 6}', 6)])
+    ('Answer:\n[\n{"score": 9}\n{"score": 6}', 6),
+    ('Result follows.\n  {"score": 6}', 6)])
 def test_verify_local_extraction_is_master_plus_prose_then_raw(tmp_path, text, score):
     _local_reply(tmp_path, text)
     assert json.loads((tmp_path / "result.json").read_text())["score"] == score
+
+
+def test_verify_local_accepts_a_scalar_answer_after_prose(tmp_path):
+    _local_reply(tmp_path, "Result follows.\n42")
+    assert json.loads((tmp_path / "result.json").read_text()) == 42
 
 
 @pytest.mark.parametrize("text", [

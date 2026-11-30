@@ -36,8 +36,9 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
 - Availability: Local needs Linux bwrap and the nous endpoint (on a GPU lease
   the endpoint answers 503 and the seat is skipped). It runs with
   `--timeout 900 --wait 0` (trial settings) so it never holds a round: exit 75
-  (local slots busy) or a timeout is a skip. Diffs of 500+ lines have timed
-  out. A Local skip, for any reason here or below, is reported under seat
+  (local slots busy) or a timeout is a skip. Without a tool-call budget it
+  timed out on every 500+ line diff; with one it finished a 1,359-line diff in
+  10 minutes. A Local skip, for any reason here or below, is reported under seat
   availability but does not by itself make the council incomplete. Neon sits only when `agy`
   directs, via Antigravity's built-in `research` subagent (`Model: "inherit"`,
   read-only sandbox, no network, fresh conversation per round); never launch or
@@ -122,7 +123,10 @@ agent-run ask --model <seat> --name <run>-<seat>-rN --repo <run>/tree-rN \
   --add-dir <run> --schema <run>/schema.json --brief <run>/brief-<seat>-rN.md --timeout 1800
 ```
 
-For Local, use `--timeout 900 --wait 0` instead (see Availability).
+For Local, use `--timeout 900 --wait 0` instead (see Availability), and end its
+brief with: `Budget: answer within 12 tool calls. Read the diff first and open
+other files only to confirm a specific suspicion; a partial review with
+concrete findings beats no answer.`
 
 For round 0 (design question), use `--name <run>-<seat>-design` and
 `--schema <run>/schema-r0.json` (containing the round-0 schema above), passing

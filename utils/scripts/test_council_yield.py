@@ -81,8 +81,8 @@ def test_claude_costs_sum_bounces_codex_cost_stays_unknown(receipts, capsys):
     assert [row["cost_usd"] for row in rows()] == ["", "0.15"]
     assert module.main(["summary"]) == 0
     output = capsys.readouterr().out
-    assert "| sol | gpt-6.1-sol | 1 | 1 | 1 | 0 | 0.0 | 0.00 | 1 | - |" in output
-    assert "| fable | claude-fable-5-5 | 1 | 0 | 1 | 0 | 0.0 | 0.15 | 0 | 0.15 |" in output
+    assert "| sol | gpt-6.1-sol | 1 | 1 | 1 | 0 | 0.00 | 1 | - |" in output
+    assert "| fable | claude-fable-5-5 | 1 | 0 | 1 | 0 | 0.15 | 0 | 0.15 |" in output
 
 
 def test_missing_claude_cost_does_not_abort_and_dry_run_writes_nothing(receipts, capsys):
@@ -147,7 +147,7 @@ def test_summary_sorts_dates_and_keeps_current_model_semantics(receipts, capsys)
             writer.writerow(dict(date=date, slug=date, seat="Sol", model=model, lines="0", rounds="1",
                                  alone=alone, shared=shared, declined=declined, cost_usd=cost, active_s="30"))
     assert module.main(["summary", "--last", "1"]) == 0
-    assert "| sol | gpt-6.1-sol | 2 | 0 | 4 | 33 | 0.0 | 0.60 | 0 | 0.15 |" in capsys.readouterr().out
+    assert "| sol | gpt-6.1-sol | 2 | 0 | 4 | 33 | 0.60 | 0 | 0.15 |" in capsys.readouterr().out
 
 
 def test_unknown_old_cost_disables_per_verified_even_with_known_recent_cost(receipts, capsys):
@@ -159,7 +159,7 @@ def test_unknown_old_cost_disables_per_verified_even_with_known_recent_cost(rece
         out.write("2026-11-08\tnew\tsol\tgpt-6.1-sol:xhigh\t0\t1\t1\t0\t0\t0.25\t30\n")
     capsys.readouterr()
     assert module.main(["summary", "--last", "1"]) == 0
-    assert "| sol | gpt-6.1-sol | 2 | 1 | 2 | 0 | 0.0 | 0.25 | 1 | - |" in capsys.readouterr().out
+    assert "| sol | gpt-6.1-sol | 2 | 1 | 2 | 0 | 0.25 | 1 | - |" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("spec", ["architect=1/0/0", "Sol=1/0/0", "sol=wrong", "sol=1/0/0 sol=1/0/0"])
@@ -217,7 +217,7 @@ def test_neon_reads_council_dir_json_and_bounces(receipts, capsys):
                          "lines": "42", "rounds": "2", "alone": "2", "shared": "1", "declined": "0",
                          "cost_usd": "", "active_s": ""}
     assert module.main(["summary"]) == 0
-    assert "| neon | gemini-4-neon | 1 | 2 | 3 | 0 | - | 0.00 | 1 | - |" in capsys.readouterr().out
+    assert "| neon | gemini-4-neon | 1 | 2 | 3 | 0 | 0.00 | 1 | - |" in capsys.readouterr().out
 
 
 def test_neon_prefers_agent_run_receipts_when_present(receipts, capsys):
@@ -258,17 +258,6 @@ def test_failed_local_preflight_keeps_the_scored_model_and_rounds(receipts, caps
     assert (2 in seat["rounds"]) == retry
 
 
-def test_summary_reports_active_hours_for_the_current_model(receipts, capsys):
-    with module.YIELD.open("w", newline="") as out:
-        writer = csv.DictWriter(out, fieldnames=module.HEADER, delimiter="\t")
-        writer.writeheader()
-        for slug in "abcde":
-            writer.writerow(dict(date="2026-11-30", slug=slug, seat="local", model="DaisyRose:medium", lines="0",
-                                 rounds="1", alone=1, shared=0, declined=0, cost_usd="", active_s="720"))
-    assert module.main(["summary"]) == 0
-    assert "| local | DaisyRose | 5 | 5 | 5 | 0 | 1.0 | 0.00 | 5 | - |" in capsys.readouterr().out
-
-
 def test_unverified_bounce_never_displaces_a_verified_score(receipts):
     home, create = receipts
     create("2026-11-08-demo-local-r1", harness="omp", model="DaisyRose", effort="medium", score=8.0)
@@ -277,18 +266,6 @@ def test_unverified_bounce_never_displaces_a_verified_score(receipts):
     seat = module.read_seat(home, "2026-11-08-demo", "local")
     assert seat["model"] == "DaisyRose:medium" and seat["rounds"][1]["score"] == 8.0
     assert 2 not in seat["rounds"]  # a failed run of another model is not this seat's round
-
-
-def test_summary_marks_unmeasured_active_time(receipts, capsys):
-    with module.YIELD.open("w", newline="") as out:
-        writer = csv.DictWriter(out, fieldnames=module.HEADER, delimiter="\t")
-        writer.writeheader()
-        for seat, active in [("neon", ""), ("neon", ""), ("sol", "3600"), ("sol", "")]:
-            writer.writerow(dict(date="2026-11-30", slug=seat + active, seat=seat, model="m:x", lines="0",
-                                 rounds="1", alone=0, shared=0, declined=0, cost_usd="", active_s=active))
-    assert module.main(["summary"]) == 0
-    out = capsys.readouterr().out
-    assert "| neon | m | 2 | 0 | 0 | - | - |" in out and "| sol | m | 2 | 0 | 0 | - | 1.0+? |" in out
 
 
 def test_unreadable_unverified_result_does_not_block_its_verified_bounce(receipts):

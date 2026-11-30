@@ -61,8 +61,8 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   treating it as measured. Neon's Google AI pool is unmeasured: say so.
 - Local is on trial: after five scored councils on the current local model,
   put its `council-yield summary` row (verified findings it alone found,
-  declined rate, active time) to Tucker for keep or drop, with the councils
-  that skipped it and why (`agent-run list` shows each `-local-` run's state).
+  declined rate) to Tucker for keep or drop, with the councils that skipped
+  it and why (`agent-run list` shows each `-local-` run's state).
 
 ## Packet
 

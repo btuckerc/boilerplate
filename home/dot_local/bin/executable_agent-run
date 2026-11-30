@@ -204,10 +204,11 @@ LOCAL_PROFILE_INPUTS = ("RULES.md", "config.yml", "models.yml", "extensions", "s
 
 
 def covers_private_root(path):
-    """True when binding path would replace the sandbox's private /tmp, /run, /proc or /dev."""
+    """True when binding path would replace or reach into the sandbox's private /tmp, /run, /proc or /dev
+    (which also hide host runtime sockets)."""
     path = Path(path)
-    return any(root.is_relative_to(path) for root in map(Path, ("/tmp", "/run", "/proc", "/dev"))) or \
-        any(path.is_relative_to(root) for root in map(Path, ("/run", "/proc", "/dev")))
+    roots = list(map(Path, ("/tmp", "/run", "/proc", "/dev")))
+    return any(root.is_relative_to(path) or path.is_relative_to(root) for root in roots)
 
 
 def local_sandbox(worktree, run, repo, readable=()):
@@ -242,8 +243,8 @@ def local_sandbox(worktree, run, repo, readable=()):
     for path in dict.fromkeys(Path(str(p)).resolve() for p in
                               ([*readable, repo] if worktree is None else readable)):
         if covers_private_root(path):
-            raise ValueError(f"readable path {path} would replace the sandbox's private /tmp, /run, "
-                             "/proc or /dev; pass the evidence directory itself")
+            raise ValueError(f"readable path {path} is or reaches into the sandbox's private /tmp, /run, "
+                             "/proc or /dev; copy the evidence elsewhere (e.g. ~/.local/state)")
         # An ancestor of an overlay goes first so the overlay stays writable;
         # anything else is bound after the overlays so it stays read-only.
         if any(o.is_relative_to(path) for o in overlays):
@@ -1165,7 +1166,7 @@ def verify_local(run, meta):
         fenced = re.findall(r"```(?:json)?\s*\n(.*?)\n```", text, re.S)
         if fenced:
             text = fenced[-1].strip()
-        else:
+        elif "```" not in text:
             lines = text.split("\n")
             for start in range(1, len(lines)):
                 rest = "\n".join(lines[start:])

@@ -1,6 +1,8 @@
 import importlib.machinery
 import importlib.util
 import json
+import shutil
+import tempfile
 import os
 from pathlib import Path
 import re
@@ -33,6 +35,16 @@ quota = load("agent_quota", QUOTA)
 
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
+
+
+@pytest.fixture
+def host_tmp():
+    # Real-sandbox tests need paths outside the sandbox's private /tmp.
+    if runner.covers_private_root(Path("/var/tmp").resolve()):
+        pytest.skip("/var/tmp is under /tmp")
+    path = Path(tempfile.mkdtemp(prefix="agent-run-test-", dir="/var/tmp")).resolve()
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.fixture
@@ -2636,10 +2648,11 @@ def test_local_ask_is_read_only_on_a_local_slot(tmp_path, environment, monkeypat
     _, meta = last_run(environment)
     assert meta["error"] == "inspected command"
     assert slots == [True] and sandboxes[0][0] is None and Path(sandboxes[0][2]) == export.resolve()
-    assert sandboxes[0][3] == [brief.parent, evidence]
+    assert sandboxes[0][3] == [evidence]  # the brief's parent is under /tmp: skipped, the brief is inlined
 
 
-def test_real_local_ask_sandbox_writes_only_child(tmp_path, monkeypatch):
+def test_real_local_ask_sandbox_writes_only_child(host_tmp, monkeypatch):
+    tmp_path = host_tmp
     import shutil
     if not shutil.which("bwrap"):
         pytest.skip("bwrap unavailable")
@@ -2801,7 +2814,8 @@ def test_validator_accepts_large_integers():
     runner.validate({"n": 10 ** 400}, {"anyOf": [{"type": "object"}, {"type": "string"}]})
 
 
-def test_real_local_ask_sandbox_reads_add_dirs_under_tmp_and_keeps_overlays_under_repo(tmp_path, monkeypatch):
+def test_real_local_ask_sandbox_reads_add_dirs_and_keeps_overlays_under_repo(host_tmp, monkeypatch):
+    tmp_path = host_tmp
     import shutil
     if not shutil.which("bwrap"):
         pytest.skip("bwrap unavailable")
@@ -2809,7 +2823,7 @@ def test_real_local_ask_sandbox_reads_add_dirs_under_tmp_and_keeps_overlays_unde
     profile = home / ".omp/profiles/local"
     (profile / "agent").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
-    extra = Path("/tmp") / f"agent-run-test-{os.getpid()}-{tmp_path.name}"
+    extra = tmp_path / "evidence"
     extra.mkdir()
     try:
         (extra / "evidence.txt").write_text("evidence\n")
@@ -2865,7 +2879,8 @@ def test_local_sandbox_refuses_readable_paths_over_private_roots(tmp_path, monke
         runner.local_sandbox(None, tmp_path / "run", export, [Path(readable)])
 
 
-def test_real_local_ask_export_under_cache_stays_read_only(tmp_path, monkeypatch):
+def test_real_local_ask_export_under_cache_stays_read_only(host_tmp, monkeypatch):
+    tmp_path = host_tmp
     import shutil
     if not shutil.which("bwrap"):
         pytest.skip("bwrap unavailable")
@@ -2927,7 +2942,19 @@ def test_local_ask_does_not_bind_a_brief_directly_in_tmp(tmp_path, environment, 
 def test_local_ask_does_not_bind_a_brief_under_run(tmp_path, monkeypatch):
     # A brief's parent under a private root is skipped (the brief is inlined), never refused.
     assert runner.covers_private_root(Path("/run/user/1000"))
-    assert runner.covers_private_root(Path("/tmp")) and not runner.covers_private_root(Path("/tmp/x"))
+    assert runner.covers_private_root(Path("/tmp")) and runner.covers_private_root(Path("/tmp/x"))
+    assert not runner.covers_private_root(Path("/var/tmp/x"))
+
+
+@pytest.mark.parametrize("readable", ["/tmp/review", "/run/user/1000", "/"])
+def test_local_sandbox_refuses_readable_paths_in_or_over_private_roots(tmp_path, monkeypatch, readable):
+    # Private /tmp and /run hide host runtime sockets; a re-bind would expose them.
+    import shutil
+    monkeypatch.setattr(runner.shutil, "which", lambda _: "/fake/bwrap")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "run").mkdir()
+    with pytest.raises(ValueError, match="private /tmp"):
+        runner.local_sandbox(None, tmp_path / "run", tmp_path / "home", [Path(readable)])
 
 
 def test_print_result_tolerates_non_list_blockers(tmp_path, capsys):

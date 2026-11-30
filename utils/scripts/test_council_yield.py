@@ -345,3 +345,16 @@ def test_unverified_run_of_another_local_model_adds_no_time(receipts):
     create("2026-11-08-demo-local-r2", harness="omp", model="Other", effort="medium", score=None, state="timeout", seconds=900)
     seat = module.read_seat(home, "2026-11-08-demo", "local")
     assert seat["model"] == "DaisyRose:medium" and list(seat["rounds"]) == [1] and seat["seconds"] == 60
+
+
+@pytest.mark.parametrize("model_ok", [True, False])
+def test_unscored_time_needs_a_verified_served_model(receipts, model_ok):
+    home, create = receipts
+    create("2026-11-08-demo-local-r1", harness="omp", model="DaisyRose", effort="medium", seconds=60)
+    path = create("2026-11-08-demo-local-r2", harness="omp", model="DaisyRose", effort="medium",
+                  score=None, state="timeout", seconds=900)
+    meta = json.loads((path / "meta.json").read_text())
+    meta["verification"] = {"model_ok": model_ok}
+    (path / "meta.json").write_text(json.dumps(meta))
+    seat = module.read_seat(home, "2026-11-08-demo", "local")
+    assert seat["seconds"] == (960 if model_ok else 60) and (2 in seat["rounds"]) == model_ok

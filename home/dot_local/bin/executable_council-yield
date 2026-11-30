@@ -107,7 +107,8 @@ def _receipt(path: Path) -> dict:
         if score is not None and (not _number(score) or not 0 <= score <= 10):
             raise ValueError("score must be a number from 0 to 10")
         cost = _claude_cost(path / "events.jsonl") if meta["child"]["harness"] == "claude" else None
-        return {"model": f"{model}:{effort}", "score": score, "seconds": seconds,
+        verified = (meta.get("verification") or {}).get("model_ok") is True
+        return {"model": f"{model}:{effort}", "score": score, "seconds": seconds, "model_ok": verified,
                 "cost": cost, "ended": ended, "run": path.name, "harness": meta["child"]["harness"]}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ReceiptError(f"{path.name}: invalid agent-run receipt: {exc}") from exc
@@ -166,9 +167,11 @@ def read_seat(home: Path, slug: str, seat: str) -> dict:
     if len(models) != 1:
         raise ReceiptError(f"{seat}: model/effort changed between runs: {', '.join(sorted(models))}")
     model = models.pop()
-    # Time and rounds count only runs of the scored model; an unverified launch
-    # that served anything else (or failed before naming a model) is not this seat's.
-    grouped = {n: kept for n, runs in grouped.items() if (kept := [(r, b) for r, b in runs if r["model"] == model])}
+    # Time and rounds count only runs of the scored model: scored runs, and unscored
+    # ones whose receipt verified that model was served (metadata names the request).
+    grouped = {n: kept for n, runs in grouped.items()
+               if (kept := [(r, b) for r, b in runs
+                            if r["model"] == model and (r["score"] is not None or r["model_ok"])])}
     rounds = {}
     for number, runs in sorted(grouped.items()):
         # A bounce corrects its original result without creating another round.

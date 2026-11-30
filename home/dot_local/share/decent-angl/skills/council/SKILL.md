@@ -259,7 +259,8 @@ release audit, and nothing here overrides an auditor BLOCK or UNVERIFIED.
 Report rounds, seat availability, fixed and declined findings with reasons,
 dissent, open items, the diff size before and after, and the fixes made
 after the last round, with the checks rerun on the final tree. Remove the
-run's `tree-r*` exports. Then, if any seat or bare run left a receipt, run
+run's `tree-r*` exports. Then, unless every seat was skipped before producing a
+receipt or a saved `neon-rN.json` (and no bare run exists), run
 
 ```
 council-yield add <run> <lines> <seat>=<alone>/<shared>/<declined> ... [<name> ...]

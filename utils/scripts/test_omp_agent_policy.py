@@ -1098,6 +1098,15 @@ class PolicyTests(unittest.TestCase):
         auditor.unlink()
         self.assertIn("MISSING auditor expected user definition; effective none", self.run_checker("--catalog", catalog()).stderr)
 
+    def test_38b_review_command_imports_and_renders(self):
+        script = ("const m = await import(process.argv[1]); const c = m.default();"
+                  " const out = c.execute([], null, 'scope-x'); if (typeof out !== 'string') process.exit(3);"
+                  " process.stdout.write(out);")
+        out = subprocess.run([BUN, "-e", script, str(REVIEW)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        for text in ("scope-x", "`Threat-Model:`", "`Audited-Range: BASE..COMMIT`", "release-audit rule in RULES.md."):
+            self.assertIn(text, out.stdout)
+
     def test_39_live_custom_commands(self):
         cwd, run = self.live_fixture()
         home = self.root / "home-temp"

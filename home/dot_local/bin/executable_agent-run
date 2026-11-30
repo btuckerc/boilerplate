@@ -82,12 +82,19 @@ read-only inspection; name it in missing_evidence (raw test output already
 recorded in the packet satisfies fixture-dependent checks that cannot run in a
 read-only sandbox). Severity matches agent-discover's impact scale: blocker =
 breaks the contract in normal use, or puts security, data, money or live output
-at risk (in normal use or from an attacker); major = plausible in normal use
+at risk (in normal use, or from an untrusted party: one the packet's
+Threat-Model line names, or one you show controls an input it omits); major = plausible in normal use
 with visible harm; minor = needs rare outside conditions the contract does not
 name (narrow races, files locked by other programs, hand-edited input,
 pathological sizes, or documented limits of an advisory heuristic when a
 separate hard boundary enforces the invariant) or is cosmetic. Minor changes
-nothing in the verdict. PASS has no blocker/major findings or missing evidence.
+nothing in the verdict. The user, the director and their own arguments, config,
+paths and environment are trusted, not adversarial: a finding that needs them
+to harm themselves is minor unless it breaks normal use, but a normal or
+documented setup of theirs that gives an untrusted party a way across a boundary
+the contract names is a blocker. Do not re-report minors the packet already
+lists unless you rate them blocker or major. PASS has no blocker/major
+findings or missing evidence.
 Make no edits and spawn nothing. Return only the schema JSON.
 """
 CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high"),
@@ -1490,8 +1497,8 @@ def audit_receipt(result, candidate, digest, run, verification, packet, child_ok
     findings = result.get("findings", [])
     if verdict == "PASS" and (any(f.get("severity") in {"major", "blocker"} for f in findings if isinstance(f, dict)) or result.get("missing_evidence")):
         issues.append("PASS inconsistent with findings or missing evidence")
-    if verdict == "BLOCK" and not findings:
-        issues.append("BLOCK without a finding")
+    if verdict == "BLOCK" and not any(f.get("severity") in {"major", "blocker"} for f in findings if isinstance(f, dict)):
+        issues.append("BLOCK without a blocker or major finding")
     attested = (all(verification.get(k) is True for k in ("model_ok", "effort_ok", "sandbox_ok"))
                 and not verification.get("spawned_subagents") and not verification.get("mcp_calls"))
     accepted = bool(child_ok and attested and not issues and verdict in {"PASS", "BLOCK"})
@@ -1763,7 +1770,7 @@ def print_result(run, meta, result, as_json=False):
 
 
 def audit_candidate(repo, given, packet):
-    """The full commit id for a hex candidate, bound by the packet's one Audited-Range line."""
+    """The full commit id for a hex candidate, bound by the packet's one Audited-Range line (plus one Threat-Model line)."""
     if not re.fullmatch(r"[0-9a-fA-F]{7,40}", given):
         raise ValueError("audit candidate must be a commit id (7-40 hex), not a ref that can move")
     given = given.lower()
@@ -1783,6 +1790,9 @@ def audit_candidate(repo, given, packet):
     ranges = [line for line in lines if line.startswith("Audited-Range: ")]
     if len(ranges) != 1 or not re.fullmatch(r"Audited-Range: [0-9a-f]{40}\.\." + candidate, ranges[0]):
         raise ValueError(f"packet must contain exactly one line Audited-Range: <full base id>..{candidate}")
+    threats = [line[len("Threat-Model:"):].strip() for line in lines if line.startswith("Threat-Model:")]
+    if len(threats) != 1 or not threats[0]:
+        raise ValueError("packet must contain exactly one non-empty line starting Threat-Model: <who is untrusted and which inputs they control>")
     return candidate
 
 

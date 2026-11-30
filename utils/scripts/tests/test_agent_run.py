@@ -353,7 +353,7 @@ def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
     env, _ = environment
     candidate = git(repo, "rev-parse", "HEAD").decode().strip()
     packet = repo.parent / "packet.md"
-    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nContract and synthetic evidence\n")
+    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: the served model is untrusted\nContract and synthetic evidence\n")
     p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
@@ -369,7 +369,7 @@ def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
     assert not (run / "packet.md").stat().st_mode & 0o222
 
 
-@pytest.mark.parametrize("change", ["candidate", "findings", "missing", "packet", "block"])
+@pytest.mark.parametrize("change", ["candidate", "findings", "missing", "packet", "block", "minor-block"])
 def test_audit_fails_closed_on_inconsistency(tmp_path, change):
     candidate = "a" * 40
     packet = tmp_path / "packet"
@@ -384,6 +384,9 @@ def test_audit_fails_closed_on_inconsistency(tmp_path, change):
         result["missing_evidence"] = ["required check"]
     elif change == "packet":
         packet.write_text("changed")
+    elif change == "minor-block":
+        result["verdict"] = "BLOCK"
+        result["findings"] = [{"severity": "minor", "location": "a.py:1", "claim": "nit", "counterexample": "input"}]
     else:
         result["verdict"] = "BLOCK"
     verification = runner.blank_verification()
@@ -770,7 +773,7 @@ def test_abandoned_lock_and_gc(repo, environment, holder):
 def test_gc_prunes_audit_copy(repo, environment):
     _, brief = environment
     candidate = git(repo, "rev-parse", "HEAD").decode().strip()
-    brief.write_text(f"Audited-Range: {candidate}..{candidate}\n")
+    brief.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: the served model is untrusted\n")
     p = invoke(environment, "audit", "--packet", brief, "--repo", repo, "--candidate", candidate)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
@@ -782,7 +785,7 @@ def test_gc_prunes_audit_copy(repo, environment):
 def test_audit_resolves_a_short_candidate_bound_by_the_packet(repo, environment):
     _, brief = environment
     full = git(repo, "rev-parse", "HEAD").decode().strip()
-    brief.write_text(f"Audited-Range: {full}..{full}\n")
+    brief.write_text(f"Audited-Range: {full}..{full}\nThreat-Model:   the served model is untrusted  \n")  # padding is fine
     short = full[:next(n for n in range(7, 41) if any(c in "abcdef" for c in full[:n]))]  # holds a letter
     p = invoke(environment, "audit", "--packet", brief, "--repo", repo, "--candidate", short.upper())
     assert p.returncode == 0, p.stdout + p.stderr
@@ -798,13 +801,19 @@ def test_audit_resolves_a_short_candidate_bound_by_the_packet(repo, environment)
     assert p.returncode == 1 and "not a ref that can move" in p.stderr
     git(repo, "commit", "-q", "--allow-empty", "-m", "second")
     git(repo, "branch", "deadbee", full)  # a hex-named branch is a ref, not an object id
-    brief.write_text(f"Audited-Range: {full}..{full}\n")
+    brief.write_text(f"Audited-Range: {full}..{full}\nThreat-Model: the served model is untrusted\n")
     p = invoke(environment, "audit", "--packet", brief, "--repo", repo, "--candidate", "deadbee")
     assert p.returncode == 1 and "exactly one commit object" in p.stderr
     git(repo, "tag", "-a", "-m", "t", "v1", full)
     tag = git(repo, "rev-parse", "v1").decode().strip()
     p = invoke(environment, "audit", "--packet", brief, "--repo", repo, "--candidate", tag)
     assert p.returncode == 1 and "exactly one commit object" in p.stderr
+    for packet in (f"Audited-Range: {full}..{full}\n", f"Audited-Range: {full}..{full}\nThreat-Model: \n",
+                   f"Audited-Range: {full}..{full}\nThreat-Model: a\nThreat-Model: b\n",
+                   f"Audited-Range: {full}..{full}\nThreat-Model: a\nThreat-Model:\n"):
+        brief.write_text(packet)
+        p = invoke(environment, "audit", "--packet", brief, "--repo", repo, "--candidate", full)
+        assert p.returncode == 1 and "exactly one non-empty line starting Threat-Model:" in p.stderr
     assert len(list(Path(environment[0]["AGENT_RUN_HOME"]).glob("*-audit-*"))) == runs  # refused before any receipt
 
 
@@ -1544,7 +1553,7 @@ def test_a2_run_outputs_are_pinned_across_ancestor_swap(repo, environment, lane)
     env.update(FAKE_MODE="swap-ancestor", FAKE_CALLER=str(repo))
     if lane == "audit":
         candidate = git(repo, "rev-parse", "HEAD").decode().strip()
-        brief.write_text(f"Audited-Range: {candidate}..{candidate}\n")
+        brief.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: the served model is untrusted\n")
         args = ["--packet", brief, "--candidate", candidate]
     else:
         args = ["--brief", brief, *(["--model", "luna"] if lane == "ask" else [])]
@@ -1763,7 +1772,7 @@ def test_a3_state_temp_overlap_refused_without_state(repo, environment, lane, la
     args = ["--repo", repo]
     if lane == "audit":
         candidate = git(repo, "rev-parse", "HEAD").decode().strip()
-        brief.write_text(f"Audited-Range: {candidate}..{candidate}\n")
+        brief.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: the served model is untrusted\n")
         args += ["--candidate", candidate, "--packet", brief]
     else:
         args += ["--brief", brief]

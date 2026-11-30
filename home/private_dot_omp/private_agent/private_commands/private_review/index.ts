@@ -5,10 +5,10 @@ const PROMPT = `Release audit request (/review). Scope from the user: $SCOPE
 
 Follow the release-audit rule in RULES.md. Do not review it yourself and do not use the bundled reviewer.
 1. Fix the exact candidate: a commit or Git tree id (for uncommitted work, \`git write-tree\` with a temporary index), or the sha256 of the exact content set. Audit nothing else.
-2. Write a packet outside Git: the contract and acceptance items, the candidate id, the diff, file hashes and the raw output of the checks you ran. Leave out your own reasoning; label any pointers "pointers only, not evidence". Include no secrets.
+2. Write a packet outside Git: one \`Threat-Model:\` line (who is untrusted and which inputs they control), for a commit you will publish one \`Audited-Range: BASE..COMMIT\` line covering the whole outgoing range, the contract and acceptance items, the candidate id, the diff, file hashes and the raw output of the checks you ran. Leave out your own reasoning; label any pointers "pointers only, not evidence". Include no secrets.
 3. Run \`omp-quota < /dev/null\`; hold if the Codex pool is below 10% or unknown.
 4. Run \`omp-audit NAME PACKET CANDIDATE\` (blocking, up to an hour; NAME new each run). It dispatches one \`auditor\` child in a hardened project with the strict verdict schema and checks the serving model, effort and tools.
-5. Report \`result.json\`: accepted, problems, verdict and findings. Only accepted PASS clears the boundary. A BLOCK means discovery missed defects: fix them with the smallest change, run one delta review (one reviewer on the repair and its callers and callees), fix what it verifies, then audit the new candidate once; a second BLOCK goes to the user with its counterexamples. Hold and report early when a finding needs the user's decision or the remedy would drop requested scope. A PASS grants no commit or publish authority.`;
+5. Report \`result.json\`: accepted, problems, verdict and findings. Only accepted PASS clears the boundary. On a BLOCK follow the release-audit rule in RULES.md. Hold and report early when a finding needs the user's decision or the remedy would drop requested scope. A PASS grants no commit or publish authority.`;
 
 export default () => ({
 	name: "review",

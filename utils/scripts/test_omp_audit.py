@@ -87,7 +87,7 @@ class AuditTests(unittest.TestCase):
         (bindir / "omp").write_text(FAKE_OMP)
         (bindir / "omp").chmod(0o755)
         self.packet = self.base / "packet.md"
-        self.packet.write_text("contract\n")
+        self.packet.write_text("Threat-Model: the auditor reads untrusted repo files\ncontract\n")
         self.state = self.base / "state"
         self.dispatched = self.base / "dispatched"
         self.env = {**os.environ, "HOME": str(self.home), "OMP_AUDIT_HOME": str(self.state), "CANDIDATE": CANDIDATE,
@@ -137,7 +137,8 @@ class AuditTests(unittest.TestCase):
             ({"candidate": "b" * 40}, "candidate"),
             ({"different_args": True}, "dispatcher args differ"),
             ({"findings": [{"severity": "major", "location": "a:1", "claim": "c", "counterexample": "x"}]}, "PASS with a blocker or major finding"),
-            ({"verdict": "BLOCK"}, "BLOCK with no findings"),
+            ({"verdict": "BLOCK"}, "BLOCK with no blocker or major finding"),
+            ({"verdict": "BLOCK", "findings": [{"severity": "minor", "location": "a:1", "claim": "c", "counterexample": "x"}]}, "BLOCK with no blocker or major finding"),
             ({"missing_evidence": ["security acceptance check not run"]}, "PASS with missing evidence"),
             ({"tamper_packet": True}, "packet copy changed during the run"),
         ]
@@ -155,7 +156,7 @@ class AuditTests(unittest.TestCase):
         copy = self.state / "runs/Case/packet.md"
         sent = json.loads((self.state / "runs/Case/args.json").read_text())["tasks"][0]
         self.assertIn(f"packet file {copy} ", sent["task"])
-        self.assertEqual(copy.read_text(), "contract\n")
+        self.assertEqual(copy.read_text(), "Threat-Model: the auditor reads untrusted repo files\ncontract\n")
         self.assertTrue(result["release"])
 
     def test_admission_scratch_agent(self):
@@ -163,6 +164,8 @@ class AuditTests(unittest.TestCase):
         shutil.copy(AUDITOR, scratch)
         args = ["--agent-file", str(scratch), "--model", "openai-codex/gpt-6-astra"]
         proc, result = self.audit({"model": "openai-codex/gpt-6-astra"}, name="Admit", args=args)
+        task = json.loads((self.state / "runs/Admit/args.json").read_text())["tasks"][0]["task"]
+        self.assertTrue(task.startswith("Model-admission control"), task)
         self.assertEqual(proc.returncode, 0, result)
         self.assertEqual((result["release"], result["admission"]["model"]), (False, "openai-codex/gpt-6-astra"))
         installed = self.state / "runs/Admit/project/.omp/agents/auditor.md"
@@ -225,6 +228,15 @@ class AuditTests(unittest.TestCase):
         for args in (["--agent", "nous"], ["--timeout", "0"], ["--model", "openai-codex/x"], ["--agent-file", str(self.packet)]):
             self.assertEqual(self.audit(name="Other", args=args)[0].returncode, 2)
         self.assertEqual(self.audit(name="9bad")[0].returncode, 2)
+        good = self.packet.read_text()
+        for i, text in enumerate(("contract\n", "Threat-Model: \ncontract\n", "Threat-Model: a\nThreat-Model: b\n",
+                                  "Threat-Model: a\u2028Threat-Model: b\n")):
+            self.packet.write_text(text)
+            proc, _ = self.audit(name=f"NoThreat{i}")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("exactly one non-empty line starting Threat-Model:", proc.stderr)
+            self.assertFalse((self.state / f"runs/NoThreat{i}").exists())
+        self.packet.write_text(good)
 
 
 if __name__ == "__main__":

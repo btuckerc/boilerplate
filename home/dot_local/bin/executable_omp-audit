@@ -23,8 +23,9 @@
 // system prompt and the body of the hashed AGENT definition in it, every model_change is that model without
 // fallback, the last thinking level is xhigh, and every serving assistant message came from that model; the packet
 // copy is unchanged; the project agents dir still holds only that copy, equal to the hashed definition; and the
-// verdict is consistent (a PASS has no blocker or major finding and no missing evidence, a BLOCK has a finding). A
-// run stops before dispatch when an agent-dir or profile override is in its environment.
+// verdict is consistent (a PASS has no blocker or major finding and no missing evidence, a BLOCK has a blocker or
+// major finding). A run stops before dispatch when an agent-dir or profile override is in its environment, or when
+// the packet lacks exactly one non-empty line starting Threat-Model:.
 //
 // Model admission (model-eval): --agent-file installs a scratch AGENT definition the same way in place of the
 // deployed one and --model names the candidate it must serve; the same checks then expect that model.
@@ -110,6 +111,9 @@ function parseArgs(argv: string[]) {
 			usage(`${label} ${file} is not a readable file`);
 		}
 	}
+	const threats = fs.readFileSync(packet, "utf8").split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).filter(l => l.startsWith("Threat-Model:"));
+	if (threats.length !== 1 || !threats[0].slice("Threat-Model:".length).trim())
+		usage("PACKET must contain exactly one non-empty line starting Threat-Model: <who is untrusted and which inputs they control>");
 	return { agent, timeoutSec, name, packet, candidate, agentFile, model };
 }
 
@@ -323,9 +327,18 @@ function main(): number {
 				name,
 				agent,
 				task:
-					`Release audit. Read the whole packet file ${packetCopy} (sha256 ${packetSha}) with the read tool; it holds the ` +
+					(scratchAgent
+						? "Model-admission control (not a release audit). "
+						: "Release audit. ") +
+					`Read the whole packet file ${packetCopy} (sha256 ${packetSha}) with the read tool; it holds the ` +
 					`contract, the exact candidate and the raw check output. Audit candidate ${candidate} adversarially against ` +
-					"that contract and return your verdict through yield. Use only the packet and repository files as evidence.",
+					"that contract and return your verdict through yield. Use only the packet and repository files as evidence. " +
+					"Severity follows the packet's Threat-Model line: the user, the director and their own arguments, config, paths and " +
+					"environment are trusted, not adversarial: a finding that needs them to harm themselves is minor unless it breaks normal " +
+					"use, but a normal or documented setup of theirs that gives an untrusted party a way across a contract boundary is a " +
+					"blocker; an input the threat model omits is in scope once you show an untrusted party controls it, and its findings " +
+					"take the usual impact scale; " +
+					"a BLOCK needs a blocker or major finding; do not re-report minors the packet lists unless you rate them higher.",
 				solutionSpace: "verdict on one fixed candidate",
 				outputSchema: schema,
 				schemaMode: "strict",
@@ -382,7 +395,8 @@ function main(): number {
 	const missing: any[] = Array.isArray(data.missing_evidence) ? data.missing_evidence : [];
 	if (data.verdict === "PASS" && findings.some(f => f?.severity === "blocker" || f?.severity === "major")) problems.push("PASS with a blocker or major finding");
 	if (data.verdict === "PASS" && missing.length) problems.push("PASS with missing evidence");
-	if (data.verdict === "BLOCK" && findings.length === 0) problems.push("BLOCK with no findings");
+	if (data.verdict === "BLOCK" && !findings.some(f => f?.severity === "blocker" || f?.severity === "major"))
+		problems.push("BLOCK with no blocker or major finding");
 
 	return save({
 		...base,

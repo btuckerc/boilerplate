@@ -37,7 +37,8 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   the endpoint answers 503 and the seat is skipped). It runs with
   `--timeout 900 --wait 0` (trial settings) so it never holds a round: exit 75
   (local slots busy) or a timeout is a skip. Diffs of 500+ lines have timed
-  out. Neon sits only when `agy`
+  out. A Local skip is reported under seat availability but does not by itself
+  make the council incomplete. Neon sits only when `agy`
   directs, via Antigravity's built-in `research` subagent (`Model: "inherit"`,
   read-only sandbox, no network, fresh conversation per round); never launch or
   drive `agy` from another director or the shell. A seat that is unavailable,

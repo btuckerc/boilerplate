@@ -1063,7 +1063,15 @@ def _no_constant(name):
     raise ValueError(f"non-JSON constant {name}")
 
 
-strict_json = json.JSONDecoder(parse_constant=_no_constant)  # NaN/Infinity are not JSON
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"number {text} overflows")
+    return value
+
+
+# NaN/Infinity are not JSON, and an overflowing exponent must not become infinity.
+strict_json = json.JSONDecoder(parse_constant=_no_constant, parse_float=_finite_float)
 
 
 def verify_local(run, meta):
@@ -1153,9 +1161,10 @@ def verify_local(run, meta):
     # whole lines, so backticks inside a JSON string never delimit), or a raw
     # object that starts a line and runs to the end. Anything else fails.
     # The answer is the first JSON object or array that runs to the end of the
-    # reply; failing that, the last fenced block when no JSON follows it (prose
-    # may). Earlier drafts and brackets in prose are skipped; a value still open
-    # at the end of the reply, or an unclosed fence, fails it.
+    # reply; failing that, the last fenced block (trailing prose allowed, as the
+    # worker format has always been). Earlier drafts and brackets in prose are
+    # skipped; a value still open at the end of the reply, or an unclosed fence,
+    # fails it.
     text = text.replace("\r\n", "\n")
     fences = list(re.finditer(r"(?m)^```[^`\n]*$", text))
     if len(fences) % 2:
@@ -1168,10 +1177,12 @@ def verify_local(run, meta):
             if exc.pos >= len(text):  # JSON that runs off the end: unfinished
                 raise
             continue  # brackets in prose
+        except ValueError:
+            continue  # a NaN or overflow in an example, not the answer
         if end == len(text):
             answer = text[match.start():]
             break
-    if answer is None and fences and not re.search(r"[{\[]", text[fences[-1].end():]):
+    if answer is None and fences:
         answer = text[fences[-2].end():fences[-1].start()].strip()
     atomic_json(run / "result.json", strict_json.decode(text if answer is None else answer))
     return verification

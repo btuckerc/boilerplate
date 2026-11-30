@@ -2775,6 +2775,8 @@ def test_verify_local_rejects_prohibited_tool_seen_only_in_events(tmp_path):
     ('Example:\n```python3\nprint(1)\n```\n{"score": 6}', 6),
     ('```json\r\n{"score": 6}\r\n```', 6),
     ('Worker result:\n```json\n{"score": 6}\n```\nThe director still needs to run the tests.', 6),
+    ('Worker result:\n```json\n{"score": 6}\n```\nSee [README.md] for {details}.', 6),
+    ('Example {"x": NaN} is invalid.\n```json\n{"score": 6}\n```', 6),
     ('Draft:\n```json\n{"score": 9}\n```\nFinal:\n```json\n{"score": 6}\n```', 6),
     ('Earlier {"score": 9} then\n{"score": 6, "nested": {"a": 1}}', 6)])
 def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, score):
@@ -2962,6 +2964,7 @@ def test_verify_local_checks_every_event_shape(tmp_path, event, issue):
     assert issue in verification["issues"]
 
 
-def test_results_decode_strictly_everywhere():
+@pytest.mark.parametrize("text", ['{"measurements": [NaN, Infinity]}', '{"metrics": {"n": 1e309}}'])
+def test_results_decode_strictly_everywhere(text):
     with pytest.raises(ValueError):
-        runner.strict_json.decode('{"measurements": [NaN, Infinity]}')
+        runner.strict_json.decode(text)

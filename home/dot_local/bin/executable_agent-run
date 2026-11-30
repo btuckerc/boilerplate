@@ -332,24 +332,35 @@ def model_relay(endpoint):
     return path
 
 
-def reaches_private_root(path):
-    """True when resolving path visits a private root anywhere: itself, a prefix, or any
-    directory a symlink in the chain passes through (/var/run -> /run, links via /run/user)."""
+def walk_path(path):
+    """Resolve path the way the kernel does, one component and one link hop at a time.
+    Returns (every path visited, the symlinks followed, the final path); None on a loop."""
     pending = list(Path(path).expanduser().absolute().parts[1:])
-    current, hops = Path("/"), 0
+    current, visited, links = Path("/"), [], []
     while pending:
         part = pending.pop(0)
         current = current.parent if part == ".." else current if part in {"", "."} else current / part
-        if any(current.is_relative_to(root) for root in map(Path, ("/tmp", "/run", "/proc", "/dev"))):
-            return True  # passing through "/" or "/home" on the way is fine; entering a private root is not
+        visited.append(current)
         if current.is_symlink():
-            hops += 1
-            if hops > 40:
-                return True  # a loop: refuse rather than guess
+            links.append(current)
+            if len(links) > 40:
+                return None
             target = Path(os.readlink(current))
             pending[:0] = list(target.parts[1:] if target.is_absolute() else target.parts)
             current = Path("/") if target.is_absolute() else current.parent
-    return covers_private_root(current)
+    return visited, links, current
+
+
+def reaches_private_root(path):
+    """True when resolving path visits a private root anywhere: itself, a prefix, or any
+    directory a symlink in the chain passes through (/var/run -> /run, links via /run/user)."""
+    walked = walk_path(path)
+    if walked is None:
+        return True  # a loop: refuse rather than guess
+    visited, _, final = walked
+    # Passing through "/" or "/home" is fine; entering a private root is not.
+    return any(p.is_relative_to(root) for p in visited for root in map(Path, ("/tmp", "/run", "/proc", "/dev"))) \
+        or covers_private_root(final)
 
 
 def host_unix_sockets():
@@ -410,6 +421,9 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
             runtimes.add(Path(found).resolve() if name == "omp-local" else Path(found).resolve().parent)
             if name == "omp-local":
                 runtimes.add(Path(found).absolute())
+    for path in runtimes:
+        if covers_private_root(path):
+            raise ValueError(f"runtime {path} is or reaches into the sandbox's private /tmp, /run, /proc or /dev")
     runtime_binds = [arg for path in sorted(runtimes)
                      if not any(path.is_relative_to(Path("/") / name) for name in ("usr", "etc", "opt"))
                      for arg in ("--ro-bind", str(path), str(path))]
@@ -421,42 +435,37 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
             raise ValueError(f"local overlay source {path.resolve()} is or reaches into the sandbox's private "
                              "/tmp, /run, /proc or /dev")
         overlays.append(path.resolve())
-    later = []
+    # One mount plan for both lanes, in order. Any bind that contains the private cache or an
+    # overlay goes before them (so they stay private and writable); the rest go after.
+    plan = []
     inputs = list(dict.fromkeys(Path(str(p)).expanduser().absolute() for p in
                                 ([*readable, repo] if worktree is None else readable)))
     sources = [p.resolve() for p in inputs]
-    aliases = []
-    for given in inputs:
-        path = given.resolve()
+    for path in sources:
         if covers_private_root(path):
             raise ValueError(f"readable path {path} is or reaches into the sandbox's private /tmp, /run, "
                              "/proc or /dev; copy the evidence elsewhere (e.g. ~/.local/state)")
-        # Bound once, at its target. A symlinked name outside every other input gets a symlink to
-        # that target (inside another input the original link already resolves), so every access
-        # goes through the one mount the masks below apply to.
-        binds = ["--ro-bind", str(path), str(path)]
-        # (a name under another input's given name resolves through that input's alias).
-        if given != path and ".." not in given.parts and not any(given.is_relative_to(o) for o in sources) \
-                and not any(o != given and given.is_relative_to(o) for o in inputs):
-            aliases.append(("--symlink", str(path), str(given)))
-        # An ancestor of an overlay or of the cache goes first, so the overlay stays writable
-        # and the cache private; anything else is bound after the overlays so it stays read-only.
-        if any(o.is_relative_to(path) for o in [*overlays, cache]):
-            command += binds
-        else:
-            later += binds
-    # A private, empty cache, then the runtimes (which may live under it), then the overlays.
-    command += ["--tmpfs", str(cache), *runtime_binds]
-    for path in overlays:
-        command += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
-    command += later
-    command += [arg for alias in aliases for arg in alias]
+        plan.append(("--ro-bind", path, path))  # bound once, at its target
+    # A symlinked input name gets a symlink to its target where one can be placed (outside every
+    # bound input and every other input's name), so every access goes through the one masked
+    # mount. Elsewhere the original link chain must be visible inside: every link it follows
+    # must lie in a bound input or be another input's alias.
+    placeable = [given for given, path in zip(inputs, sources) if given != path and ".." not in given.parts
+                 and not any(given.is_relative_to(o) for o in sources)
+                 and not any(o != given and given.is_relative_to(o) for o in inputs)]
+    for given, path in zip(inputs, sources):
+        if given != path and given not in placeable:
+            walked = walk_path(given)
+            if walked is None or not all(any(link.is_relative_to(o) for o in sources) or link in placeable
+                                         for link in walked[1]):
+                raise ValueError(f"input {given} resolves through links outside the bound inputs; pass {path}")
+    aliases = [("--symlink", str(given.resolve()), str(given)) for given in placeable]
     # All paths are resolved: ~/src may be a symlink to /srv.
     repo, run = Path(str(repo)).resolve(), Path(str(run)).resolve()
     child = run / "child"
     child.mkdir(exist_ok=True)
     if worktree is None:
-        command += ["--ro-bind", str(run), str(run), "--bind", str(child), str(child)]
+        plan += [("--ro-bind", run, run), ("--bind", child, child)]
         worktree = repo
     else:
         worktree = Path(str(worktree)).resolve()
@@ -465,9 +474,8 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
             if covers_private_root(path):
                 raise ValueError(f"local worker path {path} is or reaches into the sandbox's private /tmp, /run, "
                                  "/proc or /dev")
-        command += ["--ro-bind", str(caller), str(caller),
-                    "--bind", str(worktree), str(worktree),
-                    "--ro-bind", str(run), str(run), "--bind", str(child), str(child)]
+        plan += [("--ro-bind", caller, caller), ("--bind", worktree, worktree),
+                 ("--ro-bind", run, run), ("--bind", child, child)]
         # Protect both linked-worktree metadata and the common repository after
         # writable mounts, including a --repo subdirectory under ~/.cache.
         for tree in (repo, worktree):
@@ -476,8 +484,17 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
                 if covers_private_root(path):
                     raise ValueError(f"local worker git directory {path} is or reaches into the sandbox's private "
                                      "/tmp, /run, /proc or /dev")
-                command += ["--ro-bind", str(path), str(path)]
-        command += ["--ro-bind", str(worktree / ".git"), str(worktree / ".git")]
+                plan.append(("--ro-bind", path, path))
+        plan.append(("--ro-bind", worktree / ".git", worktree / ".git"))
+    private = [*overlays, cache]
+    first = [step for step in plan if any(p.is_relative_to(step[2]) for p in private)]
+    command += [str(arg) for step in first for arg in step]
+    # A private, empty cache, then the runtimes (which may live under it), then the overlays.
+    command += ["--tmpfs", str(cache), *runtime_binds]
+    for path in overlays:
+        command += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
+    command += [str(arg) for step in plan if step not in first for arg in step]
+    command += [arg for alias in aliases for arg in alias]
     command += ["--chdir", str(worktree)]
     for name in LOCAL_PROFILE_INPUTS:
         path = profile / "agent" / name

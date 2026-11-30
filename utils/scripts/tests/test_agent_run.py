@@ -3420,3 +3420,62 @@ def test_real_local_sandbox_nested_symlinked_inputs(host_tmp, monkeypatch):
     child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert child.returncode == 0, child.stderr
     assert child.stdout.strip() == "project"
+
+
+def test_real_local_worker_home_checkout_keeps_the_cache_private(host_tmp, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = host_tmp / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    (home / ".cache").mkdir()
+    (home / ".cache/host-cache.txt").write_text("host cache\n")
+    git(home, "init", "-q")
+    git(home, "config", "user.email", "t@example.invalid")
+    git(home, "config", "user.name", "T")
+    (home / "keep.txt").write_text("x\n")
+    git(home, "add", "keep.txt")
+    git(home, "commit", "-qm", "x")
+    monkeypatch.setenv("HOME", str(home))
+    worktree = host_tmp / "worktrees" / "w"
+    worktree.parent.mkdir()
+    git(home, "worktree", "add", "-q", "--detach", str(worktree))
+    run = host_tmp / "run"
+    run.mkdir()
+    command = runner.local_sandbox(worktree, run, home)
+    script = f"import os\nprint(os.path.exists({str(home / '.cache/host-cache.txt')!r}))\n"
+    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip() == "False"
+
+
+def test_local_sandbox_refuses_a_runtime_under_a_private_root(tmp_path, monkeypatch):
+    runtime = Path(f"/run/user/{os.getuid()}")
+    if not os.access(runtime, os.W_OK):
+        pytest.skip("no writable runtime directory")
+    folder = runtime / f"agent-run-omp-{os.getpid()}-{tmp_path.name}"
+    folder.mkdir()
+    (folder / "omp").write_text("")
+    real_which = shutil.which
+    monkeypatch.setattr(runner.shutil, "which", lambda name, **kw: str(folder / "omp") if name == "omp" else real_which(name, **kw))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "run").mkdir()
+    (tmp_path / "export").mkdir()
+    try:
+        with pytest.raises(ValueError, match="runtime"):
+            runner.local_sandbox(None, tmp_path / "run", tmp_path / "export")
+    finally:
+        shutil.rmtree(folder)
+
+
+def test_local_sandbox_refuses_an_input_whose_link_chain_leaves_the_inputs(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: None if _[0] != "bwrap" else "/usr/bin/bwrap")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    case = tmp_path / "case"
+    (tmp_path / "srv-checkouts/project").mkdir(parents=True)
+    (tmp_path / "checkouts").symlink_to(tmp_path / "srv-checkouts")
+    case.mkdir()
+    (case / "current").symlink_to(tmp_path / "checkouts/project")
+    (tmp_path / "run").mkdir()
+    with pytest.raises(ValueError, match="resolves through links outside the bound inputs"):
+        runner.local_sandbox(None, tmp_path / "run", case / "current", [case])

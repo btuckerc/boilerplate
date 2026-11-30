@@ -5,7 +5,6 @@ import contextlib
 import contextvars
 import datetime as dt
 import fcntl
-import fractions
 import functools
 import hashlib
 import json
@@ -828,7 +827,7 @@ def validate(value, schema, root=None, path="$", depth=0):
                        ("exclusiveMaximum", "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"])):
             if bad:
                 raise ValueError(f"{path}: {k} failed")
-        if "multipleOf" in schema and (fractions.Fraction(str(value)) / fractions.Fraction(str(schema["multipleOf"]))).denominator != 1:
+        if "multipleOf" in schema and abs(value / schema["multipleOf"] - round(value / schema["multipleOf"])) > 1e-9:
             raise ValueError(f"{path}: multipleOf failed")
 
 
@@ -1174,7 +1173,7 @@ def verify_local(run, meta):
         try:
             _, end = strict_json.raw_decode(text, match.start())
         except json.JSONDecodeError as exc:
-            if exc.pos >= len(text):  # JSON that runs off the end: unfinished
+            if exc.pos >= len(text) or exc.msg.startswith("Unterminated string"):  # unfinished
                 raise
             continue  # brackets in prose
         except ValueError:

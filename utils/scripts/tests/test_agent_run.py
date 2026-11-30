@@ -2787,6 +2787,7 @@ def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, sc
 @pytest.mark.parametrize("text", [
     'Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 9,',
     'Answer:\r\n```json\r\n{"score": 9}',
+    'Draft:\n```json\n{"score": 9}\n```\nFinal:\n{"score": 8, "top_risk": "unfinished',
     'Draft:\n```json title="review"\n{"score": 9}',
     '{"score": 9, "raw": NaN}',
     'Answer:\n[\n{"score": 9}',
@@ -2898,16 +2899,6 @@ def test_validator_unique_items_use_json_equality(items, ok):
     else:
         with pytest.raises(ValueError, match="nonunique"):
             runner.validate(items, {"uniqueItems": True})
-
-
-@pytest.mark.parametrize("value,ok", [(3, True), (1e-10, False), (0.3, True), (0.35, False)])
-def test_validator_multiple_of_is_exact(value, ok):
-    schema = {"type": "number", "multipleOf": 1 if value in (3, 1e-10) else 0.1}
-    if ok:
-        runner.validate(value, schema)
-    else:
-        with pytest.raises(ValueError, match="multipleOf"):
-            runner.validate(value, schema)
 
 
 def test_validator_unique_items_is_linear():

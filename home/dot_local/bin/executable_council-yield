@@ -149,7 +149,7 @@ def read_seat(home: Path, slug: str, seat: str) -> dict:
             receipt = _receipt(path)
             problem = (f"must use the {HARNESS[seat]} harness, not {receipt['harness']}"
                        if seat in HARNESS and receipt["harness"] != HARNESS[seat] else
-                       f"served {receipt['model']}" if seat != "local" and seat not in receipt["model"].lower()
+                       f"served {receipt['model']}" if seat != "local" and seat not in _base_model(receipt["model"]).lower()
                        else None)
             if problem and receipt["score"] is not None:
                 raise ReceiptError(f"{path.name}: a {seat} seat run {problem}")

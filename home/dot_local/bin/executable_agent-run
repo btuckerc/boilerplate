@@ -434,12 +434,13 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
         path = profile / "agent" / name
         # Symlink targets can live under the writable cache. Pin them too;
         # replacing the symlink itself only changes the private overlay.
-        if path.exists():
+        if os.path.lexists(path):
             path = path.resolve()
             if covers_private_root(path):
                 raise ValueError(f"local profile input {path} is or reaches into the sandbox's private /tmp, /run, "
                                  "/proc or /dev")
-            command += ["--ro-bind", str(path), str(path)]
+            if path.exists():
+                command += ["--ro-bind", str(path), str(path)]
     if endpoint:
         # OMP reaches the model at 127.0.0.1:<port> inside; the profile files that name
         # the endpoint are replaced (in the sandbox only) with that loopback address.
@@ -1608,8 +1609,8 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
 def local_configuration():
     """Read just vLLM's scalar settings without a YAML dependency."""
     folder = Path.home() / ".omp/profiles/local/agent"
-    for name in LOCAL_PROFILE_INPUTS:  # before any probe; local_sandbox checks them again
-        if (folder / name).exists() and covers_private_root((folder / name).resolve()):
+    for name in LOCAL_PROFILE_INPUTS:  # before any probe (dangling links too); local_sandbox checks again
+        if os.path.lexists(folder / name) and covers_private_root((folder / name).resolve()):
             raise RuntimeError(f"local profile input {(folder / name).resolve()} is or reaches into the sandbox's "
                                "private /tmp, /run, /proc or /dev")
     endpoint = model = None

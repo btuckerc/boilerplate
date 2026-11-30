@@ -387,3 +387,10 @@ def test_summary_keeps_tagged_local_models_apart(receipts, capsys):
                                  rounds="1", alone=1, shared=0, declined=0, cost_usd="", active_s=""))
     assert module.main(["summary"]) == 0
     assert "| local | lab/DaisyRose:prod | 1 |" in capsys.readouterr().out
+
+
+def test_seat_name_in_a_model_namespace_does_not_match(receipts, capsys):
+    _, create = receipts
+    create("2026-11-08-demo-sol-r1", model="sol-lab/gpt-6.2-astra", effort="high")
+    assert module.main(["add", "2026-11-08-demo", "0", "sol=0/0/0", "--dry-run"]) == 1
+    assert "served sol-lab/gpt-6.2-astra:high" in capsys.readouterr().err

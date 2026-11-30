@@ -3168,3 +3168,13 @@ def test_local_configuration_refuses_a_private_root_profile_input_before_probing
             runner.local_configuration()
     finally:
         Path("/tmp/agent-run-scratch-profile-models.yml").unlink()
+
+
+def test_local_configuration_refuses_a_dangling_private_root_profile_link(tmp_path, monkeypatch):
+    agent = tmp_path / ".omp/profiles/local/agent"
+    agent.mkdir(parents=True)
+    (agent / "RULES.md").symlink_to("/tmp/agent-run-deleted-rules.md")
+    monkeypatch.setattr(runner.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(runner.urllib.request, "build_opener", lambda *a: pytest.fail("probed"))
+    with pytest.raises(RuntimeError, match="private /tmp"):
+        runner.local_configuration()

@@ -348,7 +348,7 @@ def test_unverified_run_of_another_local_model_adds_no_time(receipts):
 
 
 @pytest.mark.parametrize("model_ok", [True, False])
-def test_unscored_time_needs_a_verified_served_model(receipts, model_ok):
+def test_unscored_runs_add_no_rounds_or_time(receipts, model_ok):
     home, create = receipts
     create("2026-11-08-demo-local-r1", harness="omp", model="DaisyRose", effort="medium", seconds=60)
     path = create("2026-11-08-demo-local-r2", harness="omp", model="DaisyRose", effort="medium",
@@ -357,4 +357,4 @@ def test_unscored_time_needs_a_verified_served_model(receipts, model_ok):
     meta["verification"] = {"model_ok": model_ok}
     (path / "meta.json").write_text(json.dumps(meta))
     seat = module.read_seat(home, "2026-11-08-demo", "local")
-    assert seat["seconds"] == (960 if model_ok else 60) and (2 in seat["rounds"]) == model_ok
+    assert seat["seconds"] == 60 and 2 not in seat["rounds"]  # receipt flags are not trusted

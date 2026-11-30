@@ -365,3 +365,13 @@ def test_local_model_named_neon_is_not_neon(receipts, capsys):
     create("2026-11-08-demo-neon-r1", harness="omp", model="Neon-27B", effort="medium")
     assert module.main(["add", "2026-11-08-demo", "5", "neon=1/0/0", "--dry-run"]) == 1
     assert "must use the agy-acp harness" in capsys.readouterr().err
+
+
+def test_unverified_neon_receipt_falls_back_to_the_saved_result(receipts, capsys):
+    home, create = receipts
+    create("2026-11-08-demo-neon-r1", harness="agy-acp", model="gemini-4-neon", effort="high",
+           score=None, state="unverified")
+    (module.COUNCIL_DIR / "2026-11-08-demo").mkdir()
+    (module.COUNCIL_DIR / "2026-11-08-demo/neon-r1.json").write_text(json.dumps({"score": 9}))
+    seat = module.read_seat(home, "2026-11-08-demo", "neon")
+    assert seat["model"] == "gemini-4-neon:inherit" and seat["rounds"][1]["score"] == 9

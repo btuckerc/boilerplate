@@ -154,22 +154,19 @@ def read_seat(home: Path, slug: str, seat: str) -> dict:
                        else None)
             if problem and receipt["score"] is not None:
                 raise ReceiptError(f"{path.name}: a {seat} seat run {problem}")
-            if problem:
-                continue  # an unverified launch of another seat or model is not this seat's run
-            grouped[int(match["round"])].append((receipt, bool(match["bounce"])))
+            # Rounds and time count only verified, scored runs: an unverified run's
+            # metadata names what was requested, not what served it.
+            if receipt["score"] is not None:
+                grouped[int(match["round"])].append((receipt, bool(match["bounce"])))
     if not grouped:
-        if seat == "neon":
+        if seat == "neon":  # under agy, Neon's validated result is saved, not receipted
             return _read_local_neon(COUNCIL_DIR, slug, home)
-        raise ReceiptError(f"{seat}: no agent-run runs named {slug}-{seat}-r<N> under {home}")
-    scored = [r for runs in grouped.values() for r, _ in runs if r["score"] is not None]
-    models = {r["model"] for r in scored} or {r["model"] for runs in grouped.values() for r, _ in runs}
+        raise ReceiptError(f"{seat}: no verified scored round (no agent-run runs named {slug}-{seat}-r<N> "
+                           f"with a verified score under {home}); report the seat as skipped, not counted")
+    models = {r["model"] for runs in grouped.values() for r, _ in runs}
     if len(models) != 1:
         raise ReceiptError(f"{seat}: model/effort changed between runs: {', '.join(sorted(models))}")
     model = models.pop()
-    # Rounds and time count only verified, scored runs: an unverified run's
-    # metadata names what was requested, not what served it.
-    grouped = {n: kept for n, runs in grouped.items()
-               if (kept := [(r, b) for r, b in runs if r["score"] is not None])}
     rounds = {}
     for number, runs in sorted(grouped.items()):
         # A bounce corrects its original result without creating another round.
@@ -259,7 +256,7 @@ def add(args: argparse.Namespace) -> int:
                     raise ReceiptError(f"{name}: counted seat must be sol, fable, astra, opus, local or neon")
                 counted[name] = match
                 named[name] = read_seat(home, args.run, name)
-                if all(r["score"] is None for r in named[name]["rounds"].values()):
+                if all(r["score"] is None for r in named[name]["rounds"].values()):  # an empty saved Neon result
                     raise ReceiptError(f"{name}: no verified scored round; report the seat as skipped, not counted")
             else:
                 named[name] = read_unscored(home, name)

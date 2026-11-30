@@ -196,7 +196,8 @@ def test_yield_settles_orphaned_run(receipts):
     meta = json.loads((path / "meta.json").read_text())
     meta["started_at"] = "2026-11-01T10:00:00+00:00"
     (path / "meta.json").write_text(json.dumps(meta))
-    assert module.main(["add", "2026-11-08-demo", "0", "fable=0/0/0"]) == 0
+    # Settled to abandoned; with no verified score the seat is not counted.
+    assert module.main(["add", "2026-11-08-demo", "0", "fable=0/0/0"]) == 1
     assert json.loads((path / "meta.json").read_text())["state"] == "abandoned"
 
 
@@ -287,3 +288,20 @@ def test_summary_marks_unmeasured_active_time(receipts, capsys):
     assert module.main(["summary"]) == 0
     out = capsys.readouterr().out
     assert "| neon | m | 2 | 0 | 0 | - | - |" in out and "| sol | m | 2 | 0 | 0 | - | 1.0+? |" in out
+
+
+def test_unreadable_unverified_result_does_not_block_its_verified_bounce(receipts):
+    home, create = receipts
+    first = create("2026-11-08-demo-sol-r1", state="unverified")
+    (first / "result.json").write_text("")
+    create("2026-11-08-demo-sol-r1-bounce", score=9.2)
+    assert module.read_seat(home, "2026-11-08-demo", "sol")["rounds"][1]["score"] == 9.2
+
+
+def test_seat_with_no_verified_score_is_not_counted(receipts, capsys):
+    _, create = receipts
+    create("2026-11-08-demo-local-r1", model="DaisyRose", effort="medium", score=None, state="timeout")
+    create("2026-11-08-demo-local-r2", model="DaisyRose", effort="medium", score=None, state="timeout")
+    assert module.main(["add", "2026-11-08-demo", "0", "local=0/0/0"]) == 1
+    assert "no verified scored round" in capsys.readouterr().err
+    assert not module.YIELD.exists()

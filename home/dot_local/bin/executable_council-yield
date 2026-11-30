@@ -99,10 +99,10 @@ def _receipt(path: Path) -> dict:
         model, effort = meta["model"], meta["effort"]
         if not isinstance(model, str) or not model or not isinstance(effort, str) or not effort:
             raise ValueError("missing model or effort")
-        result_path = path / "result.json"
-        result = json.loads(result_path.read_text()) if result_path.exists() else {}
         # Only a verified, completed seat run carries a score; others count for time and cost.
-        score = result.get("score") if isinstance(result, dict) and meta.get("state") == "ok" else None
+        result_path = path / "result.json"
+        result = json.loads(result_path.read_text()) if meta.get("state") == "ok" and result_path.exists() else {}
+        score = result.get("score") if isinstance(result, dict) else None
         if score is not None and (not _number(score) or not 0 <= score <= 10):
             raise ValueError("score must be a number from 0 to 10")
         cost = _claude_cost(path / "events.jsonl") if meta["child"]["harness"] == "claude" else None
@@ -244,6 +244,8 @@ def add(args: argparse.Namespace) -> int:
                     raise ReceiptError(f"{name}: counted seat must be sol, fable, astra, opus, local or neon")
                 counted[name] = match
                 named[name] = read_seat(home, args.run, name)
+                if all(r["score"] is None for r in named[name]["rounds"].values()):
+                    raise ReceiptError(f"{name}: no verified scored round; report the seat as skipped, not counted")
             else:
                 named[name] = read_unscored(home, name)
         existing = {(r["date"], r["slug"], r["seat"].lower()) for r in _rows()}

@@ -234,9 +234,10 @@ def local_sandbox(worktree, run, repo, readable=()):
     later = []
     for path in dict.fromkeys(Path(str(p)).resolve() for p in
                               ([*readable, repo] if worktree is None else readable)):
-        if any(root.is_relative_to(path) for root in (Path("/tmp"), Path("/run"))):
-            raise ValueError(f"readable path {path} would expose the host /tmp or /run; "
-                             "pass the evidence directory itself")
+        if any(root.is_relative_to(path) or path.is_relative_to(root) and root.name in {"proc", "dev", "run"}
+               for root in (Path("/tmp"), Path("/run"), Path("/proc"), Path("/dev"))):
+            raise ValueError(f"readable path {path} would replace the sandbox's private /tmp, /run, "
+                             "/proc or /dev; pass the evidence directory itself")
         # An ancestor of an overlay goes first so the overlay stays writable;
         # anything else is bound after the overlays so it stays read-only.
         if any(o.is_relative_to(path) for o in overlays):
@@ -793,7 +794,8 @@ def validate(value, schema, root=None, path="$", depth=0):
             validate(item, schema.get("items", True), root, f"{path}[{i}]", depth + 1)
         if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", len(value)):
             raise ValueError(f"{path}: array length")
-        if schema.get("uniqueItems") and len({json.dumps(x, sort_keys=True) for x in value}) != len(value):
+        if schema.get("uniqueItems") and any(json_equal(value[i], value[j])
+                                             for i in range(len(value)) for j in range(i)):
             raise ValueError(f"{path}: nonunique items")
     if isinstance(value, str):
         if len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", len(value)):
@@ -1054,23 +1056,22 @@ def verify_local(run, meta):
     messages = []
     sessions = set()
     transcript = None
+    allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
+    offered = argv[argv.index("--tools") + 1] if "--tools" in argv[:-1] else None
+    if offered != ",".join(allowed):
+        issues.append(f"local offered tools {offered!r}, expected {','.join(allowed)!r}")
     for record in jsonl(run / "events.jsonl", issues):
         if record.get("type") == "session" and isinstance(record.get("id"), str):
             sessions.add(record["id"])
         message = record.get("message", {})
         if record.get("type") == "message_end" and message.get("role") == "assistant":
             messages.append(message)
+        if record.get("type") in {"tool_execution_start", "tool_execution_end"} and record.get("toolName") not in allowed:
+            issues.append("prohibited tool execution: " + str(record.get("toolName")))
     if not messages:
         issues.append("local events have no assistant output")
     if any(m.get("model") != meta["model"] or m.get("provider") != "vllm" for m in messages):
         issues.append("local events model mismatch")
-    allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
-    offered = argv[argv.index("--tools") + 1] if "--tools" in argv[:-1] else None
-    if offered != ",".join(allowed):
-        issues.append(f"local offered tools {offered!r}, expected {','.join(allowed)!r}")
-    for record in jsonl(run / "events.jsonl", issues):
-        if record.get("type") in {"tool_execution_start", "tool_execution_end"} and record.get("toolName") not in allowed:
-            issues.append("prohibited tool execution: " + str(record.get("toolName")))
     for message in messages:
         for part in message.get("content", []):
             if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"} and part.get("name") not in allowed:
@@ -1094,8 +1095,11 @@ def verify_local(run, meta):
                 issues.append("local sessions unreadable: " + str(exc))
     if not meta["child"]["transcript_path"]:
         issues.append("local transcript not found by session id")
+    tool_issues = len(issues)
     verification["model_ok"], verification["tools_ok"] = verify_messages(
         transcript, meta["model"], set(allowed), issues, local=True, root=run / "child")
+    verification["tools_ok"] &= not any(i.startswith(("local offered tools", "prohibited tool"))
+                                        for i in issues[:tool_issues])
     records = list(jsonl(transcript, issues, root=run / "child")) if transcript else []
     changes = [r for r in records if r.get("type") == "model_change"]
     thinking = [r for r in records if r.get("type") == "thinking_level_change"]
@@ -1114,15 +1118,21 @@ def verify_local(run, meta):
     # Only the JSON that ends the reply counts: the last fenced block (fences are
     # whole lines, so backticks inside a JSON string never delimit), or a raw
     # object that starts a line and runs to the end. Anything else fails.
+    # An earlier complete object (a draft) or braces in prose are skipped; an
+    # object still open at the end of the reply, or an unclosed fence, fails it.
     fences = list(re.finditer(r"(?m)^```[A-Za-z]*[ \t]*$", text))
-    if len(fences) >= 2 and fences[-1].end() == len(text):
+    if len(fences) % 2:
+        raise ValueError("local reply has an unclosed code fence")
+    if fences and fences[-1].end() == len(text):
         text = text[fences[-2].end():fences[-1].start()].strip()
     else:
         for match in re.finditer(r"(?m)^\{", text):
             try:
                 value, end = json.JSONDecoder().raw_decode(text, match.start())
-            except ValueError:
-                continue
+            except json.JSONDecodeError as exc:
+                if exc.pos >= len(text):  # JSON that runs off the end: unfinished
+                    raise
+                continue  # braces in prose
             if isinstance(value, dict) and end == len(text):
                 text = text[match.start():]
                 break

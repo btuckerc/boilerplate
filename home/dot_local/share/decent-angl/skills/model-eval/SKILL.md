@@ -36,7 +36,9 @@ escalation, because it spreads load.
    backend hides new models from older `client_version`s, and OMP sends a
    hardcoded one, so OMP can lag the Codex CLI by a release or more; an OMP
    gap holds only the OMP roles. A model absent from discovery needs a pin,
-   auth, or `enabledModels` change first.
+   auth, or `enabledModels` change first. The local lanes and Local seat use
+   whatever nous serves (`curl http://127.0.0.1:8080/v1/models`); candidates
+   come through `nous-eval` (below), not a catalog.
 2. **Price and shape.** Run
    `python3 ~/.local/share/decent-angl/skills/model-eval/scripts/compare.py CANDIDATE [INCUMBENT]`.
    The script blends catalog prices by the real 14-day OMP token mix.

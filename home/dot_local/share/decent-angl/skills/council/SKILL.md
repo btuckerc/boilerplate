@@ -34,10 +34,9 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   read/grep/glob only on a local slot. `agent-run` fixes model and effort; no
   seat takes a temperature: diversity is model family, effort and emphasis.
 - Availability: Local needs Linux bwrap and the nous endpoint (on a GPU lease
-  the endpoint answers 503 and the seat is skipped), and sits only when the
-  round's diff is under about 400 changed lines (a design packet counts its
-  own size); launch it with `--timeout 900` so it never holds a round. Larger
-  packets ran past 30 minutes at medium and low effort. Neon sits only when `agy`
+  the endpoint answers 503 and the seat is skipped). It runs with
+  `--timeout 900 --wait 0` so it never holds a round: exit 75 (local slots
+  busy) or a timeout is a skip. Large diffs (500+ lines) usually time out. Neon sits only when `agy`
   directs, via Antigravity's built-in `research` subagent (`Model: "inherit"`,
   read-only sandbox, no network, fresh conversation per round); never launch or
   drive `agy` from another director or the shell. A seat that is unavailable,
@@ -117,6 +116,8 @@ queues a seat for a slot; relaunch one that still exits 75, never skip it.
 agent-run ask --model <seat> --name <run>-<seat>-rN --repo <run>/tree-rN \
   --add-dir <run> --schema <run>/schema.json --brief <run>/brief-<seat>-rN.md --timeout 1800
 ```
+
+For Local, use `--timeout 900 --wait 0` instead (see Availability).
 
 For round 0 (design question), use `--name <run>-<seat>-design` and
 `--schema <run>/schema-r0.json` (containing the round-0 schema above), passing
@@ -219,7 +220,9 @@ counter-evidence once, or one the seats disagree on, goes to one fresh
 the claim, the evidence and both arguments. You wrote the code, so never rule
 on your own decline. A ruling closes its item; new evidence makes a new
 finding. Pass the ruling to the seat in its next brief. Applying it needs no
-round unless it changes behavior outside that item.
+round unless it changes behavior outside that item. If Opus is unavailable
+(`AGENT_LOCAL_ONLY`, quota), the item stays open and goes to the user in the
+report.
 
 **Confirmation and stop.** Confirm when no seat holds an open item, when two
 scored rounds in a row each add at most one verified should, no blocker and no

@@ -2778,7 +2778,9 @@ def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, sc
 @pytest.mark.parametrize("text", [
     'Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 9,',
     'Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 6}',
-    'Actual answer:\n{"result": {"score": 9, "verdict": "APPROVE"}'])
+    'Actual answer:\n{"result": {"score": 9, "verdict": "APPROVE"}',
+    'Actual answer:\n{"result":\n{"score": 9, "verdict": "APPROVE"}',
+    'Answer:\n```json\n{"score": 9}'])
 def test_verify_local_refuses_replies_that_do_not_end_in_one_complete_object(tmp_path, text):
     with pytest.raises(ValueError):
         _local_reply(tmp_path, text)
@@ -2826,6 +2828,7 @@ def test_real_local_ask_sandbox_reads_add_dirs_under_tmp_and_keeps_overlays_unde
 def test_verify_local_rejects_prohibited_tool_execution_event(tmp_path):
     verification = _local_reply(tmp_path, '{"score": 9}', executed="edit")
     assert "prohibited tool execution: edit" in verification["issues"]
+    assert verification["tools_ok"] is False
 
 
 @pytest.mark.parametrize("value,const,ok", [(1, True, False), (True, True, True), (0, False, False),
@@ -2839,7 +2842,7 @@ def test_validator_const_and_enum_use_json_equality(value, const, ok):
                 runner.validate(value, schema)
 
 
-@pytest.mark.parametrize("readable", ["/tmp", "/run", "/"])
+@pytest.mark.parametrize("readable", ["/tmp", "/run", "/", "/proc", "/dev", "/proc/self", "/run/user"])
 def test_local_sandbox_refuses_readable_paths_over_private_roots(tmp_path, monkeypatch, readable):
     import shutil
     if not shutil.which("bwrap"):
@@ -2848,7 +2851,7 @@ def test_local_sandbox_refuses_readable_paths_over_private_roots(tmp_path, monke
     export = tmp_path / "export"
     export.mkdir()
     (tmp_path / "run").mkdir()
-    with pytest.raises(ValueError, match="/tmp or /run"):
+    with pytest.raises(ValueError, match="private /tmp"):
         runner.local_sandbox(None, tmp_path / "run", export, [Path(readable)])
 
 
@@ -2873,3 +2876,12 @@ def test_real_local_ask_export_under_cache_stays_read_only(tmp_path, monkeypatch
     child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True)
     assert child.returncode == 0, child.stderr
     assert (export / "keep.txt").read_text() == "original\n" and not (home / ".cache/other").exists()
+
+
+@pytest.mark.parametrize("items,ok", [([1, 1.0], False), ([1, True], True), ([[1], [1.0]], False), ([{"a": 1}, {"a": True}], True)])
+def test_validator_unique_items_use_json_equality(items, ok):
+    if ok:
+        runner.validate(items, {"uniqueItems": True})
+    else:
+        with pytest.raises(ValueError, match="nonunique"):
+            runner.validate(items, {"uniqueItems": True})

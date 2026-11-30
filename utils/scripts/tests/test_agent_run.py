@@ -3391,3 +3391,32 @@ def test_local_worker_walks_the_worktree_root_as_given(repo, environment):
     env["AGENT_RUN_WORKTREE_ROOT"] = "/proc/self/root" + str(Path(env["AGENT_RUN_WORKTREE_ROOT"]))
     p = invoke(environment, "local", "--repo", repo, "--brief", brief)
     assert p.returncode != 0 and "private /tmp" in p.stderr, p.stdout + p.stderr
+
+
+def test_local_refuses_run_state_under_a_private_root(repo, environment):
+    env, brief = environment
+    env["AGENT_RUN_HOME"] = f"/run/user/{os.getuid()}/agent-run-test-state"
+    for args in (["local", "--repo", repo], ["ask", "--model", "local", "--repo", repo]):
+        p = invoke(environment, *args, "--brief", brief)
+        assert p.returncode != 0 and "AGENT_RUN_HOME" in p.stderr, p.stdout + p.stderr
+    assert not Path(env["AGENT_RUN_HOME"]).exists()
+
+
+def test_real_local_sandbox_nested_symlinked_inputs(host_tmp, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = host_tmp / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    repos = host_tmp / "srv-repos"
+    (repos / "project").mkdir(parents=True)
+    (repos / "project/README.md").write_text("project\n")
+    (home / "src").symlink_to(repos)
+    run = host_tmp / "run"
+    run.mkdir()
+    command = runner.local_sandbox(None, run, home / "src", [home / "src/project"])
+    script = f"print(open({str(home / 'src/project/README.md')!r}).read().strip())\n"
+    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip() == "project"

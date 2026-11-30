@@ -435,7 +435,9 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
         # that target (inside another input the original link already resolves), so every access
         # goes through the one mount the masks below apply to.
         binds = ["--ro-bind", str(path), str(path)]
-        if given != path and ".." not in given.parts and not any(given.is_relative_to(o) for o in sources):
+        # (a name under another input's given name resolves through that input's alias).
+        if given != path and ".." not in given.parts and not any(given.is_relative_to(o) for o in sources) \
+                and not any(o != given and given.is_relative_to(o) for o in inputs):
             aliases.append(("--symlink", str(path), str(given)))
         # An ancestor of an overlay or of the cache goes first, so the overlay stays writable
         # and the cache private; anything else is bound after the overlays so it stays read-only.
@@ -1758,6 +1760,11 @@ def prepare(args, root):
     if args.lane in {"sol", "local"}:
         refuse_temporary_repo(repo)
         args.worker_path = refuse_overlapping_layout(repo, root, args.worktree_root, args.run_id)
+    if args.lane == "local" or (args.lane == "ask" and getattr(args, "model", None) == "local"):
+        state_given = os.environ.get("AGENT_RUN_HOME", "~/.local/state/agent-runs")
+        if reaches_private_root(state_given) or covers_private_root(root):
+            raise ValueError(f"agent-run state {state_given} is or reaches into the Local sandbox's private /tmp, "
+                             "/run, /proc or /dev; set AGENT_RUN_HOME elsewhere")
     if args.lane == "ask" and getattr(args, "model", None) == "local":  # before a slot or run directory
         # The seat reads by the given names: walking each, through every link hop, must never
         # enter a private root. The brief is inlined; nothing beside it is bound.

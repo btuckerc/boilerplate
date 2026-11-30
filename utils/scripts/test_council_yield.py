@@ -222,7 +222,7 @@ def test_neon_reads_council_dir_json_and_bounces(receipts, capsys):
 
 def test_neon_prefers_agent_run_receipts_when_present(receipts, capsys):
     _, create = receipts
-    create("2026-11-22-demo-neon-r1", score=9.1, seconds=45, model="gemini-4-neon", effort="high")
+    create("2026-11-22-demo-neon-r1", score=9.1, seconds=45, model="gemini-4-neon", effort="high", harness="agy-acp")
     run_dir = module.COUNCIL_DIR / "2026-11-22-demo"
     run_dir.mkdir()
     (run_dir / "neon-r1.json").write_text(json.dumps({"score": 1.0}))
@@ -326,7 +326,7 @@ def test_neon_credit_requires_a_neon_receipt(receipts, capsys):
     _, create = receipts
     create("2026-11-08-demo-neon-r1", model="gpt-6.2-sol")
     assert module.main(["add", "2026-11-08-demo", "5", "neon=1/0/0", "--dry-run"]) == 1
-    assert "a neon seat run served" in capsys.readouterr().err
+    assert "a neon seat run must use the agy-acp harness" in capsys.readouterr().err
 
 
 def test_failed_launch_of_another_model_does_not_block_the_verified_retry(receipts, capsys):
@@ -358,3 +358,10 @@ def test_unscored_runs_add_no_rounds_or_time(receipts, model_ok):
     (path / "meta.json").write_text(json.dumps(meta))
     seat = module.read_seat(home, "2026-11-08-demo", "local")
     assert seat["seconds"] == 60 and 2 not in seat["rounds"]  # receipt flags are not trusted
+
+
+def test_local_model_named_neon_is_not_neon(receipts, capsys):
+    _, create = receipts
+    create("2026-11-08-demo-neon-r1", harness="omp", model="Neon-27B", effort="medium")
+    assert module.main(["add", "2026-11-08-demo", "5", "neon=1/0/0", "--dry-run"]) == 1
+    assert "must use the agy-acp harness" in capsys.readouterr().err

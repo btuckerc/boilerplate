@@ -30,7 +30,7 @@ COUNCIL_DIR = Path.home() / ".local/state/council"
 YIELD = COUNCIL_DIR / "yield.tsv"
 HEADER = ["date", "slug", "seat", "model", "lines", "rounds", "alone", "shared", "declined", "cost_usd", "active_s"]
 SEATS = {"sol", "fable", "astra", "opus", "local", "neon"}
-HARNESS = {"sol": "codex", "astra": "codex", "fable": "claude", "opus": "claude", "local": "omp"}
+HARNESS = {"sol": "codex", "astra": "codex", "fable": "claude", "opus": "claude", "local": "omp", "neon": "agy-acp"}
 COUNTS = re.compile(r"^(?P<seat>[^=]+)=(?P<alone>\d+)/(?P<shared>\d+)/(?P<declined>\d+)$")
 RUN = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})-(?P<slug>[A-Za-z0-9][A-Za-z0-9_-]*)$")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")

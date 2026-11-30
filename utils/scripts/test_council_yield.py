@@ -216,7 +216,7 @@ def test_neon_reads_council_dir_json_and_bounces(receipts, capsys):
                          "lines": "42", "rounds": "2", "alone": "2", "shared": "1", "declined": "0",
                          "cost_usd": "", "active_s": ""}
     assert module.main(["summary"]) == 0
-    assert "| neon | gemini-4-neon | 1 | 2 | 3 | 0 | 0.0 | 0.00 | 1 | - |" in capsys.readouterr().out
+    assert "| neon | gemini-4-neon | 1 | 2 | 3 | 0 | - | 0.00 | 1 | - |" in capsys.readouterr().out
 
 
 def test_neon_prefers_agent_run_receipts_when_present(receipts, capsys):
@@ -265,3 +265,25 @@ def test_summary_reports_active_hours_for_the_current_model(receipts, capsys):
                                  rounds="1", alone=1, shared=0, declined=0, cost_usd="", active_s="720"))
     assert module.main(["summary"]) == 0
     assert "| local | DaisyRose | 5 | 5 | 5 | 0 | 1.0 | 0.00 | 5 | - |" in capsys.readouterr().out
+
+
+def test_unverified_bounce_never_displaces_a_verified_score(receipts):
+    home, create = receipts
+    create("2026-11-08-demo-local-r1", model="DaisyRose", effort="medium", score=8.0)
+    create("2026-11-08-demo-local-r1-bounce", model="DaisyRose", effort="medium", score=4.0, state="unverified")
+    create("2026-11-08-demo-local-r2", model="other", effort="medium", score=9.0, state="failed")
+    seat = module.read_seat(home, "2026-11-08-demo", "local")
+    assert seat["model"] == "DaisyRose:medium" and seat["rounds"][1]["score"] == 8.0
+    assert seat["rounds"][2]["score"] is None
+
+
+def test_summary_marks_unmeasured_active_time(receipts, capsys):
+    with module.YIELD.open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=module.HEADER, delimiter="\t")
+        writer.writeheader()
+        for seat, active in [("neon", ""), ("neon", ""), ("sol", "3600"), ("sol", "")]:
+            writer.writerow(dict(date="2026-11-30", slug=seat + active, seat=seat, model="m:x", lines="0",
+                                 rounds="1", alone=0, shared=0, declined=0, cost_usd="", active_s=active))
+    assert module.main(["summary"]) == 0
+    out = capsys.readouterr().out
+    assert "| neon | m | 2 | 0 | 0 | - | - |" in out and "| sol | m | 2 | 0 | 0 | - | 1.0+? |" in out

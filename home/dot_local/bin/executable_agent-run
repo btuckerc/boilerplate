@@ -225,16 +225,27 @@ def local_sandbox(worktree, run, repo, readable=()):
     if resolver.is_relative_to(Path("/run")) and resolver.is_file():
         # Restore DNS configuration only, never host runtime sockets/directories.
         command += ["--ro-bind", str(resolver), str(resolver)]
-    for path in dict.fromkeys(str(Path(str(p)).resolve()) for p in
-                              ([*readable, repo] if worktree is None else readable)):
-        command += ["--ro-bind", path, path]
     profile = Path.home() / ".omp" / "profiles" / "local"
     cache = (Path.home() / ".cache").resolve()
-    cache.mkdir(parents=True, exist_ok=True)
+    overlays = []
     for path in (cache, profile, Path.home() / ".omp" / "natives"):
         path.mkdir(parents=True, exist_ok=True)
-        path = path.resolve()
+        overlays.append(path.resolve())
+    later = []
+    for path in dict.fromkeys(Path(str(p)).resolve() for p in
+                              ([*readable, repo] if worktree is None else readable)):
+        if any(root.is_relative_to(path) for root in (Path("/tmp"), Path("/run"))):
+            raise ValueError(f"readable path {path} would expose the host /tmp or /run; "
+                             "pass the evidence directory itself")
+        # An ancestor of an overlay goes first so the overlay stays writable;
+        # anything else is bound after the overlays so it stays read-only.
+        if any(o.is_relative_to(path) for o in overlays):
+            command += ["--ro-bind", str(path), str(path)]
+        else:
+            later += ["--ro-bind", str(path), str(path)]
+    for path in overlays:
         command += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
+    command += later
     # All paths are resolved: ~/src may be a symlink to /srv.
     repo, run = Path(str(repo)).resolve(), Path(str(run)).resolve()
     child = run / "child"
@@ -701,6 +712,19 @@ def extract_candidate(tar, destination):
             raise ValueError("unsupported candidate archive entry")
 
 
+def json_equal(a, b):
+    """JSON Schema equality: booleans never equal numbers; 1 equals 1.0."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(json_equal, a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(json_equal(a[k], b[k]) for k in a)
+    return type(a) is type(b) and a == b
+
+
 def validate(value, schema, root=None, path="$", depth=0):
     """Validate the JSON Schema subset used by worker schemas; fail closed otherwise."""
     root = schema if root is None else root
@@ -749,9 +773,9 @@ def validate(value, schema, root=None, path="$", depth=0):
     wanted = schema.get("type")
     if wanted is not None and not any(types.get(t, False) for t in (wanted if isinstance(wanted, list) else [wanted])):
         raise ValueError(f"{path}: expected {wanted}")
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(json_equal(value, item) for item in schema["enum"]):
         raise ValueError(f"{path}: not in enum")
-    if "const" in schema and value != schema["const"]:
+    if "const" in schema and not json_equal(value, schema["const"]):
         raise ValueError(f"{path}: const mismatch")
     if isinstance(value, dict):
         missing = set(schema.get("required", [])) - set(value)
@@ -1044,6 +1068,9 @@ def verify_local(run, meta):
     offered = argv[argv.index("--tools") + 1] if "--tools" in argv[:-1] else None
     if offered != ",".join(allowed):
         issues.append(f"local offered tools {offered!r}, expected {','.join(allowed)!r}")
+    for record in jsonl(run / "events.jsonl", issues):
+        if record.get("type") in {"tool_execution_start", "tool_execution_end"} and record.get("toolName") not in allowed:
+            issues.append("prohibited tool execution: " + str(record.get("toolName")))
     for message in messages:
         for part in message.get("content", []):
             if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"} and part.get("name") not in allowed:
@@ -1084,11 +1111,14 @@ def verify_local(run, meta):
         issues.append("local worker did not finish normally")
     final = messages[-1] if messages else {}
     text = "\n".join(p.get("text", "") for p in final.get("content", []) if p.get("type") == "text").strip()
-    # Only the JSON that ends the reply counts: a closing fence, or a raw object.
-    if text.endswith("```") and (start := text.rfind("```", 0, len(text) - 3)) >= 0:
-        text = re.sub(r"^```(?:json)?", "", text[start:-3]).strip()
-    elif not text.startswith("{"):
-        for match in re.finditer(r"\{", text):
+    # Only the JSON that ends the reply counts: the last fenced block (fences are
+    # whole lines, so backticks inside a JSON string never delimit), or a raw
+    # object that starts a line and runs to the end. Anything else fails.
+    fences = list(re.finditer(r"(?m)^```[A-Za-z]*[ \t]*$", text))
+    if len(fences) >= 2 and fences[-1].end() == len(text):
+        text = text[fences[-2].end():fences[-1].start()].strip()
+    else:
+        for match in re.finditer(r"(?m)^\{", text):
             try:
                 value, end = json.JSONDecoder().raw_decode(text, match.start())
             except ValueError:
@@ -1569,7 +1599,9 @@ def launch_locked(args, root, slot, runs):
                        "--tools", ",".join(LOCAL_ASK_TOOLS if lane == "ask" else LOCAL_TOOLS),
                        "--session-dir", str(child / "sessions"), "--max-time", str(args.timeout),
                        "@" + str(run / "prompt.md")]
-            readable = [] if lane == "local" else [brief_path.parent, *getattr(args, "add_dir", [])]
+            readable = [] if lane == "local" else [*getattr(args, "add_dir", [])]
+            if lane == "ask" and not any(Path(r).is_relative_to(brief_path.parent) for r in ("/tmp", "/run")):
+                readable.insert(0, brief_path.parent)
             command = local_sandbox(cwd if lane == "local" else None, run, repo,
                                     [Path(d).expanduser() for d in readable]) + command
             meta["sandbox_probe_ok"] = True

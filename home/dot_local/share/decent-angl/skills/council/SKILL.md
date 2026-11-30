@@ -34,7 +34,10 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   read/grep/glob only on a local slot. `agent-run` fixes model and effort; no
   seat takes a temperature: diversity is model family, effort and emphasis.
 - Availability: Local needs Linux bwrap and the nous endpoint (on a GPU lease
-  the endpoint answers 503 and the seat is skipped). Neon sits only when `agy`
+  the endpoint answers 503 and the seat is skipped), and sits only when the
+  round's diff is under about 400 changed lines (a design packet counts its
+  own size); launch it with `--timeout 900` so it never holds a round. Larger
+  packets ran past 30 minutes at medium and low effort. Neon sits only when `agy`
   directs, via Antigravity's built-in `research` subagent (`Model: "inherit"`,
   read-only sandbox, no network, fresh conversation per round); never launch or
   drive `agy` from another director or the shell. A seat that is unavailable,
@@ -83,10 +86,10 @@ tree cannot leak into a round.
   layout/style checks in `packet.md`. Seats can inspect renders directly
   (Fable and Opus via `Read`, Sol and Astra via `view_image`, Local via `read`,
   Neon via `read_file`, all with absolute paths); still keep concrete
-  layout/style checks for verifiable measurements and list uncaptured states under untested. If
-  appearance changes in a later round, render `<run>/captures-rN/` from that
-  round's tree and rerun affected layout/style checks (later briefs: see Next
-  round).
+  layout/style checks for verifiable measurements and list uncaptured states
+  under untested. If appearance changes in a later round, render
+  `<run>/captures-rN/` from that round's tree and rerun affected layout/style
+  checks (later briefs: see Next round).
 - One concern per council. For mixed work, tell the user and suggest
   splitting the work itself; never clip a diff silently.
 - Round 0 is an optional design question before any code exists: the packet

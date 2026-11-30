@@ -8,7 +8,8 @@ add RUN LINES SEAT=ALONE/SHARED/DECLINED ... [NAME ...] [--dry-run]
     Bare NAMEs identify unscored ask runs. Append one yield.tsv row per seat.
 summary [--last N]
     Per seat on its current model: scored runs, verified findings alone in the
-    last N runs, cost per verified finding and declined share.
+    last N runs, declined share, active hours ("+?" when some are unmeasured,
+    "-" when none are), cost per verified finding.
 """
 from __future__ import annotations
 
@@ -100,7 +101,8 @@ def _receipt(path: Path) -> dict:
             raise ValueError("missing model or effort")
         result_path = path / "result.json"
         result = json.loads(result_path.read_text()) if result_path.exists() else {}
-        score = result.get("score") if isinstance(result, dict) else None
+        # Only a verified, completed seat run carries a score; others count for time and cost.
+        score = result.get("score") if isinstance(result, dict) and meta.get("state") == "ok" else None
         if score is not None and (not _number(score) or not 0 <= score <= 10):
             raise ValueError("score must be a number from 0 to 10")
         cost = _claude_cost(path / "events.jsonl") if meta["child"]["harness"] == "claude" else None
@@ -291,8 +293,9 @@ def summary(args: argparse.Namespace) -> int:
         recent = sum(int(row["alone"]) for row in rows[-args.last:])
         share = f"{100 * declined / (verified + declined):.0f}" if verified + declined else "-"
         per = f"{cost / verified:.2f}" if verified and not unknown else "-"
-        active = sum(float(row["active_s"] or 0) for row in rows) / 3600
-        print(f"| {seat} | {model} | {len(rows)} | {recent} | {verified} | {share} | {active:.1f} | {cost:.2f} | {unknown} | {per} |")
+        timed = [float(row["active_s"]) for row in rows if row["active_s"].strip()]
+        active = f"{sum(timed) / 3600:.1f}" + ("" if len(timed) == len(rows) else "+?") if timed else "-"
+        print(f"| {seat} | {model} | {len(rows)} | {recent} | {verified} | {share} | {active} | {cost:.2f} | {unknown} | {per} |")
     return 0
 
 

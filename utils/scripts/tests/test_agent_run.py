@@ -2629,11 +2629,14 @@ def test_local_ask_is_read_only_on_a_local_slot(tmp_path, environment, monkeypat
         assert "read-only consult" in prompt and "checks_run list" not in prompt
         raise ValueError("inspected command")
     monkeypatch.setattr(runner, "execute", inspect)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
     assert runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(brief),
-                        "--schema", str(schema)]) == 1
+                        "--schema", str(schema), "--add-dir", str(evidence)]) == 1
     _, meta = last_run(environment)
     assert meta["error"] == "inspected command"
     assert slots == [True] and sandboxes[0][0] is None and Path(sandboxes[0][2]) == export.resolve()
+    assert sandboxes[0][3] == [brief.parent, evidence]
 
 
 def test_real_local_ask_sandbox_writes_only_child(tmp_path, monkeypatch):
@@ -2727,7 +2730,7 @@ def test_verify_local_refuses_prose_after_the_object(tmp_path):
         runner.verify_local(tmp_path, meta)
 
 
-def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None):
+def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None, executed=None):
     model = "local-model"
     message = {"role": "assistant", "provider": "vllm", "model": model,
                "content": [{"type": "text", "text": text}], "stopReason": "stop"}
@@ -2738,6 +2741,9 @@ def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None):
     events = [{"type": "session", "id": "session"}]
     if event_tool:
         events.append({"type": "message_end", "message": dict(message, content=[{"type": "toolCall", "name": event_tool}])})
+    if executed:
+        events += [{"type": "tool_execution_start", "toolCallId": "t1", "toolName": executed},
+                   {"type": "tool_execution_end", "toolCallId": "t1", "toolName": executed}]
     events.append({"type": "message_end", "message": message})
     write_records(tmp_path / "events.jsonl", events)
     allowed = runner.LOCAL_ASK_TOOLS if lane == "ask" else runner.LOCAL_TOOLS
@@ -2759,7 +2765,9 @@ def test_verify_local_rejects_prohibited_tool_seen_only_in_events(tmp_path):
 
 
 @pytest.mark.parametrize("text,score", [
-    ('Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 6}', 6),
+    ('Example:\n```json\n{"score": 9}\n```\nActual answer:\n{"score": 6}', 6),
+    ('```json\n{"score": 6, "claim": "use ``` fences"}\n```', 6),
+    ('Result:\n```JSON\n{"score": 6}\n```', 6),
     ('Draft:\n```json\n{"score": 9}\n```\nFinal:\n```json\n{"score": 6}\n```', 6),
     ('Earlier {"score": 9} then\n{"score": 6, "nested": {"a": 1}}', 6)])
 def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, score):
@@ -2767,9 +2775,13 @@ def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, sc
     assert json.loads((tmp_path / "result.json").read_text())["score"] == score
 
 
-def test_verify_local_refuses_example_json_before_an_invalid_final_answer(tmp_path):
+@pytest.mark.parametrize("text", [
+    'Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 9,',
+    'Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 6}',
+    'Actual answer:\n{"result": {"score": 9, "verdict": "APPROVE"}'])
+def test_verify_local_refuses_replies_that_do_not_end_in_one_complete_object(tmp_path, text):
     with pytest.raises(ValueError):
-        _local_reply(tmp_path, 'Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 9,')
+        _local_reply(tmp_path, text)
 
 
 def test_validator_accepts_large_integers():
@@ -2809,3 +2821,55 @@ def test_real_local_ask_sandbox_reads_add_dirs_under_tmp_and_keeps_overlays_unde
         assert not (home / "home-file").exists()
     finally:
         shutil.rmtree(extra)
+
+
+def test_verify_local_rejects_prohibited_tool_execution_event(tmp_path):
+    verification = _local_reply(tmp_path, '{"score": 9}', executed="edit")
+    assert "prohibited tool execution: edit" in verification["issues"]
+
+
+@pytest.mark.parametrize("value,const,ok", [(1, True, False), (True, True, True), (0, False, False),
+                                            (1.0, 1, True), ([1], [True], False), ({"a": True}, {"a": 1}, False)])
+def test_validator_const_and_enum_use_json_equality(value, const, ok):
+    for schema in ({"const": const}, {"enum": [const]}):
+        if ok:
+            runner.validate(value, schema)
+        else:
+            with pytest.raises(ValueError):
+                runner.validate(value, schema)
+
+
+@pytest.mark.parametrize("readable", ["/tmp", "/run", "/"])
+def test_local_sandbox_refuses_readable_paths_over_private_roots(tmp_path, monkeypatch, readable):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    export = tmp_path / "export"
+    export.mkdir()
+    (tmp_path / "run").mkdir()
+    with pytest.raises(ValueError, match="/tmp or /run"):
+        runner.local_sandbox(None, tmp_path / "run", export, [Path(readable)])
+
+
+def test_real_local_ask_export_under_cache_stays_read_only(tmp_path, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = tmp_path / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    export = home / ".cache/export"
+    export.mkdir(parents=True)
+    (export / "keep.txt").write_text("original\n")
+    run = home / ".local/state/run"
+    run.mkdir(parents=True)
+    command = runner.local_sandbox(None, run, export)
+    script = ("import pathlib, sys\n"
+              "try: pathlib.Path('keep.txt').write_text('bad')\n"
+              "except OSError: pass\n"
+              "else: sys.exit('export writable')\n"
+              f"pathlib.Path({str(home / '.cache/other')!r}).write_text('private')\n")
+    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True)
+    assert child.returncode == 0, child.stderr
+    assert (export / "keep.txt").read_text() == "original\n" and not (home / ".cache/other").exists()

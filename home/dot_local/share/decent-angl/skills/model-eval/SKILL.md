@@ -57,7 +57,9 @@ escalation, because it spreads load.
    the named lane itself at its intended effort: for an `agent-run` lane, a
    scratch copy of `agent-run` with only that model-map entry changed (run it
    with `AGENT_RUN_HOME` set to a scratch directory); for an OMP role, a scratch
-   profile. The receipt must show the candidate served with no verification
+   profile. The local lanes and Local seat have no model-map entry: once
+   `nous-eval` promotes a model and the local OMP profile names it, run
+   `agent-run ask --model local` against a scratch `AGENT_RUN_HOME`. The receipt must show the candidate served with no verification
    issue. For a worker or director candidate, run one real bounded task with
    an independent check. For an escalation or audit candidate, run two
    admission controls through the scratch `agent-run audit`: a realistic

@@ -149,13 +149,14 @@ def read_seat(home: Path, slug: str, seat: str) -> dict:
         if seat == "neon":
             return _read_local_neon(COUNCIL_DIR, slug, home)
         raise ReceiptError(f"{seat}: no agent-run runs named {slug}-{seat}-r<N> under {home}")
-    models = {r["model"] for runs in grouped.values() for r, _ in runs}
+    scored = [r for runs in grouped.values() for r, _ in runs if r["score"] is not None]
+    models = {r["model"] for r in scored} or {r["model"] for runs in grouped.values() for r, _ in runs}
     if len(models) != 1:
         raise ReceiptError(f"{seat}: model/effort changed between runs: {', '.join(sorted(models))}")
     rounds = {}
     for number, runs in sorted(grouped.items()):
         # A bounce corrects its original result without creating another round.
-        final, _ = max(runs, key=lambda item: (item[1], item[0]["ended"], item[0]["run"]))
+        final, _ = max(runs, key=lambda item: (item[0]["score"] is not None, item[1], item[0]["ended"], item[0]["run"]))
         rounds[number] = {"score": final["score"], "seconds": sum(r["seconds"] for r, _ in runs),
                           "cost": _sum_cost(r["cost"] for r, _ in runs)}
     return {"seat": seat, "model": models.pop(), "rounds": rounds,
@@ -277,8 +278,8 @@ def summary(args: argparse.Namespace) -> int:
     by_seat = defaultdict(list)
     for row in sorted(_rows(), key=lambda row: row["date"]):
         by_seat[row["seat"].lower()].append(row)
-    print(f"| seat | model | scored runs | alone, last {args.last} | verified | declined % | cost $ | unknown costs | $ per verified |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print(f"| seat | model | scored runs | alone, last {args.last} | verified | declined % | active h | cost $ | unknown costs | $ per verified |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
     for seat, rows in sorted(by_seat.items()):
         model = _base_model(rows[-1]["model"])
         rows = [row for row in rows if _base_model(row["model"]) == model]
@@ -290,7 +291,8 @@ def summary(args: argparse.Namespace) -> int:
         recent = sum(int(row["alone"]) for row in rows[-args.last:])
         share = f"{100 * declined / (verified + declined):.0f}" if verified + declined else "-"
         per = f"{cost / verified:.2f}" if verified and not unknown else "-"
-        print(f"| {seat} | {model} | {len(rows)} | {recent} | {verified} | {share} | {cost:.2f} | {unknown} | {per} |")
+        active = sum(float(row["active_s"] or 0) for row in rows) / 3600
+        print(f"| {seat} | {model} | {len(rows)} | {recent} | {verified} | {share} | {active:.1f} | {cost:.2f} | {unknown} | {per} |")
     return 0
 
 

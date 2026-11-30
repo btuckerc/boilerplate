@@ -91,8 +91,8 @@ CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "hig
 DISABLE_FLAGS = ["--disable", "hooks", "--disable", "multi_agent", "--disable", "plugins",
                  "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
 CLAUDE_TOOLS = {"Read", "Grep", "Glob", "WebSearch", "WebFetch", "StructuredOutput"}
-LOCAL_TOOLS = {"read", "edit", "write", "grep", "glob"}
-LOCAL_ASK_TOOLS = {"read", "grep", "glob"}
+LOCAL_TOOLS = ("read", "edit", "write", "grep", "glob")
+LOCAL_ASK_TOOLS = ("read", "grep", "glob")
 MAX_WORKER_BYTES = 512 * 1024 * 1024
 MAX_JSONL_LINE = 16 * 1024 * 1024
 WORKER_READ_BYTES = contextvars.ContextVar("worker_read_bytes", default=None)
@@ -203,11 +203,13 @@ def profile_snapshot():
 LOCAL_PROFILE_INPUTS = ("RULES.md", "config.yml", "models.yml", "extensions", "skills", "themes")
 
 
-def local_sandbox(worktree, run, repo):
+def local_sandbox(worktree, run, repo, readable=()):
     """Writable worker output and private profile overlays, never caller state.
 
     worktree=None is the read-only consult: nothing but the run's child
     directory and the private overlays is writable, and repo need not be Git.
+    readable directories (and a consult repo) are re-bound read-only after the
+    private /tmp and /run, and before the overlays so an ancestor cannot hide them.
 
     OMP print mode writes SQLite/WAL files, custom-session-files, logs and
     daemon metadata under its profile, and extracts native modules on first
@@ -215,7 +217,7 @@ def local_sandbox(worktree, run, repo):
     """
     bwrap = shutil.which("bwrap")
     if not bwrap:
-        raise RuntimeError("local lane requires bwrap; refusing unsandboxed execution")
+        raise RuntimeError("the nous model requires bwrap; refusing unsandboxed execution")
     command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",
                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
                "--tmpfs", "/tmp", "--tmpfs", "/run"]
@@ -223,6 +225,9 @@ def local_sandbox(worktree, run, repo):
     if resolver.is_relative_to(Path("/run")) and resolver.is_file():
         # Restore DNS configuration only, never host runtime sockets/directories.
         command += ["--ro-bind", str(resolver), str(resolver)]
+    for path in dict.fromkeys(str(Path(str(p)).resolve()) for p in
+                              ([*readable, repo] if worktree is None else readable)):
+        command += ["--ro-bind", path, path]
     profile = Path.home() / ".omp" / "profiles" / "local"
     cache = (Path.home() / ".cache").resolve()
     cache.mkdir(parents=True, exist_ok=True)
@@ -235,9 +240,7 @@ def local_sandbox(worktree, run, repo):
     child = run / "child"
     child.mkdir(exist_ok=True)
     if worktree is None:
-        # The repo is re-bound read-only in case it lives under the writable cache overlay.
-        command += ["--ro-bind", str(repo), str(repo),
-                    "--ro-bind", str(run), str(run), "--bind", str(child), str(child)]
+        command += ["--ro-bind", str(run), str(run), "--bind", str(child), str(child)]
         worktree = repo
     else:
         worktree = Path(str(worktree)).resolve()
@@ -774,7 +777,7 @@ def validate(value, schema, root=None, path="$", depth=0):
         if "pattern" in schema and not re.search(schema["pattern"], value):
             raise ValueError(f"{path}: pattern mismatch")
     if types["number"]:
-        if not math.isfinite(value):
+        if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"{path}: non-finite number")
         for k, bad in (("minimum", value < schema.get("minimum", value)),
                        ("maximum", value > schema.get("maximum", value)),
@@ -1037,6 +1040,14 @@ def verify_local(run, meta):
         issues.append("local events have no assistant output")
     if any(m.get("model") != meta["model"] or m.get("provider") != "vllm" for m in messages):
         issues.append("local events model mismatch")
+    allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
+    offered = argv[argv.index("--tools") + 1] if "--tools" in argv[:-1] else None
+    if offered != ",".join(allowed):
+        issues.append(f"local offered tools {offered!r}, expected {','.join(allowed)!r}")
+    for message in messages:
+        for part in message.get("content", []):
+            if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"} and part.get("name") not in allowed:
+                issues.append("prohibited tool in events: " + str(part.get("name")))
     if len(sessions) == 1:
         session = sessions.pop()
         if re.fullmatch(r"[A-Za-z0-9-]+", session):
@@ -1057,8 +1068,7 @@ def verify_local(run, meta):
     if not meta["child"]["transcript_path"]:
         issues.append("local transcript not found by session id")
     verification["model_ok"], verification["tools_ok"] = verify_messages(
-        transcript, meta["model"], LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS, issues,
-        local=True, root=run / "child")
+        transcript, meta["model"], set(allowed), issues, local=True, root=run / "child")
     records = list(jsonl(transcript, issues, root=run / "child")) if transcript else []
     changes = [r for r in records if r.get("type") == "model_change"]
     thinking = [r for r in records if r.get("type") == "thinking_level_change"]
@@ -1074,21 +1084,18 @@ def verify_local(run, meta):
         issues.append("local worker did not finish normally")
     final = messages[-1] if messages else {}
     text = "\n".join(p.get("text", "") for p in final.get("content", []) if p.get("type") == "text").strip()
-    if text.startswith("```") and text.endswith("```"):
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
+    # Only the JSON that ends the reply counts: a closing fence, or a raw object.
+    if text.endswith("```") and (start := text.rfind("```", 0, len(text) - 3)) >= 0:
+        text = re.sub(r"^```(?:json)?", "", text[start:-3]).strip()
     elif not text.startswith("{"):
-        fenced = re.findall(r"```(?:json)?\s*\n(.*?)\n```", text, re.S)
-        if fenced:
-            text = fenced[-1].strip()
-        else:  # prose, then the raw object on its own line: take the object that ends the reply
-            for match in re.finditer(r"^\{", text, re.M):
-                try:
-                    value, end = json.JSONDecoder().raw_decode(text, match.start())
-                except ValueError:
-                    continue
-                if isinstance(value, dict) and not text[end:].strip():
-                    text = text[match.start():]
-                    break
+        for match in re.finditer(r"\{", text):
+            try:
+                value, end = json.JSONDecoder().raw_decode(text, match.start())
+            except ValueError:
+                continue
+            if isinstance(value, dict) and end == len(text):
+                text = text[match.start():]
+                break
     atomic_json(run / "result.json", json.loads(text))
     return verification
 
@@ -1458,9 +1465,7 @@ def launch_locked(args, root, slot, runs):
     if lane == "ask":
         if args.model in CODEX_MODELS:
             model, effort = CODEX_MODELS[args.model]
-        elif omp:
-            pass
-        else:
+        elif not omp:
             model = "claude-opus-5-5" if args.model == "opus" else "fable"
             effort, harness, sandbox = "high", "claude", "tool-allowlist"
     if omp:
@@ -1509,8 +1514,9 @@ def launch_locked(args, root, slot, runs):
                         "granted to local vLLM" if omp else
                         "granted" if network else "not granted; Codex sandbox policy applies")
         acceptance = ("The director runs the acceptance check; you cannot execute processes. "
-                      "In checks_run list the checks you could not run."
-                      if omp else "Run the brief's acceptance check yourself.")
+                      "In checks_run list the checks you could not run." if lane == "local" else
+                      "You cannot execute processes; never claim a check you did not run." if omp else
+                      "Run the brief's acceptance check yourself.")
         prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {args.timeout:g} seconds. Network: {network_note}.\n"
         cwd = repo
         if lane in {"sol", "local"}:
@@ -1560,10 +1566,12 @@ def launch_locked(args, root, slot, runs):
                        "--thinking", effort,
                        "--config", str(overlay), "--no-extensions", "--no-skills", "--no-rules",
                        "--no-context-files", "--no-lsp", "--no-title",
-                       "--tools", "read,grep,glob" if lane == "ask" else "read,edit,write,grep,glob",
+                       "--tools", ",".join(LOCAL_ASK_TOOLS if lane == "ask" else LOCAL_TOOLS),
                        "--session-dir", str(child / "sessions"), "--max-time", str(args.timeout),
                        "@" + str(run / "prompt.md")]
-            command = local_sandbox(cwd if lane == "local" else None, run, repo) + command
+            readable = [] if lane == "local" else [brief_path.parent, *getattr(args, "add_dir", [])]
+            command = local_sandbox(cwd if lane == "local" else None, run, repo,
+                                    [Path(d).expanduser() for d in readable]) + command
             meta["sandbox_probe_ok"] = True
             meta["profile_snapshot_before"] = profile_snapshot()
         elif harness == "claude":

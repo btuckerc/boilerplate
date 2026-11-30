@@ -13,8 +13,8 @@ Browne's tstack `council` and `sol-loop`. Independent first opinions carry
 most of the value and reviewer precision is low, so verification is your job.
 
 First check the trigger. If the user did not say "council", stop: your own
-consult is one `agent-run ask --model sol`. Seats run through `agent-run`; in a
-session where it is unavailable or refuses (`AGENT_LOCAL_ONLY`), say so and stop.
+consult is one `agent-run ask --model sol`. Seats run through `agent-run`; where
+it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
 
 ## Seats
 
@@ -24,7 +24,7 @@ session where it is unavailable or refuses (`AGENT_LOCAL_ONLY`), say so and stop
 | Fable | `fable` | Design & craft: visual, layout, interaction ergonomics and structural quality against existing patterns; improve intended capabilities rather than cutting them |
 | Astra | `astra` (GPT-6.2 Astra high) | Lifecycle: walk real use end to end across modules and over time—handoffs, saved state, upgrades, relaunch and failure recovery |
 | Opus | `opus` (fresh Opus 5.5 high) | Skeptic: packet assumptions, evidence gaps, scope drift and complexity the change adds without need |
-| Local | `local` (nous vLLM model, medium; trial) | Fact-check: test each claim in the packet, docs, comments and test names against the files—stale docs, wrong names, counts and paths, tests that do not test what they say |
+| Local | `local` (nous vLLM model, medium; trial) | Fact-check: compare what the change says (docs, help text, comments, test names, acceptance criteria) with what its code does; trust tool output in the packet (counts, hashes, test runs) unless the files contradict it |
 | Neon | `agy` built-in `research` subagent (`Model: "inherit"`) | Prose & clarity: first-time reader or user view—copy, typography and visual/information hierarchy, docs/CLI clarity and blind spots |
 
 - `council` and `full council` both seat every seat the current director can
@@ -82,8 +82,8 @@ tree cannot leak into a round.
   list round-1 capture paths (with tree id, viewport and state) plus concrete
   layout/style checks in `packet.md`. Seats can inspect renders directly
   (Fable and Opus via `Read`, Sol and Astra via `view_image`, Local via `read`,
-  Neon via `read_file`, all with absolute paths); still keep concrete layout/style checks for
-  verifiable measurements and list uncaptured states under untested. If
+  Neon via `read_file`, all with absolute paths); still keep concrete
+  layout/style checks for verifiable measurements and list uncaptured states under untested. If
   appearance changes in a later round, render `<run>/captures-rN/` from that
   round's tree and rerun affected layout/style checks (later briefs: see Next
   round).
@@ -269,5 +269,7 @@ ship or update the PR, otherwise in the final reply.
 Seats are added, dropped or upgraded only through the council lane in
 `model-eval`, and the user decides. Each `agent-run` seat is one
 `agent-run ask --model` choice: changing its model or effort is a change to
-`agent-run`'s model map and this table (Neon instead inherits `agy`'s director
-model).
+`agent-run`'s model map and this table. Neon inherits `agy`'s director model;
+Local is whatever nous serves (the local OMP profile, promoted through
+`nous-eval`), so a new local model reruns the admission pair and restarts the
+trial.

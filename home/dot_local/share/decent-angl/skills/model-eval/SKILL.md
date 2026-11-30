@@ -84,7 +84,8 @@ escalation, because it spreads load.
    (`CODEX_MODELS` and the Claude ids in `executable_agent-run`) plus the
    lane text in `director-rules.md` (rendered to `~/.claude/CLAUDE.md` and
    `~/.gemini/GEMINI.md`) and the council seat table; confirm with
-   one `agent-run ask` whose receipt shows no verification issue. The
+   one `agent-run ask` whose receipt shows no verification issue. The Local
+   seat has no model-map entry: it follows the model nous serves. The
    Claude director is `model` and `modelSettings` in the Claude `modify_settings.json`.
    Legacy OMP roles go through `omp-config`: change the IDs in `config.yml`
    roles/`enabledModels` and run `omp-baseline validate`.

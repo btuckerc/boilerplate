@@ -263,18 +263,24 @@ while True:
 """
 
 
+def relay_target(endpoint):
+    """(host, port) of an http://<IP>[:port] endpoint, the only kind the sandbox relays."""
+    url = urllib.parse.urlparse(endpoint)
+    try:
+        ipaddress.ip_address(url.hostname or "")
+        port = url.port or 80
+    except ValueError:
+        port = None
+    # Inside, OMP sends Host: 127.0.0.1:<port>; an IP-literal endpoint ignores it, while a
+    # hostname endpoint may route on it.
+    if url.scheme != "http" or port is None or url.username or url.password:
+        raise RuntimeError(f"local endpoint {endpoint!r}: the sandbox model relay needs http://<IP address>[:port]")
+    return url.hostname, port
+
+
 def model_relay(endpoint):
     """Serve a private Unix socket that relays to the local model endpoint (daemon threads)."""
-    url = urllib.parse.urlparse(endpoint)
-    host, port = url.hostname, url.port or 80
-    try:
-        ipaddress.ip_address(host or "")
-    except ValueError:
-        host = None
-    # Inside, OMP sends Host: 127.0.0.1:<port>; an IP-literal endpoint ignores it, while a
-    # hostname endpoint may route on it, so only http://<IP>[:port] endpoints are relayed.
-    if url.scheme != "http" or host is None:
-        raise RuntimeError("the sandbox model relay needs an http://<IP address>[:port] local endpoint")
+    host, port = relay_target(endpoint)
     folder = Path(tempfile.mkdtemp(prefix="agent-run-", dir=os.environ.get("XDG_RUNTIME_DIR") or None))
     path = folder / "model.sock"
     server = socket.socket(socket.AF_UNIX)
@@ -375,6 +381,10 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     else:
         worktree = Path(str(worktree)).resolve()
         caller = Path(git(repo, "rev-parse", "--show-toplevel").decode().strip()).resolve()
+        for path in (caller, worktree, repo):
+            if covers_private_root(path):
+                raise ValueError(f"local worker path {path} is or reaches into the sandbox's private /tmp, /run, "
+                                 "/proc or /dev")
         command += ["--ro-bind", str(caller), str(caller),
                     "--bind", str(worktree), str(worktree),
                     "--ro-bind", str(run), str(run), "--bind", str(child), str(child)]
@@ -383,6 +393,9 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
         for tree in (repo, worktree):
             for option in ("--git-common-dir", "--absolute-git-dir"):
                 path = Path(git(tree, "rev-parse", "--path-format=absolute", option).decode().strip()).resolve()
+                if covers_private_root(path):
+                    raise ValueError(f"local worker git directory {path} is or reaches into the sandbox's private "
+                                     "/tmp, /run, /proc or /dev")
                 command += ["--ro-bind", str(path), str(path)]
         command += ["--ro-bind", str(worktree / ".git"), str(worktree / ".git")]
     # /var/run is normally a symlink to /run; mask it independently otherwise.
@@ -1586,9 +1599,7 @@ def local_configuration():
             model = match.group(1)
     if not endpoint or not model:
         raise RuntimeError("local vLLM endpoint/model absent from local profile")
-    url = urllib.parse.urlparse(endpoint)
-    if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
-        raise RuntimeError("invalid local vLLM endpoint")
+    relay_target(endpoint)  # format first, so a bad endpoint is named rather than probed
     # No proxy redirect/fallback: a failed local service must never reach cloud.
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):

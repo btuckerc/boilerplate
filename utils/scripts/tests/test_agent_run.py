@@ -1,3 +1,4 @@
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -35,6 +36,26 @@ quota = load("agent_quota", QUOTA)
 
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
+
+
+REAL_TMP_TESTS = {"test_r2_refuses_real_tmp_repo_before_dispatch", "test_a3_state_temp_overlap_refused_without_state"}
+
+
+@pytest.fixture
+def tmp_path(request, tmp_path_factory):
+    # Sandbox inputs may not live under the sandbox's private /tmp, so this module's
+    # temporary directories live under /var/tmp (REAL_TMP_TESTS keep pytest's).
+    if request.node.originalname in REAL_TMP_TESTS:
+        yield tmp_path_factory.mktemp("real-tmp")
+        return
+    if runner.covers_private_root(Path("/var/tmp").resolve()):
+        pytest.skip("/var/tmp is under /tmp")
+    path = Path(tempfile.mkdtemp(prefix="agent-run-test-", dir="/var/tmp")).resolve()
+    yield path
+    for folder, _, _ in os.walk(path):  # audit trees are made read-only on purpose
+        with contextlib.suppress(OSError):
+            os.chmod(folder, 0o700)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.fixture
@@ -2652,7 +2673,7 @@ def test_local_ask_is_read_only_on_a_local_slot(tmp_path, environment, monkeypat
     _, meta = last_run(environment)
     assert meta["error"] == "inspected command"
     assert slots == [True] and sandboxes[0][0] is None and Path(sandboxes[0][2]) == export.resolve()
-    assert sandboxes[0][3] == [evidence]  # the brief's parent is under /tmp: skipped, the brief is inlined
+    assert sandboxes[0][3] == [brief.parent, evidence]
 
 
 def test_real_local_ask_sandbox_writes_only_child(host_tmp, monkeypatch):
@@ -3069,3 +3090,23 @@ def test_verify_local_flags_transcript_only_tool_results(tmp_path):
 def test_model_relay_needs_an_http_ip_endpoint(endpoint):
     with pytest.raises(RuntimeError, match="IP address"):
         runner.model_relay(endpoint)
+
+
+def test_local_worker_refuses_a_checkout_under_a_private_root(monkeypatch, tmp_path):
+    monkeypatch.setattr(runner.shutil, "which", lambda _: "/fake/bwrap")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(runner, "git", lambda repo, *args: b"/run/user/1000/review-checkout\n")
+    (tmp_path / "run").mkdir()
+    with pytest.raises(ValueError, match="private /tmp"):
+        runner.local_sandbox(tmp_path / "worktree", tmp_path / "run", tmp_path / "repo")
+
+
+def test_local_configuration_names_a_non_ip_endpoint_before_probing(tmp_path, monkeypatch):
+    agent = tmp_path / ".omp/profiles/local/agent"
+    agent.mkdir(parents=True)
+    (agent / "models.yml").write_text("providers:\n  vllm:\n    baseUrl: https://127.0.0.1:9/v1\n"
+                                      "    models:\n      - id: m\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(runner.Path, "home", lambda: tmp_path)
+    with pytest.raises(RuntimeError, match="needs http://<IP address>"):
+        runner.local_configuration()

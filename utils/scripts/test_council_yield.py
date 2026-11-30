@@ -352,3 +352,9 @@ def test_unverified_neon_receipt_falls_back_to_the_saved_result(receipts, capsys
     (module.COUNCIL_DIR / "2026-11-08-demo/neon-r1.json").write_text(json.dumps({"score": 9}))
     seat = module.read_seat(home, "2026-11-08-demo", "neon")
     assert seat["model"] == "gemini-4-neon:inherit" and seat["rounds"][1]["score"] == 9
+
+
+def test_verified_run_reporting_blockers_keeps_its_score(receipts):
+    home, create = receipts
+    create("2026-11-08-demo-sol-r1", score=7.5, state="blockers")
+    assert module.read_seat(home, "2026-11-08-demo", "sol")["rounds"][1]["score"] == 7.5

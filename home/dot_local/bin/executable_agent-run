@@ -1637,10 +1637,12 @@ def launch_locked(args, root, slot, runs):
         atomic_bytes(run / "prompt.md", prompt.encode())
         if omp:
             meta["model"] = local_configuration()
-            # Explicitly pin all auxiliary roles, disable external discovery and
-            # expose only basic coding tools. No fallback, hooks or cloud selector.
+            # Explicitly pin all auxiliary roles, disable external discovery and URL
+            # reads, and expose only basic coding tools. No fallback, hooks or cloud selector.
             overlay = run / "local.yml"
-            atomic_bytes(overlay, ("retry:\n  modelFallback: false\n  enabled: false\nmodelRoles:\n" +
+            # fetch: read would otherwise fetch URLs over the shared host network.
+            atomic_bytes(overlay, ("retry:\n  modelFallback: false\n  enabled: false\nfetch:\n  enabled: false\n"
+                                   "modelRoles:\n" +
                                   "".join(f"  {role}: vllm/{meta['model']}:medium\n" for role in
                                           ("default", "slow", "plan", "vision", "task", "commit", "smol", "tiny"))).encode())
             command = ["omp-local", "-p", "--mode", "json", "--model", "vllm/" + meta["model"],

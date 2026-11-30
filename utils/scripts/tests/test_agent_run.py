@@ -2639,6 +2639,8 @@ def test_local_ask_is_read_only_on_a_local_slot(tmp_path, environment, monkeypat
         assert meta["model"] == "test-local" and meta["worktree"] is None
         prompt = runner.read_bytes(run / "prompt.md").decode()
         assert "read-only consult" in prompt and "checks_run list" not in prompt
+        overlay = runner.read_bytes(Path(command[command.index("--config") + 1])).decode()
+        assert "fetch:\n  enabled: false\n" in overlay  # no URL reads over the shared network
         raise ValueError("inspected command")
     monkeypatch.setattr(runner, "execute", inspect)
     evidence = tmp_path / "evidence"

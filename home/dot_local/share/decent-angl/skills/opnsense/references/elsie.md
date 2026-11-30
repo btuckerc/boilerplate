@@ -57,7 +57,7 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
 - DNS as clt: dnsmasq on 53053, Unbound forwards `home.arpa` and `78.77.10.in-addr.arpa`
   to it, `private-domain home.arpa,plex.direct,local.hexos.com` (exempts `*.plex.direct` and
   `*.local.hexos.com` from DNS rebind protection so LAN Plex and HexOS Local TLS resolve),
-  Unbound overrides `photos.weavedweb.com` and `drive.weavedweb.com` -> `10.77.78.124` (Split-DNS
+  Unbound overrides `photos.weavedweb.com`, `drive.weavedweb.com` and `read.weavedweb.com` (`ceb12d7b`) -> `10.77.78.124` (Split-DNS
   direct LAN HTTPS), DNSSEC, prefetch, aggressive NSEC, serve-expired (TTL 86400, client timeout
   1800 ms), msg/rrset cache 64m/128m.
 - TV-only Unbound DNSBL & DNS enforcement (`samsung-tv`, `10.77.78.173/32` only; rest of LAN
@@ -163,6 +163,7 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Change log
 
+- 2026-11-30 Added Unbound Split-DNS override `read.weavedweb.com -> 10.77.78.124` (`ceb12d7b-c982-49b0-9f34-b8fc39be29a0`, Storyteller on `macmini` behind Vision Caddy). Verified `dig +short @10.77.78.1 read.weavedweb.com` `(none) -> 10.77.78.124`; LAN and relay (`193.122.213.33`) HTTPS `/api/health` 200; `photos`/`drive` still 200.
 - 2026-11-28 Cut `photos.weavedweb.com` & `drive.weavedweb.com` over to OCI Always Free `$0/mo` stateless WireGuard TCP/UDP `:443` relay (`193.122.213.33`, `us-ashburn-1` `AD-3`, `VM.Standard.E2.1.Micro`, `nftables` DNAT + BBR + MSS clamping, zero certs on OCI): added outbound `wg1` (`6bd0526a`, peer `4ac089ce`, `10.77.254.6/30 <-> 10.77.254.5/30`) + scoped `wireguard` pass `10.77.254.5/32 -> 10.77.78.124/32:443` (`e2bb1605`), moved Cloudflare `A` records to `193.122.213.33`, disabled `elsie-ddns-sync.timer`, deleted WAN `443` DNAT (`2009e3c3`) and hairpin SNAT (`5ef9fe24`), and shipped `oci-auth-sync` + `vision-ctl relay`. Verified cold reboot of `vision-relay`: `193.122.213.33:443` HTTP/2 200 on `photos` & `drive`, old residential `70.175.223.206:443` closed (timeout), `elsie`/`clt` Split-DNS HTTP/2 200.
 
 - 2026-11-28 Fixed stale-browser Cloudflare `522` and `elsie` LAN DoH hairpin for `photos.weavedweb.com` & `drive.weavedweb.com`: switched Cloudflare `weavedweb.com` SSL/TLS mode `flexible -> full` (Cloudflare edge `104.21.24.200` coalesced/cached requests went from `HTTP/2 522` on Cox-blocked `:80` -> `HTTP/2 200` via `:443`, `LC_WebWeaver` tunnel unaffected), enabled `natreflection=purenat` on WAN 443 DNAT `2009e3c3-55c5-405b-af47-cd838c2e66f1`, and added scoped LAN outbound SNAT `5ef9fe24-3397-4951-86f1-2bca50252dd4` (`lan -> 10.77.78.124:443` -> `lanip`; `elsie` LAN curl to `70.175.223.206:443` went from OPNsense self-signed cert error -> `HTTP/2 200`).

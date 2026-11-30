@@ -13,7 +13,6 @@ import json
 import math
 import os
 from pathlib import Path
-import platform
 import re
 import secrets
 import selectors
@@ -225,16 +224,12 @@ OMP_CAPABILITY_PROVIDERS = ("native", "agents", "agents-md", "agent-plugins", "b
                             "github", "mcp-json", "omp-managed", "omp-plugins", "opencode", "skillshare", "ssh-json",
                             "vscode", "windsurf")
 RELAY_INSIDE = "/run/agent-run-model.sock"
-# Runs first inside the sandbox, as: python3 -I -c LAUNCHER <port|-> <socket|-> <command...>.
-# 1. With a relay, listen on 127.0.0.1:<port> and detach a forwarder (reparented away from
-#    OMP, non-dumpable so nothing in the sandbox can ptrace or write its memory) that relays
-#    each connection to the runner's socket.
-# 2. Install a seccomp filter on everything that follows: no Unix socket can be created, so
-#    no code OMP loads can reach a host socket left visible by the read-only root; no
-#    io_uring or ptrace; x86_64 only (x32 denied, other architectures killed).
-# 3. Exec the command (OMP).
+# Runs first inside the sandbox, as: python3 -I -c LAUNCHER <port> <socket> <command...>:
+# listen on 127.0.0.1:<port>, detach a forwarder (reparented away from OMP and made
+# non-dumpable, so nothing in the sandbox can ptrace it or write its memory) that relays
+# each connection to the runner's socket, then exec the command (OMP).
 LAUNCHER = """
-import ctypes, os, socket, struct, sys, threading
+import ctypes, os, socket, sys, threading
 def pump(src, dst):
     try:
         while data := src.recv(65536):
@@ -260,33 +255,18 @@ def relay(conn):
     conn.close()
     upstream.close()
 libc = ctypes.CDLL(None, use_errno=True)
-if sys.argv[1] != "-":
-    server = socket.socket()
-    server.bind(("127.0.0.1", int(sys.argv[1])))
-    server.listen(16)
-    pid = os.fork()
-    if pid == 0:
-        if os.fork():
-            os._exit(0)
-        libc.prctl(4, 0, 0, 0, 0)
-        while True:
-            threading.Thread(target=relay, args=(server.accept()[0],), daemon=True).start()
-    os.waitpid(pid, 0)
-    server.close()
-def op(code, k, jt=0, jf=0):
-    return struct.pack("HBBI", code, jt, jf, k)
-ALLOW, DENY, KILL = 0x7FFF0000, 0x00050000 | 13, 0x80000000
-program = b"".join([
-    op(0x20, 4), op(0x15, 0xC000003E, 1, 0), op(0x06, KILL),
-    op(0x20, 0), op(0x35, 0x40000000, 0, 1), op(0x06, DENY),
-    op(0x15, 41, 4, 0), op(0x15, 425, 2, 0), op(0x15, 101, 1, 0), op(0x06, ALLOW), op(0x06, DENY),
-    op(0x20, 16), op(0x15, 1, 0, 1), op(0x06, DENY), op(0x06, ALLOW)])
-class Program(ctypes.Structure):
-    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
-buffer = ctypes.create_string_buffer(program)
-filters = Program(len(program) // 8, ctypes.addressof(buffer))
-if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, ctypes.byref(filters), 0, 0):
-    sys.exit("agent-run: seccomp filter not installed: " + os.strerror(ctypes.get_errno()))
+server = socket.socket()
+server.bind(("127.0.0.1", int(sys.argv[1])))
+server.listen(16)
+pid = os.fork()
+if pid == 0:
+    if os.fork():
+        os._exit(0)
+    libc.prctl(4, 0, 0, 0, 0)
+    while True:
+        threading.Thread(target=relay, args=(server.accept()[0],), daemon=True).start()
+os.waitpid(pid, 0)
+server.close()
 os.execvp(sys.argv[3], sys.argv[3:])
 """
 
@@ -350,6 +330,21 @@ def model_relay(endpoint):
 
     threading.Thread(target=accept, daemon=True).start()
     return path
+
+
+def host_unix_sockets():
+    """Resolved paths of pathname Unix sockets bound in this network namespace, outside private roots."""
+    found = set()
+    with contextlib.suppress(OSError):
+        for line in Path("/proc/net/unix").read_text(errors="replace").splitlines()[1:]:
+            fields = line.split(None, 7)
+            if len(fields) == 8 and fields[7].startswith("/"):
+                path = Path(fields[7])
+                with contextlib.suppress(OSError):
+                    path = path.resolve(strict=True)
+                    if stat.S_ISSOCK(path.stat().st_mode) and not covers_private_root(path):
+                        found.add(path)
+    return found
 
 
 RELAY_PORT = 8080  # unprivileged loopback port inside the sandbox's own network namespace
@@ -459,14 +454,18 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     for client in sorted({(Path(f) / name).resolve() for f in folders for name in ("ssh", "scp", "sftp", "sshfs")
                           if (Path(f) / name).is_file()}):
         command += ["--ro-bind", "/dev/null", str(client)]
+    # Every pathname Unix socket bound on the host (outside the private /tmp and /run) is
+    # covered with /dev/null, so nothing in the sandbox can connect to a host service.
+    # Abstract sockets belong to the network namespace, which is private.
+    for socket_path in sorted(host_unix_sockets()):
+        command += ["--ro-bind", "/dev/null", str(socket_path)]
     # SSH keys, config and control sockets stay invisible (mounted last, so no readable
     # bind can re-expose them): an ssh:// read helper finds nothing to authenticate with.
     ssh = (Path.home() / ".ssh").resolve()
     if ssh.is_dir():
         command += ["--tmpfs", str(ssh)]
-    if platform.machine() != "x86_64":
-        raise RuntimeError("the Local sandbox's seccomp filter supports x86_64 only")
-    command += [sys.executable, "-I", "-c", LAUNCHER, *((str(RELAY_PORT), RELAY_INSIDE) if endpoint else ("-", "-"))]
+    if endpoint:
+        command += [sys.executable, "-I", "-c", LAUNCHER, str(RELAY_PORT), RELAY_INSIDE]
     probe = subprocess.run(command + ["true"], env=child_env(), capture_output=True, text=True, cwd="/")
     if probe.returncode:
         raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr.strip())

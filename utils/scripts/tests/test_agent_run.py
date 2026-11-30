@@ -3153,4 +3153,4 @@ def test_real_local_sandbox_code_cannot_reach_a_visible_host_unix_socket(host_tm
     finally:
         listener.close()
     assert child.returncode == 0, child.stderr
-    assert child.stdout.splitlines() == ["blocked 13", "x"]
+    assert child.stdout.splitlines() == ["blocked 111", "x"]  # the host socket path is /dev/null inside

@@ -1,7 +1,7 @@
 ---
 name: council
 description: Multi-model review or design council that loops until the seats are satisfied or progress plateaus. Use only when the user says "council", "full council" or "Sol high council" (a request quoted verbatim as theirs in a handoff counts); seat names or a target ("push a 9.5", "+0.2") in that request shape it. Never self-convene.
-argument-hint: "[full | seat names] [to N | +D] [what to review or decide]"
+argument-hint: "[seat names] [to N | +D] [what to review or decide]"
 ---
 
 # Council
@@ -18,45 +18,44 @@ session where it is unavailable or refuses (`AGENT_LOCAL_ONLY`), say so and stop
 
 ## Seats
 
-| Seat | `agent-run ask --model` / runner | Emphasis (goes in the brief) | Sits |
-| --- | --- | --- | --- |
-| Sol | `sol` (GPT-6.2 Sol xhigh) | Breaker: local invariants, boundary inputs and races, each with a concrete repro | default |
-| Fable | `fable` | Design & craft: visual, layout, interaction ergonomics and structural quality against existing patterns; improve intended capabilities rather than cutting them | default |
-| Astra | `astra` (GPT-6.2 Astra high) | Lifecycle: walk real use end to end across modules and over time—handoffs, saved state, upgrades, relaunch and failure recovery | `full council` or named |
-| Opus | `opus` (fresh Opus 5.5 high) | Skeptic: packet assumptions, evidence gaps, scope drift and complexity the change adds without need | default |
-| Neon | `agy` built-in `research` subagent (`Model: "inherit"`) | Prose & clarity: first-time reader or user view—copy, typography and visual/information hierarchy, docs/CLI clarity and blind spots | default (`agy` director only) |
+| Seat | `agent-run ask --model` / runner | Emphasis (goes in the brief) |
+| --- | --- | --- |
+| Sol | `sol` (GPT-6.2 Sol xhigh) | Breaker: local invariants, boundary inputs and races, each with a concrete repro |
+| Fable | `fable` | Design & craft: visual, layout, interaction ergonomics and structural quality against existing patterns; improve intended capabilities rather than cutting them |
+| Astra | `astra` (GPT-6.2 Astra high) | Lifecycle: walk real use end to end across modules and over time—handoffs, saved state, upgrades, relaunch and failure recovery |
+| Opus | `opus` (fresh Opus 5.5 high) | Skeptic: packet assumptions, evidence gaps, scope drift and complexity the change adds without need |
+| Local | `local` (nous vLLM model, medium; trial) | Fact-check: test each claim in the packet, docs, comments and test names against the files—stale docs, wrong names, counts and paths, tests that do not test what they say |
+| Neon | `agy` built-in `research` subagent (`Model: "inherit"`) | Prose & clarity: first-time reader or user view—copy, typography and visual/information hierarchy, docs/CLI clarity and blind spots |
 
-- "Sol high council" seats Sol alone. Named seats replace the default set.
-- `full council` seats every seat available to the current director (see Neon
-  below).
+- `council` and `full council` both seat every seat the current director can
+  run. "Sol high council" seats Sol alone; named seats replace the set.
 - Seats are read-only: Codex seats run in a read-only sandbox, Claude seats
-  with Read/Grep/Glob/WebSearch/WebFetch only and no MCP. `agent-run` fixes
-  model and effort; no seat takes a temperature: diversity is model family,
-  effort and emphasis.
-- Neon sits only when `agy` is the director, via Antigravity's built-in
-  `research` subagent (`Model: "inherit"`, read-only sandbox, no network, fresh
-  conversation per round; never invoke `agy` from the shell). From Claude Code
-  or any other director, Neon stays pending and unseated until an approved
-  external or API lane exists—never launch or drive `agy` from Claude; a plain
-  `council` there seats Sol, Fable and Opus cleanly, `full council` seats Sol,
-  Fable, Astra and Opus and notes Neon as `agy`-only under seat availability,
-  and a non-`agy` session that explicitly names Neon reports it unavailable,
-  never substitutes, and continues as an incomplete council.
+  with Read/Grep/Glob/WebSearch/WebFetch only and no MCP, Local in bwrap with
+  read/grep/glob only on a local slot. `agent-run` fixes model and effort; no
+  seat takes a temperature: diversity is model family, effort and emphasis.
+- Availability: Local needs Linux bwrap and the nous endpoint (on a GPU lease
+  the endpoint answers 503 and the seat is skipped). Neon sits only when `agy`
+  directs, via Antigravity's built-in `research` subagent (`Model: "inherit"`,
+  read-only sandbox, no network, fresh conversation per round); never launch or
+  drive `agy` from another director or the shell. A seat that is unavailable,
+  even when named, is reported under seat availability, never substituted, and
+  the council continues incomplete.
 - A usable `agent-run` receipt has `model_ok`, `effort_ok` and `sandbox_ok` all
   true: Codex uses rollout evidence; Claude uses API-request effort/model and
-  prompt-snapshot tool evidence; local workers use session changes plus
-  runner-attested bwrap. Missing evidence is unverified, not assumed. Neon's
-  `research` subagent has no `agent-run` receipt (model and effort are
-  inherited, not independently attested); validate its JSON against the round
-  schema before accepting it.
+  prompt-snapshot tool evidence; Local uses session changes plus runner-attested
+  bwrap (worker-writable, not independent attestation). Missing evidence is
+  unverified, not assumed. Neon has no receipt (model and effort inherited);
+  validate its JSON against the round schema before accepting it.
 - Run `agent-quota` before each round and skip a seat whose pool is under 10%
-  (Fable and Opus share the Claude 7-day pool with Claude Code; Claude has no 5-hour
-  limit). Also skip a seat whose run
-  ends other than `ok`, times out, or reports a verification issue (another
-  model served). Report each skip, never substitute, and continue as an
-  incomplete council. `claude no-snapshot` means the Claude pool is unknown:
-  say so rather than treating it as measured. Neon uses the `agy` director's
-  Google AI pool, which `agent-quota` does not measure: note it as unmeasured.
+  (Fable and Opus share the Claude 7-day pool with Claude Code; Claude has no
+  5-hour limit; Local has no quota). Also skip a seat whose run ends other than
+  `ok`, times out, or reports a verification issue (another model served).
+  Report each skip, never substitute, and continue as an incomplete council.
+  `claude no-snapshot` means the Claude pool is unknown: say so rather than
+  treating it as measured. Neon's Google AI pool is unmeasured: say so.
+- Local is on trial: after five scored councils on the current local model,
+  put its `council-yield summary` row (verified findings it alone found,
+  declined rate, active time) to Tucker for keep or drop.
 
 ## Packet
 
@@ -81,9 +80,9 @@ tree cannot leak into a round.
   the key viewports/states into `<run>/captures-rN/` using self-describing
   filenames (`<tree7>-<viewport>-<state>.png`, never burned onto the image) and
   list round-1 capture paths (with tree id, viewport and state) plus concrete
-  layout/style checks in `packet.md`. All five seats can inspect renders
-  directly (Fable and Opus via `Read`, Sol and Astra via `view_image`, Neon via
-  `read_file` with absolute paths); still keep concrete layout/style checks for
+  layout/style checks in `packet.md`. Seats can inspect renders directly
+  (Fable and Opus via `Read`, Sol and Astra via `view_image`, Local via `read`,
+  Neon via `read_file`, all with absolute paths); still keep concrete layout/style checks for
   verifiable measurements and list uncaptured states under untested. If
   appearance changes in a later round, render `<run>/captures-rN/` from that
   round's tree and rerun affected layout/style checks (later briefs: see Next

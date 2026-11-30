@@ -8,6 +8,7 @@ import fcntl
 import functools
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -91,6 +92,7 @@ DISABLE_FLAGS = ["--disable", "hooks", "--disable", "multi_agent", "--disable", 
                  "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
 CLAUDE_TOOLS = {"Read", "Grep", "Glob", "WebSearch", "WebFetch", "StructuredOutput"}
 LOCAL_TOOLS = {"read", "edit", "write", "grep", "glob"}
+LOCAL_ASK_TOOLS = {"read", "grep", "glob"}
 MAX_WORKER_BYTES = 512 * 1024 * 1024
 MAX_JSONL_LINE = 16 * 1024 * 1024
 WORKER_READ_BYTES = contextvars.ContextVar("worker_read_bytes", default=None)
@@ -204,6 +206,9 @@ LOCAL_PROFILE_INPUTS = ("RULES.md", "config.yml", "models.yml", "extensions", "s
 def local_sandbox(worktree, run, repo):
     """Writable worker output and private profile overlays, never caller state.
 
+    worktree=None is the read-only consult: nothing but the run's child
+    directory and the private overlays is writable, and repo need not be Git.
+
     OMP print mode writes SQLite/WAL files, custom-session-files, logs and
     daemon metadata under its profile, and extracts native modules on first
     use. Private overlays accommodate those writes without mutable host inputs.
@@ -226,20 +231,27 @@ def local_sandbox(worktree, run, repo):
         path = path.resolve()
         command += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
     # All paths are resolved: ~/src may be a symlink to /srv.
-    repo, worktree, run = (Path(str(p)).resolve() for p in (repo, worktree, run))
+    repo, run = Path(str(repo)).resolve(), Path(str(run)).resolve()
     child = run / "child"
     child.mkdir(exist_ok=True)
-    caller = Path(git(repo, "rev-parse", "--show-toplevel").decode().strip()).resolve()
-    command += ["--ro-bind", str(caller), str(caller),
-                "--bind", str(worktree), str(worktree),
-                "--ro-bind", str(run), str(run), "--bind", str(child), str(child)]
-    # Protect both linked-worktree metadata and the common repository after
-    # writable mounts, including a --repo subdirectory under ~/.cache.
-    for tree in (repo, worktree):
-        for option in ("--git-common-dir", "--absolute-git-dir"):
-            path = Path(git(tree, "rev-parse", "--path-format=absolute", option).decode().strip()).resolve()
-            command += ["--ro-bind", str(path), str(path)]
-    command += ["--ro-bind", str(worktree / ".git"), str(worktree / ".git")]
+    if worktree is None:
+        # The repo is re-bound read-only in case it lives under the writable cache overlay.
+        command += ["--ro-bind", str(repo), str(repo),
+                    "--ro-bind", str(run), str(run), "--bind", str(child), str(child)]
+        worktree = repo
+    else:
+        worktree = Path(str(worktree)).resolve()
+        caller = Path(git(repo, "rev-parse", "--show-toplevel").decode().strip()).resolve()
+        command += ["--ro-bind", str(caller), str(caller),
+                    "--bind", str(worktree), str(worktree),
+                    "--ro-bind", str(run), str(run), "--bind", str(child), str(child)]
+        # Protect both linked-worktree metadata and the common repository after
+        # writable mounts, including a --repo subdirectory under ~/.cache.
+        for tree in (repo, worktree):
+            for option in ("--git-common-dir", "--absolute-git-dir"):
+                path = Path(git(tree, "rev-parse", "--path-format=absolute", option).decode().strip()).resolve()
+                command += ["--ro-bind", str(path), str(path)]
+        command += ["--ro-bind", str(worktree / ".git"), str(worktree / ".git")]
     # /var/run is normally a symlink to /run; mask it independently otherwise.
     if Path("/var/run").resolve() != Path("/run"):
         command += ["--tmpfs", "/var/run"]
@@ -762,6 +774,8 @@ def validate(value, schema, root=None, path="$", depth=0):
         if "pattern" in schema and not re.search(schema["pattern"], value):
             raise ValueError(f"{path}: pattern mismatch")
     if types["number"]:
+        if not math.isfinite(value):
+            raise ValueError(f"{path}: non-finite number")
         for k, bad in (("minimum", value < schema.get("minimum", value)),
                        ("maximum", value > schema.get("maximum", value)),
                        ("exclusiveMinimum", "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]),
@@ -1021,6 +1035,8 @@ def verify_local(run, meta):
             messages.append(message)
     if not messages:
         issues.append("local events have no assistant output")
+    if any(m.get("model") != meta["model"] or m.get("provider") != "vllm" for m in messages):
+        issues.append("local events model mismatch")
     if len(sessions) == 1:
         session = sessions.pop()
         if re.fullmatch(r"[A-Za-z0-9-]+", session):
@@ -1041,7 +1057,8 @@ def verify_local(run, meta):
     if not meta["child"]["transcript_path"]:
         issues.append("local transcript not found by session id")
     verification["model_ok"], verification["tools_ok"] = verify_messages(
-        transcript, meta["model"], LOCAL_TOOLS, issues, local=True, root=run / "child")
+        transcript, meta["model"], LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS, issues,
+        local=True, root=run / "child")
     records = list(jsonl(transcript, issues, root=run / "child")) if transcript else []
     changes = [r for r in records if r.get("type") == "model_change"]
     thinking = [r for r in records if r.get("type") == "thinking_level_change"]
@@ -1063,6 +1080,15 @@ def verify_local(run, meta):
         fenced = re.findall(r"```(?:json)?\s*\n(.*?)\n```", text, re.S)
         if fenced:
             text = fenced[-1].strip()
+        else:  # prose, then the raw object on its own line: take the object that ends the reply
+            for match in re.finditer(r"^\{", text, re.M):
+                try:
+                    value, end = json.JSONDecoder().raw_decode(text, match.start())
+                except ValueError:
+                    continue
+                if isinstance(value, dict) and not text[end:].strip():
+                    text = text[match.start():]
+                    break
     atomic_json(run / "result.json", json.loads(text))
     return verification
 
@@ -1187,7 +1213,7 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
     with contextlib.ExitStack() as descriptors, open_read(run / "prompt.md") as inp, \
             atomic_stream(output) as out, atomic_stream(run / "stderr.log") as err:
         pass_fds = tuple(lock.fileno() for lock in (runner_lock, slot_lock) if lock is not None)
-        if not setup and meta["lane"] != "local" and command[0] == "codex":
+        if not setup and command[0] == "codex":
             command = list(command)
             # Pass individual files, never a host directory fd, to the child.
             # /dev/fd file aliases also work on macOS; directory traversal needn't.
@@ -1197,7 +1223,7 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
                 descriptors.callback(os.close, fd)
                 pass_fds += (fd,)
                 command[command.index(flag) + 1] = f"/dev/fd/{fd}"
-        if not setup and meta["lane"] == "local":
+        if not setup and (meta["lane"] == "local" or meta.get("child", {}).get("harness") == "omp"):
             meta["sandbox_argv"] = command
             guard = "import runpy,sys; sys.exit(runpy.run_path(sys.argv[1])['local_guard'](sys.argv[2:]))"
             command = [sys.executable, "-I", "-c", guard, str(Path(__file__).resolve()), *command]
@@ -1392,14 +1418,15 @@ def launch(args):
         raise ValueError("name must be 1-128 letters, digits, underscores or hyphens")
     args.run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S") + f"-{args.lane}-{args.name}"
     prepare(args, root)
-    slot = acquire_slot(root, args.lane == "local")
+    local = args.lane == "local" or getattr(args, "model", None) == "local"
+    slot = acquire_slot(root, local)
     waited = slot is None
     if slot is None and args.wait:
         print(f"agent-run: queued for a worker slot, up to {args.wait:g}s", file=sys.stderr, flush=True)
         give_up = time.monotonic() + args.wait
         while slot is None and (left := give_up - time.monotonic()) > 0:
             time.sleep(min(1, left))  # the last scan lands at the deadline
-            slot = acquire_slot(root, args.lane == "local")
+            slot = acquire_slot(root, local)
     if slot is None:
         print("agent-run: all worker slots busy", file=sys.stderr)
         return 75
@@ -1423,17 +1450,20 @@ def launch_locked(args, root, slot, runs):
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
     model, effort = CODEX_MODELS["sol"] if lane in {"sol", "audit"} else ("vllm", "medium")
-    harness = "omp" if lane == "local" else "codex"
+    omp = lane == "local" or (lane == "ask" and args.model == "local")
+    harness = "omp" if omp else "codex"
     sandbox = "workspace-write" if lane == "sol" else "read-only"
     if lane == "sol":
         effort = "high"
     if lane == "ask":
         if args.model in CODEX_MODELS:
             model, effort = CODEX_MODELS[args.model]
+        elif omp:
+            pass
         else:
             model = "claude-opus-5-5" if args.model == "opus" else "fable"
             effort, harness, sandbox = "high", "claude", "tool-allowlist"
-    if lane == "local":
+    if omp:
         sandbox = "bwrap"
     if harness == "codex":
         strict_schema(schema)
@@ -1461,7 +1491,7 @@ def launch_locked(args, root, slot, runs):
             "state": "running", "exit_code": None, "tokens": None, "verification": blank_verification()}
     meta["worker_bytes_read"] = 0
     meta["verification"]["attestation_evidence"] = (
-        "omp-session-worker-writable" if lane == "local" else "transcript" if harness == "claude" else "rollout")
+        "omp-session-worker-writable" if omp else "transcript" if harness == "claude" else "rollout")
     atomic_json(run / "meta.json", meta)
     append_index(root, meta)
     interrupted = [False]
@@ -1476,11 +1506,11 @@ def launch_locked(args, root, slot, runs):
     read_token = None
     try:
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
-                        "granted to local vLLM" if lane == "local" else
+                        "granted to local vLLM" if omp else
                         "granted" if network else "not granted; Codex sandbox policy applies")
         acceptance = ("The director runs the acceptance check; you cannot execute processes. "
                       "In checks_run list the checks you could not run."
-                      if lane == "local" else "Run the brief's acceptance check yourself.")
+                      if omp else "Run the brief's acceptance check yourself.")
         prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {args.timeout:g} seconds. Network: {network_note}.\n"
         cwd = repo
         if lane in {"sol", "local"}:
@@ -1518,7 +1548,7 @@ def launch_locked(args, root, slot, runs):
                 prompt += "\nThis is a read-only consult/extraction. Make no changes.\n"
         prompt += "\nOutput schema:\n" + json.dumps(schema) + "\n"
         atomic_bytes(run / "prompt.md", prompt.encode())
-        if lane == "local":
+        if omp:
             meta["model"] = local_configuration()
             # Explicitly pin all auxiliary roles, disable external discovery and
             # expose only basic coding tools. No fallback, hooks or cloud selector.
@@ -1529,10 +1559,11 @@ def launch_locked(args, root, slot, runs):
             command = ["omp-local", "-p", "--mode", "json", "--model", "vllm/" + meta["model"],
                        "--thinking", effort,
                        "--config", str(overlay), "--no-extensions", "--no-skills", "--no-rules",
-                       "--no-context-files", "--no-lsp", "--no-title", "--tools", "read,edit,write,grep,glob",
+                       "--no-context-files", "--no-lsp", "--no-title",
+                       "--tools", "read,grep,glob" if lane == "ask" else "read,edit,write,grep,glob",
                        "--session-dir", str(child / "sessions"), "--max-time", str(args.timeout),
                        "@" + str(run / "prompt.md")]
-            command = local_sandbox(cwd, run, repo) + command
+            command = local_sandbox(cwd if lane == "local" else None, run, repo) + command
             meta["sandbox_probe_ok"] = True
             meta["profile_snapshot_before"] = profile_snapshot()
         elif harness == "claude":
@@ -1634,7 +1665,7 @@ def launch_locked(args, root, slot, runs):
                 meta["verification"]["issues"].append(issue)
             if terminal not in {"timeout", "cancelled"}:
                 terminal = "unverified"
-        if lane == "local" and meta.get("profile_snapshot_before"):
+        if omp and meta.get("profile_snapshot_before"):
             try:
                 meta["profile_snapshot_after"] = profile_snapshot()
                 if meta["profile_snapshot_after"] != meta["profile_snapshot_before"]:
@@ -1958,7 +1989,7 @@ def main(argv=None):
         if lane in {"sol", "local", "ask"}:
             sub.add_argument("--name")
         if lane == "ask":
-            sub.add_argument("--model", required=True, choices=[*CODEX_MODELS, "opus", "fable"])
+            sub.add_argument("--model", required=True, choices=[*CODEX_MODELS, "opus", "fable", "local"])
             sub.add_argument("--schema")
             sub.add_argument("--add-dir", action="append", default=[], metavar="DIR")
     for lane in ("list", "show", "cancel", "gc"):
@@ -1972,7 +2003,8 @@ def main(argv=None):
         else:
             sub.add_argument("run")
     args = parser.parse_args(argv)
-    if os.environ.get("AGENT_LOCAL_ONLY") == "1" and args.lane not in {"local", "list", "show", "gc", "cancel"}:
+    if (os.environ.get("AGENT_LOCAL_ONLY") == "1" and args.lane not in {"local", "list", "show", "gc", "cancel"}
+            and getattr(args, "model", None) != "local"):
         print("agent-run: AGENT_LOCAL_ONLY=1 refuses cloud workers", file=sys.stderr)
         return 3
     try:

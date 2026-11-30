@@ -883,11 +883,13 @@ def test_local_transcript_model_tools_and_sandbox(tmp_path, bad):
     assert verification["sandbox_ok"] is True
 
 
-def test_verify_local_extracts_trailing_fenced_json(tmp_path):
+@pytest.mark.parametrize("shape", ["fenced", "raw-after-prose"])
+def test_verify_local_extracts_trailing_fenced_json(tmp_path, shape):
     run = tmp_path / "run"
     model = "DaisyRose-27B-Quark-MXFP4"
-    result = {"paths": ["calc.py"], "checks_run": [], "summary": "fixed", "blockers": []}
-    text = f"Fix applied.\n\n```json\n{json.dumps(result)}\n```"
+    result = {"paths": ["calc.py"], "checks_run": [], "summary": "fixed {not json", "blockers": []}
+    text = (f"Fix applied.\n\n```json\n{json.dumps(result)}\n```" if shape == "fenced" else
+            f"\n\nChecked:\n{{braces in prose}}\n- ok\n\n{json.dumps(result)}\n")
     message = {"role": "assistant", "provider": "vllm", "model": model,
                "content": [{"type": "text", "text": text}], "stopReason": "stop"}
     records = [
@@ -2600,3 +2602,125 @@ def test_agy_director_is_recorded_and_its_markers_stay_out_of_workers(environmen
     assert not {"AGENT_RUN_PARENT", "ANTIGRAVITY_CONVERSATION_ID", "AGY_CLI_THEME"} & set(child)
     assert runner.parent_identity({"AGENT_RUN_PARENT": "agy"}) == {"harness": "agy", "session_id": None}
     assert runner.parent_identity({"CLAUDE_CODE_SESSION_ID": "s", "AGENT_RUN_PARENT": "agy"})["harness"] == "claude"
+
+
+def test_local_ask_is_read_only_on_a_local_slot(tmp_path, environment, monkeypatch):
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("AGENT_LOCAL_ONLY", "1")  # the local seat is not a cloud worker
+    export = tmp_path / "tree-r1"  # a council export: not a Git repository
+    export.mkdir()
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"type": "object", "required": ["score"],
+                                  "properties": {"score": {"type": "number"}}}))
+    slots, sandboxes = [], []
+    acquire = runner.acquire_slot
+    monkeypatch.setattr(runner, "acquire_slot", lambda root, local=False: slots.append(local) or acquire(root, local))
+    monkeypatch.setattr(runner, "local_configuration", lambda: "test-local")
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args: sandboxes.append(args) or [])
+    monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
+    def inspect(command, cwd, run, meta, *args, **kwargs):
+        assert command[0] == "omp-local"
+        assert command[command.index("--tools") + 1] == "read,grep,glob"
+        assert meta["lane"] == "ask" and meta["sandbox"] == "bwrap" and meta["child"]["harness"] == "omp"
+        assert meta["model"] == "test-local" and meta["worktree"] is None
+        assert "read-only consult" in runner.read_bytes(run / "prompt.md").decode()
+        raise ValueError("inspected command")
+    monkeypatch.setattr(runner, "execute", inspect)
+    assert runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(brief),
+                        "--schema", str(schema)]) == 1
+    _, meta = last_run(environment)
+    assert meta["error"] == "inspected command"
+    assert slots == [True] and sandboxes[0][0] is None and Path(sandboxes[0][2]) == export.resolve()
+
+
+def test_real_local_ask_sandbox_writes_only_child(tmp_path, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = tmp_path / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    export = tmp_path / "export"
+    export.mkdir()
+    (export / "keep.txt").write_text("original\n")
+    run = tmp_path / "run"
+    run.mkdir()
+    command = runner.local_sandbox(None, run, export)
+    assert command[command.index("--chdir") + 1] == str(export.resolve())
+    script = ("import pathlib, sys\n"
+              f"for path in [pathlib.Path('keep.txt'), pathlib.Path({str(run)!r}) / 'meta.json']:\n"
+              " try: path.write_text('bad')\n"
+              " except OSError: pass\n"
+              " else: sys.exit('wrote ' + str(path))\n"
+              f"pathlib.Path({str(run / 'child')!r}, 'ok').write_text('ok')\n"
+              "print(pathlib.Path('keep.txt').read_text(), end='')\n")
+    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout == "original\n" and (export / "keep.txt").read_text() == "original\n"
+    assert (run / "child/ok").read_text() == "ok" and not (run / "meta.json").exists()
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_validator_rejects_non_finite_numbers(value):
+    with pytest.raises(ValueError, match="non-finite"):
+        runner.validate({"score": value}, {"type": "object", "properties": {"score": {"type": "number",
+                                                                                         "minimum": 0,
+                                                                                         "maximum": 10}}})
+
+
+def test_verify_local_rejects_result_event_from_another_model(tmp_path):
+    model = "local-model"
+    result = {"score": 9}
+    message = {"role": "assistant", "provider": "vllm", "model": model,
+               "content": [{"type": "text", "text": json.dumps(result)}], "stopReason": "stop"}
+    write_records(tmp_path / "child/sessions/time_session.jsonl", [
+        {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+        {"type": "thinking_level_change", "thinkingLevel": "medium"},
+        {"type": "message", "message": dict(message)}])
+    write_records(tmp_path / "events.jsonl", [{"type": "session", "id": "session"},
+                                             {"type": "message_end", "message": dict(message, model="other")}])
+    meta = {"lane": "ask", "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
+            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local"],
+            "child": {"transcript_path": None}}
+    verification = runner.verify_local(tmp_path, meta)
+    assert "local events model mismatch" in verification["issues"]
+
+
+@pytest.mark.parametrize("lane,flagged", [("ask", True), ("local", False)])
+def test_verify_local_ask_rejects_edit_tools(tmp_path, lane, flagged):
+    model = "local-model"
+    message = {"role": "assistant", "provider": "vllm", "model": model,
+               "content": [{"type": "text", "text": json.dumps({"score": 9})}], "stopReason": "stop"}
+    write_records(tmp_path / "child/sessions/time_session.jsonl", [
+        {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+        {"type": "thinking_level_change", "thinkingLevel": "medium"},
+        {"type": "message", "message": dict(message, content=[{"type": "toolCall", "name": "edit"}])},
+        {"type": "message", "message": dict(message)}])
+    write_records(tmp_path / "events.jsonl", [{"type": "session", "id": "session"},
+                                             {"type": "message_end", "message": message}])
+    meta = {"lane": lane, "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
+            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local"],
+            "child": {"transcript_path": None}}
+    verification = runner.verify_local(tmp_path, meta)
+    assert ("prohibited tool: edit" in verification["issues"]) == flagged
+    assert verification["tools_ok"] is (not flagged)
+
+
+def test_verify_local_refuses_prose_after_the_object(tmp_path):
+    model = "local-model"
+    text = 'Here: \n{"score": 9}\nand some trailing prose'
+    message = {"role": "assistant", "provider": "vllm", "model": model,
+               "content": [{"type": "text", "text": text}], "stopReason": "stop"}
+    write_records(tmp_path / "child/sessions/time_session.jsonl", [
+        {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+        {"type": "thinking_level_change", "thinkingLevel": "medium"},
+        {"type": "message", "message": dict(message)}])
+    write_records(tmp_path / "events.jsonl", [{"type": "session", "id": "session"},
+                                             {"type": "message_end", "message": message}])
+    meta = {"lane": "ask", "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
+            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local"],
+            "child": {"transcript_path": None}}
+    with pytest.raises(ValueError):
+        runner.verify_local(tmp_path, meta)

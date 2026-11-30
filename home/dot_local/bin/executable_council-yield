@@ -2,7 +2,7 @@
 """Council accounting from agent-run receipts.
 
 add RUN LINES SEAT=ALONE/SHARED/DECLINED ... [NAME ...] [--dry-run]
-    RUN is <YYYY-MM-DD>-<slug>. Counted seats are sol, fable, astra, opus or neon;
+    RUN is <YYYY-MM-DD>-<slug>. Counted seats are sol, fable, astra, opus, local or neon;
     named ask runs <run>-<seat>-rN (and -bounce) supply rounds and scores (neon
     falls back to ~/.local/state/council/<run>/neon-rN.json when run via agy).
     Bare NAMEs identify unscored ask runs. Append one yield.tsv row per seat.
@@ -28,7 +28,7 @@ from pathlib import Path
 COUNCIL_DIR = Path.home() / ".local/state/council"
 YIELD = COUNCIL_DIR / "yield.tsv"
 HEADER = ["date", "slug", "seat", "model", "lines", "rounds", "alone", "shared", "declined", "cost_usd", "active_s"]
-SEATS = {"sol", "fable", "astra", "opus", "neon"}
+SEATS = {"sol", "fable", "astra", "opus", "local", "neon"}
 COUNTS = re.compile(r"^(?P<seat>[^=]+)=(?P<alone>\d+)/(?P<shared>\d+)/(?P<declined>\d+)$")
 RUN = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})-(?P<slug>[A-Za-z0-9][A-Za-z0-9_-]*)$")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -238,7 +238,7 @@ def add(args: argparse.Namespace) -> int:
                 raise ReceiptError(f"{name}: duplicate entry")
             if match:
                 if name not in SEATS:
-                    raise ReceiptError(f"{name}: counted seat must be sol, fable, astra, opus or neon")
+                    raise ReceiptError(f"{name}: counted seat must be sol, fable, astra, opus, local or neon")
                 counted[name] = match
                 named[name] = read_seat(home, args.run, name)
             else:

@@ -301,7 +301,10 @@ def model_relay(endpoint):
             threading.Thread(target=relay, args=(conn,), daemon=True).start()
 
     threading.Thread(target=accept, daemon=True).start()
-    return path, port
+    return path
+
+
+RELAY_PORT = 8080  # unprivileged loopback port inside the sandbox's own network namespace
 
 
 def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
@@ -382,8 +385,8 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     if endpoint:
         # OMP reaches the model at 127.0.0.1:<port> inside; the profile files that name
         # the endpoint are replaced (in the sandbox only) with that loopback address.
-        socket_path, port = model_relay(endpoint)
-        loopback = urllib.parse.urlparse(endpoint)._replace(netloc=f"127.0.0.1:{port}").geturl()
+        socket_path = model_relay(endpoint)
+        loopback = urllib.parse.urlparse(endpoint)._replace(netloc=f"127.0.0.1:{RELAY_PORT}").geturl()
         command += ["--ro-bind", str(socket_path), RELAY_INSIDE]
         for name in ("models.yml", "config.yml"):
             path = profile / "agent" / name
@@ -391,7 +394,13 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
                 rewritten = run / f"profile-{name}"
                 atomic_bytes(rewritten, text.replace(endpoint, loopback).encode())
                 command += ["--ro-bind", str(rewritten), str(path.resolve())]
-        command += [sys.executable, "-I", "-c", RELAY_CODE, str(port), RELAY_INSIDE]
+    # SSH keys, config and control sockets stay invisible (mounted last, so no readable
+    # bind can re-expose them): an ssh:// read helper finds nothing to authenticate with.
+    ssh = (Path.home() / ".ssh").resolve()
+    if ssh.is_dir():
+        command += ["--tmpfs", str(ssh)]
+    if endpoint:
+        command += [sys.executable, "-I", "-c", RELAY_CODE, str(RELAY_PORT), RELAY_INSIDE]
     probe = subprocess.run(command + ["true"], env=child_env(), capture_output=True, text=True)
     if probe.returncode:
         raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr.strip())

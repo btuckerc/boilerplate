@@ -3022,6 +3022,8 @@ def test_real_local_sandbox_has_no_network_but_the_model_relay(host_tmp, monkeyp
     agent = home / ".omp/profiles/local/agent"
     agent.mkdir(parents=True)
     (agent / "models.yml").write_text(f"providers:\n  vllm:\n    baseUrl: {endpoint}\n")
+    (home / ".ssh").mkdir()
+    (home / ".ssh/id_test").write_text("secret\n")
     monkeypatch.setenv("HOME", str(home))
     export = host_tmp / "export"
     export.mkdir()
@@ -3030,16 +3032,18 @@ def test_real_local_sandbox_has_no_network_but_the_model_relay(host_tmp, monkeyp
     try:
         command = runner.local_sandbox(None, run, export, (), endpoint)
         script = ("import pathlib, socket, sys\n"
-                  f"s = socket.create_connection(('127.0.0.1', {model_port}), timeout=5)\n"
+                  f"s = socket.create_connection(('127.0.0.1', {runner.RELAY_PORT}), timeout=5)\n"
                   "s.sendall(b'ping'); print(s.recv(64).decode())\n"
                   "try: socket.create_connection(('127.0.0.1', %d), timeout=2)\n"
                   "except OSError: print('other blocked')\n"
                   "else: sys.exit('reached a host port')\n"
-                  "print(pathlib.Path(%r).read_text().strip().split()[-1])\n") % (other_port, str(agent / "models.yml"))
+                  "print(pathlib.Path(%r).read_text().strip().split()[-1])\n"
+                  "print(sorted(p.name for p in pathlib.Path(%r).iterdir()))\n") % (
+                      model_port, str(agent / "models.yml"), str(home / ".ssh"))
         child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     finally:
         for server in servers:
             server.shutdown()
     assert child.returncode == 0, child.stderr
-    assert child.stdout.splitlines() == ["model:ping", "other blocked", f"http://127.0.0.1:{model_port}/v1"]
+    assert child.stdout.splitlines() == ["model:ping", "other blocked", f"http://127.0.0.1:{runner.RELAY_PORT}/v1", "[]"]
     assert "--unshare-net" in command

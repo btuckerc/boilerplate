@@ -1734,10 +1734,9 @@ def prepare(args, root):
         args.worker_path = refuse_overlapping_layout(repo, root, args.worktree_root, args.run_id)
     if args.lane == "ask" and getattr(args, "model", None) == "local":  # before a slot or run directory
         brief = Path(args.brief).expanduser()
-        # The seat reads by the given names: every prefix of each, after symlinks, must stay outside
-        # the private roots (as must the brief's own target directory).
-        for path in (args.repo or os.getcwd(), *getattr(args, "add_dir", []), brief.absolute().parent,
-                     brief.resolve().parent):
+        # The seat reads by the given names: walking each (the brief file too, so its directory,
+        # every link hop and its target) must never visit a private root.
+        for path in (args.repo or os.getcwd(), *getattr(args, "add_dir", []), brief):
             if reaches_private_root(path):
                 raise ValueError(f"local consult path {path} is or reaches into the sandbox's private /tmp, /run, "
                                  "/proc or /dev; keep the brief, repo and evidence elsewhere (e.g. ~/.local/state)")

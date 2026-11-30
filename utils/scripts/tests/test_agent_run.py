@@ -3281,3 +3281,23 @@ def test_reaches_private_root_follows_links_through_private_directories(tmp_path
         assert not runner.reaches_private_root(real)
     finally:
         middle.unlink()
+
+
+def test_local_ask_refuses_a_brief_whose_link_chain_visits_run(tmp_path, environment, monkeypatch, capsys):
+    env, _ = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    runtime = Path(f"/run/user/{os.getuid()}")
+    if not os.access(runtime, os.W_OK):
+        pytest.skip("no writable runtime directory")
+    real = tmp_path / "real.md"
+    real.write_text("Review.\n")
+    middle = runtime / f"agent-run-brief-{os.getpid()}-{tmp_path.name}.md"
+    middle.symlink_to(real)
+    brief = tmp_path / "request.md"
+    brief.symlink_to(middle)
+    try:
+        assert runner.main(["ask", "--model", "local", "--repo", str(tmp_path), "--brief", str(brief)]) != 0
+    finally:
+        middle.unlink()
+    assert "private /tmp" in capsys.readouterr().err

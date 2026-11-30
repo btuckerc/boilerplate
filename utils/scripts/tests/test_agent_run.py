@@ -2783,6 +2783,8 @@ def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, sc
 @pytest.mark.parametrize("text", [
     'Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 9,',
     'Answer:\r\n```json\r\n{"score": 9}',
+    'Draft:\n```json title="review"\n{"score": 9}',
+    '{"score": 9, "raw": NaN}',
     'Answer:\n[\n{"score": 9}',
     'Answer:\n[{"score": 9}]',
     'Actual answer: {"review":\n{"score": 9, "verdict": "APPROVE"}',
@@ -2936,3 +2938,8 @@ def test_local_ask_does_not_bind_a_brief_under_run(tmp_path, monkeypatch):
     # A brief's parent under a private root is skipped (the brief is inlined), never refused.
     assert runner.covers_private_root(Path("/run/user/1000"))
     assert runner.covers_private_root(Path("/tmp")) and not runner.covers_private_root(Path("/tmp/x"))
+
+
+def test_print_result_tolerates_non_list_blockers(tmp_path, capsys):
+    meta = {"run": "r", "state": "ok", "lane": "ask", "model": "m", "verification": {"issues": []}}
+    runner.print_result(tmp_path, meta, {"blockers": None, "summary": "s"})

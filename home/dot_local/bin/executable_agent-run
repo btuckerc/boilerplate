@@ -1059,6 +1059,13 @@ def verify_claude(run, meta, cwd):
     return verification
 
 
+def _no_constant(name):
+    raise ValueError(f"non-JSON constant {name}")
+
+
+strict_json = json.JSONDecoder(parse_constant=_no_constant)  # NaN/Infinity are not JSON
+
+
 def verify_local(run, meta):
     verification = blank_verification()
     argv = meta.get("sandbox_argv", [])
@@ -1139,7 +1146,7 @@ def verify_local(run, meta):
     # An earlier complete value (a draft) or brackets in prose are skipped; a
     # value still open at the end of the reply, or an unclosed fence, fails it.
     text = text.replace("\r\n", "\n")
-    fences = list(re.finditer(r"(?m)^```[\w-]*[ \t]*$", text))
+    fences = list(re.finditer(r"(?m)^```[^`\n]*$", text))
     if len(fences) % 2:
         raise ValueError("local reply has an unclosed code fence")
     if fences and fences[-1].end() == len(text):
@@ -1147,7 +1154,7 @@ def verify_local(run, meta):
     else:
         for match in re.finditer(r"[{\[]", text):
             try:
-                value, end = json.JSONDecoder().raw_decode(text, match.start())
+                value, end = strict_json.raw_decode(text, match.start())
             except json.JSONDecodeError as exc:
                 if exc.pos >= len(text):  # JSON that runs off the end: unfinished
                     raise
@@ -1157,7 +1164,7 @@ def verify_local(run, meta):
                     break
                 text = text[match.start():]
                 break
-    atomic_json(run / "result.json", json.loads(text))
+    atomic_json(run / "result.json", strict_json.decode(text))
     return verification
 
 
@@ -1436,7 +1443,8 @@ def print_result(run, meta, result, as_json=False):
     if isinstance(result, dict):
         if result.get("summary"):
             lines.append(str(result["summary"]))
-        lines.extend("blocker: " + str(x) for x in result.get("blockers", []))
+        blockers = result.get("blockers")
+        lines.extend("blocker: " + str(x) for x in (blockers if isinstance(blockers, list) else []))
     lines.extend("verification: " + str(x) for x in meta["verification"]["issues"])
     if meta.get("error"):
         lines.append("error: " + meta["error"])

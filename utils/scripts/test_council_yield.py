@@ -174,7 +174,7 @@ def test_bad_or_duplicate_seat_arguments_are_clear_errors(receipts, capsys, spec
 def test_rejects_model_changes_instead_of_mislabeling_yield(receipts, capsys):
     _, create = receipts
     create("2026-11-08-demo-sol-r1")
-    create("2026-11-08-demo-sol-r2", model="another-model")
+    create("2026-11-08-demo-sol-r2", model="gpt-6.2-sol")
     assert module.main(["add", "2026-11-08-demo", "0", "sol=0/0/0"]) == 1
     assert "model/effort changed" in capsys.readouterr().err
 
@@ -312,3 +312,10 @@ def test_seat_runs_must_come_from_the_seat_harness(receipts, capsys):
     create("2026-11-08-demo-local-r1", harness="codex", model="gpt-6.2-sol")
     assert module.main(["add", "2026-11-08-demo", "0", "local=0/0/0", "--dry-run"]) == 1
     assert "must use the omp harness" in capsys.readouterr().err
+
+
+def test_seat_runs_must_serve_the_seat_model(receipts, capsys):
+    _, create = receipts
+    create("2026-11-08-demo-sol-r1", model="gpt-6.2-astra", effort="high")
+    assert module.main(["add", "2026-11-08-demo", "0", "sol=0/0/0", "--dry-run"]) == 1
+    assert "served gpt-6.2-astra:high" in capsys.readouterr().err

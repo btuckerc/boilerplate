@@ -415,13 +415,17 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     cache = (Path.home() / ".cache").resolve()
     cache.mkdir(parents=True, exist_ok=True)  # the mount point must exist if an ancestor is bound read-only
     search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
-    runtimes = {Path(sys.base_prefix).resolve()}  # the launcher's Python
-    for name in ("omp-local", "omp"):
-        found = shutil.which(name, path=search)
-        if found and Path(found).exists():
-            runtimes.add(Path(found).resolve() if name == "omp-local" else Path(found).resolve().parent)
-            if name == "omp-local":
-                runtimes.add(Path(found).absolute())
+    python = Path(os.path.realpath(sys.executable))  # the base interpreter, never a venv shim
+    runtimes = {Path(sys.base_prefix).resolve(), python.parent}
+    found = shutil.which("omp-local", path=search)
+    if found and Path(found).exists():
+        runtimes.update({Path(found).resolve(), Path(found).absolute()})
+    # The real OMP binary: the first omp on PATH that is not a mise shim (a shim resolves to mise).
+    omp_home = next((Path(os.path.realpath(Path(f) / "omp")).parent for f in search.split(os.pathsep)
+                     if f and (Path(f) / "omp").is_file() and Path(os.path.realpath(Path(f) / "omp")).name != "mise"),
+                    None)
+    if omp_home:
+        runtimes.add(omp_home)
     for path in runtimes:
         if covers_private_root(path):
             raise ValueError(f"runtime {path} is or reaches into the sandbox's private /tmp, /run, /proc or /dev")
@@ -442,7 +446,13 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     inputs = list(dict.fromkeys(Path(str(p)).expanduser().absolute() for p in
                                 ([*readable, repo] if worktree is None else readable)))
     sources = [p.resolve() for p in inputs]
+    for given in inputs:
+        if ".." in given.parts:
+            raise ValueError(f"input {given} contains '..', which may not resolve inside the sandbox; pass "
+                             f"{given.resolve()}")
     for path in dict.fromkeys(sources):
+        if any(path.is_relative_to(Path("/") / name) for name in ("usr", "etc", "opt")):
+            continue  # already shown read-only by the system root
         if covers_private_root(path):
             raise ValueError(f"readable path {path} is or reaches into the sandbox's private /tmp, /run, "
                              "/proc or /dev; copy the evidence elsewhere (e.g. ~/.local/state)")
@@ -528,7 +538,7 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     # absolute entries, and every client found there is unexecutable, so no ControlPath
     # socket anywhere on the host can be reused.
     folders = [f for f in dict.fromkeys(child_env().get("PATH", "").split(os.pathsep)) if os.path.isabs(f)]
-    command += ["--setenv", "PATH", os.pathsep.join(folders)]
+    command += ["--setenv", "PATH", os.pathsep.join([*([str(omp_home)] if omp_home else []), *folders])]
     for client in sorted({(Path(f) / name).resolve() for f in folders for name in ("ssh", "scp", "sftp", "sshfs")
                           if (Path(f) / name).is_file()}):
         command += ["--ro-bind", "/dev/null", str(client)]
@@ -546,7 +556,7 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     if ssh.is_dir():
         command += ["--tmpfs", str(ssh)]
     if endpoint:
-        command += [sys.executable, "-I", "-c", LAUNCHER, str(RELAY_PORT), RELAY_INSIDE]
+        command += [str(python), "-I", "-c", LAUNCHER, str(RELAY_PORT), RELAY_INSIDE]
     probe = subprocess.run(command + ["true"], env=child_env(), capture_output=True, text=True, cwd="/")
     if probe.returncode:
         raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr.strip())
@@ -1794,6 +1804,9 @@ def prepare(args, root):
         # The seat reads by the given names: walking each, through every link hop, must never
         # enter a private root. The brief is inlined; nothing beside it is bound.
         for path in (args.repo or os.getcwd(), *getattr(args, "add_dir", [])):
+            if ".." in Path(path).parts:
+                raise ValueError(f"local consult path {path} contains '..', which may not resolve inside the "
+                                 "sandbox; pass the real path")
             if reaches_private_root(path):
                 raise ValueError(f"local consult path {path} is or reaches into the sandbox's private /tmp, /run, "
                                  "/proc or /dev; keep the repo and evidence elsewhere (e.g. ~/.local/state)")

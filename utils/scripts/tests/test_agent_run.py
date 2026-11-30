@@ -3181,7 +3181,7 @@ def test_local_ask_resolves_dotdot_after_symlinks(tmp_path, environment, monkeyp
     if Path("/var/run").resolve() != Path("/run"):
         pytest.skip("/var/run is not a link to /run here")
     assert runner.main(["ask", "--model", "local", "--repo", "/var/run/../tmp", "--brief", str(brief)]) != 0
-    assert "private /tmp" in capsys.readouterr().err
+    assert "contains '..'" in capsys.readouterr().err
 
 
 def test_reaches_private_root_follows_symlinked_prefixes(tmp_path):
@@ -3456,8 +3456,8 @@ def test_local_sandbox_refuses_a_runtime_under_a_private_root(tmp_path, monkeypa
     folder = runtime / f"agent-run-omp-{os.getpid()}-{tmp_path.name}"
     folder.mkdir()
     (folder / "omp").write_text("")
-    real_which = shutil.which
-    monkeypatch.setattr(runner.shutil, "which", lambda name, **kw: str(folder / "omp") if name == "omp" else real_which(name, **kw))
+    (folder / "omp").chmod(0o755)
+    monkeypatch.setenv("PATH", str(folder) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "run").mkdir()
     (tmp_path / "export").mkdir()
@@ -3514,3 +3514,26 @@ def test_local_sandbox_refuses_an_input_inside_the_profile(tmp_path, monkeypatch
     (tmp_path / "export").mkdir()
     with pytest.raises(ValueError, match="inside the Local profile"):
         runner.local_sandbox(None, tmp_path / "run", tmp_path / "export", [home / ".omp/profiles/local/agent"])
+
+
+
+def test_local_sandbox_skips_a_mise_shim_and_refuses_dotdot(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.shutil, "which", lambda *a, **k: "/usr/bin/bwrap" if a[0] == "bwrap" else None)
+    monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    shims, real = tmp_path / "shims", tmp_path / "install"
+    shims.mkdir()
+    real.mkdir()
+    (tmp_path / "mise").write_text("")
+    (shims / "omp").symlink_to(tmp_path / "mise")
+    (real / "omp").write_text("")
+    monkeypatch.setenv("PATH", f"{shims}{os.pathsep}{real}{os.pathsep}/usr/bin")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "run").mkdir()
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    command = runner.local_sandbox(None, tmp_path / "run", tmp_path / "b")
+    assert ["--ro-bind", str(real), str(real)] == command[command.index(str(real)) - 1:command.index(str(real)) + 2]
+    assert str(shims) not in command[:command.index("--setenv")] and str(tmp_path / "mise") not in command
+    assert command[command.index("--setenv") + 2].split(os.pathsep)[0] == str(real)
+    with pytest.raises(ValueError, match="contains '..'"):
+        runner.local_sandbox(None, tmp_path / "run", tmp_path / "a/../b")

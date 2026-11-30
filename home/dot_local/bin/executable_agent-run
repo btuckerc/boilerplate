@@ -399,6 +399,14 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     ssh = (Path.home() / ".ssh").resolve()
     if ssh.is_dir():
         command += ["--tmpfs", str(ssh)]
+    # OMP starts SSH clients by PATH lookup for ssh:// reads. PATH inside keeps only
+    # absolute entries, and every client found there is unexecutable, so no ControlPath
+    # socket anywhere on the host can be reused.
+    folders = [f for f in dict.fromkeys(child_env().get("PATH", "").split(os.pathsep)) if os.path.isabs(f)]
+    command += ["--setenv", "PATH", os.pathsep.join(folders)]
+    for client in sorted({(Path(f) / name).resolve() for f in folders for name in ("ssh", "scp", "sftp", "sshfs")
+                          if (Path(f) / name).is_file()}):
+        command += ["--ro-bind", "/dev/null", str(client)]
     if endpoint:
         command += [sys.executable, "-I", "-c", RELAY_CODE, str(RELAY_PORT), RELAY_INSIDE]
     probe = subprocess.run(command + ["true"], env=child_env(), capture_output=True, text=True)

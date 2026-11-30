@@ -2730,7 +2730,7 @@ def test_verify_local_refuses_prose_after_the_object(tmp_path):
         runner.verify_local(tmp_path, meta)
 
 
-def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None, executed=None):
+def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None, executed=None, extra_events=()):
     model = "local-model"
     message = {"role": "assistant", "provider": "vllm", "model": model,
                "content": [{"type": "text", "text": text}], "stopReason": "stop"}
@@ -2744,6 +2744,7 @@ def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None, exe
     if executed:
         events += [{"type": "tool_execution_start", "toolCallId": "t1", "toolName": executed},
                    {"type": "tool_execution_end", "toolCallId": "t1", "toolName": executed}]
+    events += list(extra_events)
     events.append({"type": "message_end", "message": message})
     write_records(tmp_path / "events.jsonl", events)
     allowed = runner.LOCAL_ASK_TOOLS if lane == "ask" else runner.LOCAL_TOOLS
@@ -2773,6 +2774,7 @@ def test_verify_local_rejects_prohibited_tool_seen_only_in_events(tmp_path):
     ('See [1] and {braces}.\n{"score": 6}', 6),
     ('Example:\n```python3\nprint(1)\n```\n{"score": 6}', 6),
     ('```json\r\n{"score": 6}\r\n```', 6),
+    ('Worker result:\n```json\n{"score": 6}\n```\nThe director still needs to run the tests.', 6),
     ('Draft:\n```json\n{"score": 9}\n```\nFinal:\n```json\n{"score": 6}\n```', 6),
     ('Earlier {"score": 9} then\n{"score": 6, "nested": {"a": 1}}', 6)])
 def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, score):
@@ -2786,7 +2788,6 @@ def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, sc
     'Draft:\n```json title="review"\n{"score": 9}',
     '{"score": 9, "raw": NaN}',
     'Answer:\n[\n{"score": 9}',
-    'Answer:\n[{"score": 9}]',
     'Actual answer: {"review":\n{"score": 9, "verdict": "APPROVE"}',
     'Actual answer:\n{"result": {"score": 9, "verdict": "APPROVE"}',
     'Actual answer:\n{"result":\n{"score": 9, "verdict": "APPROVE"}',
@@ -2943,3 +2944,24 @@ def test_local_ask_does_not_bind_a_brief_under_run(tmp_path, monkeypatch):
 def test_print_result_tolerates_non_list_blockers(tmp_path, capsys):
     meta = {"run": "r", "state": "ok", "lane": "ask", "model": "m", "verification": {"issues": []}}
     runner.print_result(tmp_path, meta, {"blockers": None, "summary": "s"})
+
+
+def test_verify_local_keeps_a_final_array_for_the_schema_to_judge(tmp_path):
+    _local_reply(tmp_path, 'Files found:\n["README.md"]')
+    assert json.loads((tmp_path / "result.json").read_text()) == ["README.md"]
+
+
+@pytest.mark.parametrize("event,issue", [
+    ({"type": "turn_end", "message": {"role": "assistant", "provider": "vllm", "model": "other", "content": []}},
+     "local events model mismatch"),
+    ({"type": "turn_end", "message": {"role": "assistant", "provider": "vllm", "model": "local-model",
+                                      "content": [{"type": "toolCall", "name": "edit"}]}}, "prohibited tool in events: edit"),
+    ({"type": "tool_execution_update", "toolCallId": "t", "toolName": "bash"}, "prohibited tool execution: bash")])
+def test_verify_local_checks_every_event_shape(tmp_path, event, issue):
+    verification = _local_reply(tmp_path, '{"score": 9}', extra_events=[event])
+    assert issue in verification["issues"]
+
+
+def test_results_decode_strictly_everywhere():
+    with pytest.raises(ValueError):
+        runner.strict_json.decode('{"measurements": [NaN, Infinity]}')

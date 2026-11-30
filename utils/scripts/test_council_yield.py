@@ -319,3 +319,10 @@ def test_seat_runs_must_serve_the_seat_model(receipts, capsys):
     create("2026-11-08-demo-sol-r1", model="gpt-6.2-astra", effort="high")
     assert module.main(["add", "2026-11-08-demo", "0", "sol=0/0/0", "--dry-run"]) == 1
     assert "served gpt-6.2-astra:high" in capsys.readouterr().err
+
+
+def test_neon_credit_requires_a_neon_receipt(receipts, capsys):
+    _, create = receipts
+    create("2026-11-08-demo-neon-r1", model="gpt-6.2-sol")
+    assert module.main(["add", "2026-11-08-demo", "5", "neon=1/0/0", "--dry-run"]) == 1
+    assert "a neon seat run served" in capsys.readouterr().err

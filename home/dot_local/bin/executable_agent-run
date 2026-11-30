@@ -1085,24 +1085,33 @@ def verify_local(run, meta):
     tools_clean = offered == ",".join(allowed)
     if not tools_clean:
         issues.append(f"local offered tools {offered!r}, expected {','.join(allowed)!r}")
+    seen = set()
+    def flag(issue):
+        if issue not in seen:
+            seen.add(issue)
+            issues.append(issue)
+    # Every assistant message in any event (message_end, turn_end, updates) and every
+    # tool_execution_* record must show the attested model and allowed tools.
     for record in jsonl(run / "events.jsonl", issues):
         if record.get("type") == "session" and isinstance(record.get("id"), str):
             sessions.add(record["id"])
-        message = record.get("message", {})
-        if record.get("type") == "message_end" and message.get("role") == "assistant":
-            messages.append(message)
-        if record.get("type") in {"tool_execution_start", "tool_execution_end"} and record.get("toolName") not in allowed:
+        message = record.get("message")
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            if record.get("type") == "message_end":
+                messages.append(message)
+            if ("model" in message or record.get("type") == "message_end") and (
+                    message.get("model") != meta["model"] or message.get("provider") != "vllm"):
+                flag("local events model mismatch")
+            for part in message.get("content") or []:
+                if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"} and part.get("name") not in allowed:
+                    tools_clean = False
+                    flag("prohibited tool in events: " + str(part.get("name")))
+        if str(record.get("type", "")).startswith("tool_execution") and "toolName" in record \
+                and record["toolName"] not in allowed:
             tools_clean = False
-            issues.append("prohibited tool execution: " + str(record.get("toolName")))
+            flag("prohibited tool execution: " + str(record.get("toolName")))
     if not messages:
         issues.append("local events have no assistant output")
-    if any(m.get("model") != meta["model"] or m.get("provider") != "vllm" for m in messages):
-        issues.append("local events model mismatch")
-    for message in messages:
-        for part in message.get("content", []):
-            if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"} and part.get("name") not in allowed:
-                tools_clean = False
-                issues.append("prohibited tool in events: " + str(part.get("name")))
     if len(sessions) == 1:
         session = sessions.pop()
         if re.fullmatch(r"[A-Za-z0-9-]+", session):
@@ -1143,28 +1152,28 @@ def verify_local(run, meta):
     # Only the JSON that ends the reply counts: the last fenced block (fences are
     # whole lines, so backticks inside a JSON string never delimit), or a raw
     # object that starts a line and runs to the end. Anything else fails.
-    # An earlier complete value (a draft) or brackets in prose are skipped; a
-    # value still open at the end of the reply, or an unclosed fence, fails it.
+    # The answer is the first JSON object or array that runs to the end of the
+    # reply; failing that, the last fenced block when no JSON follows it (prose
+    # may). Earlier drafts and brackets in prose are skipped; a value still open
+    # at the end of the reply, or an unclosed fence, fails it.
     text = text.replace("\r\n", "\n")
     fences = list(re.finditer(r"(?m)^```[^`\n]*$", text))
     if len(fences) % 2:
         raise ValueError("local reply has an unclosed code fence")
-    if fences and fences[-1].end() == len(text):
-        text = text[fences[-2].end():fences[-1].start()].strip()
-    else:
-        for match in re.finditer(r"[{\[]", text):
-            try:
-                value, end = strict_json.raw_decode(text, match.start())
-            except json.JSONDecodeError as exc:
-                if exc.pos >= len(text):  # JSON that runs off the end: unfinished
-                    raise
-                continue  # brackets in prose
-            if end == len(text):  # the first value reaching the end is the answer (must be an object)
-                if not isinstance(value, dict):
-                    break
-                text = text[match.start():]
-                break
-    atomic_json(run / "result.json", strict_json.decode(text))
+    answer = None
+    for match in re.finditer(r"[{\[]", text):
+        try:
+            _, end = strict_json.raw_decode(text, match.start())
+        except json.JSONDecodeError as exc:
+            if exc.pos >= len(text):  # JSON that runs off the end: unfinished
+                raise
+            continue  # brackets in prose
+        if end == len(text):
+            answer = text[match.start():]
+            break
+    if answer is None and fences and not re.search(r"[{\[]", text[fences[-1].end():]):
+        answer = text[fences[-2].end():fences[-1].start()].strip()
+    atomic_json(run / "result.json", strict_json.decode(text if answer is None else answer))
     return verification
 
 
@@ -1704,7 +1713,7 @@ def launch_locked(args, root, slot, runs):
                     if issue not in meta["verification"]["issues"]:
                         meta["verification"]["issues"].append(issue)
             if (run / "result.json").is_file():
-                result = json.loads(read_bytes(run / "result.json"))
+                result = strict_json.decode(read_bytes(run / "result.json").decode())
             if lane == "audit":
                 result = audit_receipt(result, args.candidate, meta["packet_sha256"], run_id,
                                        meta["verification"], packet, child_code == 0 and terminal is None)

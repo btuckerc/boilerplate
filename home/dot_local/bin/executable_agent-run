@@ -215,6 +215,13 @@ def covers_private_root(path):
 
 
 LOCAL_ENDPOINT = []  # set by local_configuration() for the sandbox model relay
+# Every OMP 18.16 capability provider. Disabled for Local launches so nothing in the
+# repository or home (custom tool modules, hooks, MCP or SSH host files) is discovered,
+# imported or started; the built-in read/grep/glob tools are not capabilities.
+OMP_CAPABILITY_PROVIDERS = ("native", "agents", "agents-md", "agent-plugins", "builtin-defaults", "claude",
+                            "claude-md", "claude-plugins", "cline", "codex", "cursor", "custom-context", "gemini",
+                            "github", "mcp-json", "omp-managed", "omp-plugins", "opencode", "skillshare", "ssh-json",
+                            "vscode", "windsurf")
 RELAY_INSIDE = "/run/agent-run-model.sock"
 # Runs first inside the sandbox: listen on the model endpoint's loopback port, then
 # exec OMP while a forked child relays each connection to the runner's socket.
@@ -1287,6 +1294,9 @@ def verify_local(run, meta):
         transcript, meta["model"], set(allowed), issues, local=True, root=run / "child")
     verification["tools_ok"] &= tools_clean
     records = list(jsonl(transcript, issues, root=run / "child")) if transcript else []
+    for name in {name for record in records for name in event_tool_names(record)} - set(allowed):
+        verification["tools_ok"] = False
+        flag("prohibited tool in transcript: " + str(name))
     changes = [r for r in records if r.get("type") == "model_change"]
     thinking = [r for r in records if r.get("type") == "thinking_level_change"]
     verification["model_ok"] &= bool(changes) and all(
@@ -1785,11 +1795,12 @@ def launch_locked(args, root, slot, runs):
             # Explicitly pin all auxiliary roles, disable external discovery and URL
             # reads, and expose only basic coding tools. No fallback, hooks or cloud selector.
             overlay = run / "local.yml"
-            # fetch: read would otherwise fetch URLs over the shared host network.
+            # fetch: read would otherwise fetch URLs (the sandbox has no network, but say so).
             # mcp/xdev: a repository's MCP config would otherwise start its servers and
             # mount their tools (plus a write transport) as xd:// devices behind --tools.
             atomic_bytes(overlay, ("retry:\n  modelFallback: false\n  enabled: false\nfetch:\n  enabled: false\n"
                                    "mcp:\n  enableProjectConfig: false\ntools:\n  xdev: false\n"
+                                   "disabledProviders:\n" + "".join(f"  - {p}\n" for p in OMP_CAPABILITY_PROVIDERS) +
                                    "modelRoles:\n" +
                                   "".join(f"  {role}: vllm/{meta['model']}:medium\n" for role in
                                           ("default", "slow", "plan", "vision", "task", "commit", "smol", "tiny"))).encode())

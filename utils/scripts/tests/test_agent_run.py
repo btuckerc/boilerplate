@@ -2642,6 +2642,7 @@ def test_local_ask_is_read_only_on_a_local_slot(tmp_path, environment, monkeypat
         overlay = runner.read_bytes(Path(command[command.index("--config") + 1])).decode()
         assert "fetch:\n  enabled: false\n" in overlay  # no URL reads over the shared network
         assert "mcp:\n  enableProjectConfig: false\n" in overlay and "tools:\n  xdev: false\n" in overlay
+        assert all(f"\n  - {p}\n" in overlay for p in ("native", "agents", "mcp-json", "ssh-json", "vscode"))
         raise ValueError("inspected command")
     monkeypatch.setattr(runner, "execute", inspect)
     evidence = tmp_path / "evidence"
@@ -2746,13 +2747,15 @@ def test_verify_local_refuses_prose_after_the_object(tmp_path):
         runner.verify_local(tmp_path, meta)
 
 
-def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None, executed=None, extra_events=()):
+def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None, executed=None, extra_events=(),
+                 extra_records=()):
     model = "local-model"
     message = {"role": "assistant", "provider": "vllm", "model": model,
                "content": [{"type": "text", "text": text}], "stopReason": "stop"}
     write_records(tmp_path / "child/sessions/time_session.jsonl", [
         {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
         {"type": "thinking_level_change", "thinkingLevel": "medium"},
+        *extra_records,
         {"type": "message", "message": dict(message)}])
     events = [{"type": "session", "id": "session"}]
     if event_tool:
@@ -3054,3 +3057,9 @@ def test_real_local_sandbox_has_no_network_but_the_model_relay(host_tmp, monkeyp
     assert child.stdout.splitlines() == ["model:ping", "other blocked", f"http://127.0.0.1:{runner.RELAY_PORT}/v1", "[]",
                                         "True", "ssh blocked"]
     assert "--unshare-net" in command
+
+def test_verify_local_flags_transcript_only_tool_results(tmp_path):
+    record = {"type": "message", "message": {"role": "toolResult", "toolName": "write", "content": []}}
+    verification = _local_reply(tmp_path, '{"score": 9}', extra_records=[record])
+    assert verification["tools_ok"] is False
+    assert "prohibited tool in transcript: write" in verification["issues"]

@@ -1074,6 +1074,22 @@ def _finite_float(text):
 strict_json = json.JSONDecoder(parse_constant=_no_constant, parse_float=_finite_float)
 
 
+def event_tool_names(value, depth=0):
+    """Tool names anywhere in an OMP event: toolCall/tool_use parts and toolName fields."""
+    if depth > 64:
+        yield "<nested too deep>"
+    elif isinstance(value, dict):
+        if value.get("type") in {"tool_use", "toolCall"}:
+            yield value.get("name")
+        if "toolName" in value:
+            yield value["toolName"]
+        for item in value.values():
+            yield from event_tool_names(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            yield from event_tool_names(item, depth + 1)
+
+
 def verify_local(run, meta):
     verification = blank_verification()
     argv = meta.get("sandbox_argv", [])
@@ -1098,8 +1114,8 @@ def verify_local(run, meta):
         if issue not in seen:
             seen.add(issue)
             issues.append(issue)
-    # Every assistant message in any event (message_end, turn_end, updates) and every
-    # tool_execution_* record must show the attested model and allowed tools.
+    # Every assistant message in any event must show the attested model, and every
+    # tool name anywhere in any event (nested updates included) an allowed tool.
     for record in jsonl(run / "events.jsonl", issues):
         if record.get("type") == "session" and isinstance(record.get("id"), str):
             sessions.add(record["id"])
@@ -1110,14 +1126,10 @@ def verify_local(run, meta):
             if ("model" in message or record.get("type") == "message_end") and (
                     message.get("model") != meta["model"] or message.get("provider") != "vllm"):
                 flag("local events model mismatch")
-            for part in message.get("content") or []:
-                if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"} and part.get("name") not in allowed:
-                    tools_clean = False
-                    flag("prohibited tool in events: " + str(part.get("name")))
-        if str(record.get("type", "")).startswith("tool_execution") and "toolName" in record \
-                and record["toolName"] not in allowed:
-            tools_clean = False
-            flag("prohibited tool execution: " + str(record.get("toolName")))
+        for name in event_tool_names(record):
+            if name not in allowed:
+                tools_clean = False
+                flag("prohibited tool in events: " + str(name))
     if not messages:
         issues.append("local events have no assistant output")
     if len(sessions) == 1:

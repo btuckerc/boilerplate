@@ -42,9 +42,11 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   availability but does not by itself make the council incomplete. Neon sits only when `agy`
   directs, via Antigravity's built-in `research` subagent (`Model: "inherit"`,
   read-only sandbox, no network, fresh conversation per round); never launch or
-  drive `agy` from another director or the shell. Any other seat that is
-  unavailable, even when named, is reported under seat availability, never substituted, and
-  the council continues incomplete.
+  drive `agy` from another director or the shell. Under any other director an
+  unnamed Neon is outside the roster: note it under seat availability; it does
+  not make the council incomplete. Any other seat that is unavailable (Neon
+  included when named), is reported under seat availability, never substituted,
+  and the council continues incomplete.
 - A usable `agent-run` receipt has `model_ok`, `effort_ok` and `sandbox_ok` all
   true: Codex uses rollout evidence; Claude uses API-request effort/model and
   prompt-snapshot tool evidence; Local uses session changes plus runner-attested
@@ -250,8 +252,9 @@ agree just to end the loop.
 
 A seat is satisfied when it approves, or when all it still holds are declined
 nits or ruled items (record that dissent); with a target it must also meet
-it. The council is **done** when every seated member is satisfied
-and no blocker or should is open, and **incomplete** when it stops before
+it. The council is **done** when every seated member is satisfied (a Local
+seat skipped in the last round it was due is reported, not required) and no
+blocker or should is open, and **incomplete** when it stops before
 then: show each open item with 2-3 lines per side and never imply approval.
 Council approval is advice: a change under the release gate still needs the
 release audit, and nothing here overrides an auditor BLOCK or UNVERIFIED.

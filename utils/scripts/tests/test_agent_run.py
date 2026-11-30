@@ -2853,7 +2853,7 @@ def test_real_local_ask_sandbox_reads_add_dirs_and_keeps_overlays_under_repo(hos
 
 def test_verify_local_rejects_prohibited_tool_execution_event(tmp_path):
     verification = _local_reply(tmp_path, '{"score": 9}', executed="edit")
-    assert "prohibited tool execution: edit" in verification["issues"]
+    assert "prohibited tool in events: edit" in verification["issues"]
     assert verification["tools_ok"] is False
 
 
@@ -2974,7 +2974,9 @@ def test_verify_local_keeps_a_final_array_for_the_schema_to_judge(tmp_path):
      "local events model mismatch"),
     ({"type": "turn_end", "message": {"role": "assistant", "provider": "vllm", "model": "local-model",
                                       "content": [{"type": "toolCall", "name": "edit"}]}}, "prohibited tool in events: edit"),
-    ({"type": "tool_execution_update", "toolCallId": "t", "toolName": "bash"}, "prohibited tool execution: bash")])
+    ({"type": "tool_execution_update", "toolCallId": "t", "toolName": "bash"}, "prohibited tool in events: bash"),
+    ({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_end", "toolCall": {"type": "toolCall", "name": "write"}}},
+     "prohibited tool in events: write")])
 def test_verify_local_checks_every_event_shape(tmp_path, event, issue):
     verification = _local_reply(tmp_path, '{"score": 9}', extra_events=[event])
     assert issue in verification["issues"]

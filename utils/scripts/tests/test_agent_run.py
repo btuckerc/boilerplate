@@ -2947,7 +2947,7 @@ def test_validator_unique_items_is_linear():
     assert time.monotonic() - start < 2
 
 
-def test_local_ask_does_not_bind_a_brief_directly_in_tmp(tmp_path, environment, monkeypatch):
+def test_local_ask_refuses_a_brief_in_tmp_before_any_run(tmp_path, environment, monkeypatch, capsys):
     env, _ = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -2961,14 +2961,14 @@ def test_local_ask_does_not_bind_a_brief_directly_in_tmp(tmp_path, environment, 
     export = tmp_path / "export"
     export.mkdir()
     try:
-        assert runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(brief)]) == 1
+        assert runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(brief)]) != 0
     finally:
         brief.unlink()
-    assert sandboxes[0][3] == []
+    assert sandboxes == [] and "private /tmp" in capsys.readouterr().err  # evidence beside it would be hidden
+    assert not list(Path(env["AGENT_RUN_HOME"]).glob("*/meta.json"))
 
 
 def test_local_ask_does_not_bind_a_brief_under_run(tmp_path, monkeypatch):
-    # A brief's parent under a private root is skipped (the brief is inlined), never refused.
     assert runner.covers_private_root(Path("/run/user/1000"))
     assert runner.covers_private_root(Path("/tmp")) and runner.covers_private_root(Path("/tmp/x"))
     assert not runner.covers_private_root(Path("/var/tmp/x"))

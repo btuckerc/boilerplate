@@ -296,8 +296,11 @@ def summary(args: argparse.Namespace) -> int:
     print(f"| seat | model | scored runs | alone, last {args.last} | verified | declined % | cost $ | unknown costs | $ per verified |")
     print("|---|---|---|---|---|---|---|---|---|")
     for seat, rows in sorted(by_seat.items()):
-        model = _base_model(rows[-1]["model"])
-        rows = [row for row in rows if _base_model(row["model"]) == model]
+        # Local follows whatever nous serves: keep its namespace so a different model never
+        # inherits the trial count (cloud seats keep master's provider-prefix merging).
+        base = (lambda model: model.split(":")[0]) if seat == "local" else _base_model
+        model = base(rows[-1]["model"])
+        rows = [row for row in rows if base(row["model"]) == model]
         verified = sum(int(row["alone"]) + int(row["shared"]) for row in rows)
         declined = sum(int(row["declined"]) for row in rows)
         known = [float(row["cost_usd"]) for row in rows if row["cost_usd"].strip()]

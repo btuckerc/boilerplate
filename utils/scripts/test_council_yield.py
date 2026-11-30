@@ -364,3 +364,15 @@ def test_seat_lookup_ignores_runs_whose_name_only_ends_with_the_seat(receipts, c
     _, create = receipts
     create("extra-ask-2026-11-08-demo-sol-r1", score=9.9)
     assert module.main(["add", "2026-11-08-demo", "0", "sol=0/0/0", "--dry-run"]) == 1
+
+
+def test_summary_keeps_local_model_namespaces_apart(receipts, capsys):
+    _, create = receipts
+    with module.YIELD.open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=module.HEADER, delimiter="\t")
+        writer.writeheader()
+        for day, model in [("01", "lab-a/DaisyRose:medium"), ("02", "lab-a/DaisyRose:medium"), ("03", "lab-b/DaisyRose:medium")]:
+            writer.writerow(dict(date=f"2026-11-{day}", slug="x" + day, seat="local", model=model, lines="0",
+                                 rounds="1", alone=1, shared=0, declined=0, cost_usd="", active_s=""))
+    assert module.main(["summary"]) == 0
+    assert "| local | lab-b/DaisyRose | 1 |" in capsys.readouterr().out

@@ -380,6 +380,9 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     overlays = []
     for path in (cache, profile, Path.home() / ".omp" / "natives"):
         path.mkdir(parents=True, exist_ok=True)
+        if covers_private_root(path.resolve()):
+            raise ValueError(f"local overlay source {path.resolve()} is or reaches into the sandbox's private "
+                             "/tmp, /run, /proc or /dev")
         overlays.append(path.resolve())
     later = []
     for path in dict.fromkeys(Path(str(p)).resolve() for p in
@@ -433,6 +436,9 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
         # replacing the symlink itself only changes the private overlay.
         if path.exists():
             path = path.resolve()
+            if covers_private_root(path):
+                raise ValueError(f"local profile input {path} is or reaches into the sandbox's private /tmp, /run, "
+                                 "/proc or /dev")
             command += ["--ro-bind", str(path), str(path)]
     if endpoint:
         # OMP reaches the model at 127.0.0.1:<port> inside; the profile files that name
@@ -1700,6 +1706,12 @@ def prepare(args, root):
     if args.lane in {"sol", "local"}:
         refuse_temporary_repo(repo)
         args.worker_path = refuse_overlapping_layout(repo, root, args.worktree_root, args.run_id)
+    if args.lane == "ask" and getattr(args, "model", None) == "local":  # before a slot or run directory
+        for path in (repo, Path(args.brief).expanduser().resolve().parent,
+                     *(Path(d).expanduser().resolve() for d in getattr(args, "add_dir", []))):
+            if covers_private_root(path):
+                raise ValueError(f"local consult path {path} is or reaches into the sandbox's private /tmp, /run, "
+                                 "/proc or /dev; keep the brief, repo and evidence elsewhere (e.g. ~/.local/state)")
     if args.lane == "local":  # before any worktree exists; local_sandbox checks the same binds again
         for option in ("--show-toplevel", "--git-common-dir", "--absolute-git-dir"):
             path = Path(git(repo, "rev-parse", "--path-format=absolute", option).decode().strip()).resolve()
@@ -1869,7 +1881,7 @@ def launch_locked(args, root, slot, runs):
                        "--session-dir", str(child / "sessions"), "--max-time", str(args.timeout),
                        "@" + str(run / "prompt.md")]
             readable = [] if lane == "local" else [*getattr(args, "add_dir", [])]
-            if lane == "ask" and not covers_private_root(brief_path.parent):  # the brief itself is inlined
+            if lane == "ask":  # the brief is inlined; its directory is bound for evidence beside it
                 readable.insert(0, brief_path.parent)
             command = local_sandbox(cwd if lane == "local" else None, run, repo,
                                     [Path(d).expanduser() for d in readable], *LOCAL_ENDPOINT) + command

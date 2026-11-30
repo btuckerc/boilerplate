@@ -37,12 +37,12 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   the endpoint answers 503 and the seat is skipped). It runs with
   `--timeout 900 --wait 0` (trial settings) so it never holds a round: exit 75
   (local slots busy) or a timeout is a skip. Diffs of 500+ lines have timed
-  out. A Local skip is reported under seat availability but does not by itself
-  make the council incomplete. Neon sits only when `agy`
+  out. A Local skip, for any reason here or below, is reported under seat
+  availability but does not by itself make the council incomplete. Neon sits only when `agy`
   directs, via Antigravity's built-in `research` subagent (`Model: "inherit"`,
   read-only sandbox, no network, fresh conversation per round); never launch or
-  drive `agy` from another director or the shell. A seat that is unavailable,
-  even when named, is reported under seat availability, never substituted, and
+  drive `agy` from another director or the shell. Any other seat that is
+  unavailable, even when named, is reported under seat availability, never substituted, and
   the council continues incomplete.
 - A usable `agent-run` receipt has `model_ok`, `effort_ok` and `sandbox_ok` all
   true: Codex uses rollout evidence; Claude uses API-request effort/model and
@@ -54,7 +54,8 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   (Fable and Opus share the Claude 7-day pool with Claude Code; Claude has no
   5-hour limit; Local has no quota). Also skip a seat whose run ends other than
   `ok`, times out, or reports a verification issue (another model served).
-  Report each skip, never substitute, and continue as an incomplete council.
+  Report each skip and never substitute; a skip other than Local's leaves the
+  council incomplete.
   `claude no-snapshot` means the Claude pool is unknown: say so rather than
   treating it as measured. Neon's Google AI pool is unmeasured: say so.
 - Local is on trial: after five scored councils on the current local model,

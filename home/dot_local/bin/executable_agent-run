@@ -1156,34 +1156,24 @@ def verify_local(run, meta):
         issues.append("local worker did not finish normally")
     final = messages[-1] if messages else {}
     text = "\n".join(p.get("text", "") for p in final.get("content", []) if p.get("type") == "text").strip()
-    # Only the JSON that ends the reply counts: the last fenced block (fences are
-    # whole lines, so backticks inside a JSON string never delimit), or a raw
-    # object that starts a line and runs to the end. Anything else fails.
-    # The answer is the first JSON object or array that runs to the end of the
-    # reply; failing that, the last fenced block (trailing prose allowed, as the
-    # worker format has always been). Earlier drafts and brackets in prose are
-    # skipped; a value still open at the end of the reply, or an unclosed fence,
-    # fails it.
-    text = text.replace("\r\n", "\n")
-    fences = list(re.finditer(r"(?m)^```[^`\n]*$", text))
-    if len(fences) % 2:
-        raise ValueError("local reply has an unclosed code fence")
-    answer = None
-    for match in re.finditer(r"[{\[]", text):
-        try:
-            _, end = strict_json.raw_decode(text, match.start())
-        except json.JSONDecodeError as exc:
-            if exc.pos >= len(text) or exc.msg.startswith("Unterminated string"):  # unfinished
-                raise
-            continue  # brackets in prose
-        except ValueError:
-            continue  # a NaN or overflow in an example, not the answer
-        if end == len(text):
-            answer = text[match.start():]
-            break
-    if answer is None and fences:
-        answer = text[fences[-2].end():fences[-1].start()].strip()
-    atomic_json(run / "result.json", strict_json.decode(text if answer is None else answer))
+    # Master's extraction (a whole fence, a raw object, else the last fenced
+    # block) plus one case seen in real replies: no fence, prose, then the raw
+    # answer from the first line start where one JSON value runs to the end.
+    if text.startswith("```") and text.endswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
+    elif not text.startswith("{"):
+        fenced = re.findall(r"```(?:json)?\s*\n(.*?)\n```", text, re.S)
+        if fenced:
+            text = fenced[-1].strip()
+        else:
+            for raw in re.finditer(r"(?m)^[{\[]", text):
+                try:
+                    strict_json.decode(text[raw.start():])
+                except ValueError:
+                    continue
+                text = text[raw.start():]
+                break
+    atomic_json(run / "result.json", strict_json.decode(text))
     return verification
 
 

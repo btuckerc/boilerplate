@@ -2766,36 +2766,26 @@ def test_verify_local_rejects_prohibited_tool_seen_only_in_events(tmp_path):
 
 
 @pytest.mark.parametrize("text,score", [
-    ('Example:\n```json\n{"score": 9}\n```\nActual answer:\n{"score": 6}', 6),
-    ('```json\n{"score": 6, "claim": "use ``` fences"}\n```', 6),
-    ('Result:\n```JSON\n{"score": 6}\n```', 6),
-    ('Result:\r\n```jsonc\r\n{"score": 6}\r\n```', 6),
-    ('Actual answer: {"score": 6}', 6),
-    ('See [1] and {braces}.\n{"score": 6}', 6),
-    ('Example:\n```python3\nprint(1)\n```\n{"score": 6}', 6),
-    ('```json\r\n{"score": 6}\r\n```', 6),
+    ('{"score": 6}', 6),
+    ('```json\n{"score": 6}\n```', 6),
+    ('Result:\n```json\n{"score": 6}\n```', 6),
     ('Worker result:\n```json\n{"score": 6}\n```\nThe director still needs to run the tests.', 6),
-    ('Worker result:\n```json\n{"score": 6}\n```\nSee [README.md] for {details}.', 6),
-    ('Example {"x": NaN} is invalid.\n```json\n{"score": 6}\n```', 6),
     ('Draft:\n```json\n{"score": 9}\n```\nFinal:\n```json\n{"score": 6}\n```', 6),
-    ('Earlier {"score": 9} then\n{"score": 6, "nested": {"a": 1}}', 6)])
-def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, score):
+    ('See [1] and {braces}.\n{"score": 6}', 6),
+    ('Checked:\n{braces in prose}\n{"score": 6, "nested": {"a": 1}}\n', 6),
+    ('Answer:\n[\n{"score": 9}\n{"score": 6}', 6)])
+def test_verify_local_extraction_is_master_plus_prose_then_raw(tmp_path, text, score):
     _local_reply(tmp_path, text)
     assert json.loads((tmp_path / "result.json").read_text())["score"] == score
 
 
 @pytest.mark.parametrize("text", [
-    'Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 9,',
-    'Answer:\r\n```json\r\n{"score": 9}',
-    'Draft:\n```json\n{"score": 9}\n```\nFinal:\n{"score": 8, "top_risk": "unfinished',
-    'Draft:\n```json title="review"\n{"score": 9}',
     '{"score": 9, "raw": NaN}',
-    'Answer:\n[\n{"score": 9}',
-    'Actual answer: {"review":\n{"score": 9, "verdict": "APPROVE"}',
-    'Actual answer:\n{"result": {"score": 9, "verdict": "APPROVE"}',
-    'Actual answer:\n{"result":\n{"score": 9, "verdict": "APPROVE"}',
-    'Answer:\n```json\n{"score": 9}'])
-def test_verify_local_refuses_replies_that_do_not_end_in_one_complete_object(tmp_path, text):
+    'Actual answer: {"score": 9}',
+    'Actual answer:\n{"score": 9,',
+    'Actual answer:\n{"score": 8, "top_risk": "unfinished',
+    'Actual answer:\n{"result": {"score": 9, "verdict": "APPROVE"}'])
+def test_verify_local_refuses_replies_without_a_complete_answer(tmp_path, text):
     with pytest.raises(ValueError):
         _local_reply(tmp_path, text)
 

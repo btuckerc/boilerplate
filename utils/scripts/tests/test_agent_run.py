@@ -2232,7 +2232,7 @@ def test_r7_execute_environment_separates_setup_and_workers(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("kind", ["file", "directory", "socket", "outside-run"])
-def test_r7_local_dns_only_restores_regular_resolver_under_run(tmp_path, monkeypatch, kind):
+def test_r7_local_restores_no_resolver_under_run(tmp_path, monkeypatch, kind):
     monkeypatch.setenv("HOME", str(tmp_path))
     worker, run = tmp_path / "worker", tmp_path / "run"
     worker.mkdir()
@@ -2248,9 +2248,8 @@ def test_r7_local_dns_only_restores_regular_resolver_under_run(tmp_path, monkeyp
     monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: type("Result", (), {"returncode": 0})())
     command = runner.local_sandbox(worker, run, tmp_path)
     bindings = [command[i:i + 3] for i, token in enumerate(command) if token == "--ro-bind"]
-    assert (["--ro-bind", str(resolver), str(resolver)] in bindings) is (kind == "file")
-    if kind == "file":
-        assert command.index(str(resolver)) > command.index("/run")
+    # No network inside, so no resolver is restored: nothing is bound back into the private /run.
+    assert ["--ro-bind", str(resolver), str(resolver)] not in bindings
 
 
 def test_r7_read_budget_accepts_long_rollouts_and_keeps_line_cap():
@@ -3351,3 +3350,44 @@ def test_real_local_sandbox_symlinked_add_dir_outside_other_inputs(host_tmp, mon
     child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert child.returncode == 0, child.stderr
     assert child.stdout.strip() == "report"
+
+
+
+def test_real_local_sandbox_alias_goes_through_the_masked_mount(host_tmp, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = host_tmp / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    target = host_tmp / "tree"
+    (target / ".config").mkdir(parents=True)
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(target / ".config/service.sock"))
+    listener.listen(1)
+    alias = host_tmp / "alias-root" / "review"
+    alias.parent.mkdir()
+    alias.symlink_to(target)
+    export = host_tmp / "export"
+    export.mkdir()
+    run = host_tmp / "run"
+    run.mkdir()
+    try:
+        command = runner.local_sandbox(None, run, export, [alias])
+        script = ("import os, socket\n"
+                  f"print(os.path.islink({str(alias)!r}), os.path.realpath({str(alias)!r}))\n"
+                  "s = socket.socket(socket.AF_UNIX)\n"
+                  f"try: s.connect({str(alias / '.config/service.sock')!r}); print('connected')\n"
+                  "except OSError: print('blocked')\n")
+        child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    finally:
+        listener.close()
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.split() == ["True", str(target), "blocked"]
+
+
+def test_local_worker_walks_the_worktree_root_as_given(repo, environment):
+    env, brief = environment
+    env["AGENT_RUN_WORKTREE_ROOT"] = "/proc/self/root" + str(Path(env["AGENT_RUN_WORKTREE_ROOT"]))
+    p = invoke(environment, "local", "--repo", repo, "--brief", brief)
+    assert p.returncode != 0 and "private /tmp" in p.stderr, p.stdout + p.stderr

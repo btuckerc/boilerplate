@@ -36,9 +36,10 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
 - Availability: Local needs Linux bwrap and the nous endpoint (on a GPU lease
   the endpoint answers 503 and the seat is skipped). It runs with
   `--timeout 900 --wait 0` (trial settings) so it never holds a round: exit 75
-  (local slots busy) or a timeout is a skip. Without a tool-call budget it
-  timed out on every 500+ line diff; with one it finished a 1,359-line diff in
-  10 minutes. A Local skip, for any reason here or below, is reported under seat
+  (local slots busy) or a timeout is a skip. With the brief's 12-tool-call
+  budget it finished 4 of 6 inputs of 1,300-2,500 lines in 6-10 minutes; the
+  failures were its 16,384-token output cap and whole-file design reads, so
+  give it a diff and keep its findings few. Expect high precision, low recall. A Local skip, for any reason here or below, is reported under seat
   availability but does not by itself make the council incomplete. Neon sits only when `agy`
   directs, via Antigravity's built-in `research` subagent (`Model: "inherit"`,
   read-only sandbox, no network, fresh conversation per round); never launch or

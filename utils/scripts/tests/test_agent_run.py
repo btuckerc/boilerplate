@@ -2768,6 +2768,11 @@ def test_verify_local_rejects_prohibited_tool_seen_only_in_events(tmp_path):
     ('Example:\n```json\n{"score": 9}\n```\nActual answer:\n{"score": 6}', 6),
     ('```json\n{"score": 6, "claim": "use ``` fences"}\n```', 6),
     ('Result:\n```JSON\n{"score": 6}\n```', 6),
+    ('Result:\r\n```jsonc\r\n{"score": 6}\r\n```', 6),
+    ('Actual answer: {"score": 6}', 6),
+    ('See [1] and {braces}.\n{"score": 6}', 6),
+    ('Example:\n```python3\nprint(1)\n```\n{"score": 6}', 6),
+    ('```json\r\n{"score": 6}\r\n```', 6),
     ('Draft:\n```json\n{"score": 9}\n```\nFinal:\n```json\n{"score": 6}\n```', 6),
     ('Earlier {"score": 9} then\n{"score": 6, "nested": {"a": 1}}', 6)])
 def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, score):
@@ -2777,7 +2782,10 @@ def test_verify_local_takes_only_the_json_that_ends_the_reply(tmp_path, text, sc
 
 @pytest.mark.parametrize("text", [
     'Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 9,',
-    'Example:\n```json\n{"score": 9}\n```\nActual answer: {"score": 6}',
+    'Answer:\r\n```json\r\n{"score": 9}',
+    'Answer:\n[\n{"score": 9}',
+    'Answer:\n[{"score": 9}]',
+    'Actual answer: {"review":\n{"score": 9, "verdict": "APPROVE"}',
     'Actual answer:\n{"result": {"score": 9, "verdict": "APPROVE"}',
     'Actual answer:\n{"result":\n{"score": 9, "verdict": "APPROVE"}',
     'Answer:\n```json\n{"score": 9}'])
@@ -2885,3 +2893,46 @@ def test_validator_unique_items_use_json_equality(items, ok):
     else:
         with pytest.raises(ValueError, match="nonunique"):
             runner.validate(items, {"uniqueItems": True})
+
+
+@pytest.mark.parametrize("value,ok", [(3, True), (1e-10, False), (0.3, True), (0.35, False)])
+def test_validator_multiple_of_is_exact(value, ok):
+    schema = {"type": "number", "multipleOf": 1 if value in (3, 1e-10) else 0.1}
+    if ok:
+        runner.validate(value, schema)
+    else:
+        with pytest.raises(ValueError, match="multipleOf"):
+            runner.validate(value, schema)
+
+
+def test_validator_unique_items_is_linear():
+    import time
+    start = time.monotonic()
+    runner.validate(list(range(20000)), {"uniqueItems": True})
+    assert time.monotonic() - start < 2
+
+
+def test_local_ask_does_not_bind_a_brief_directly_in_tmp(tmp_path, environment, monkeypatch):
+    env, _ = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    brief = Path("/tmp") / f"agent-run-brief-{os.getpid()}-{tmp_path.name}.md"
+    brief.write_text("Review.\n")
+    sandboxes = []
+    monkeypatch.setattr(runner, "local_configuration", lambda: "test-local")
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args: sandboxes.append(args) or [])
+    monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
+    monkeypatch.setattr(runner, "execute", lambda *a, **k: (_ for _ in ()).throw(ValueError("inspected")))
+    export = tmp_path / "export"
+    export.mkdir()
+    try:
+        assert runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(brief)]) == 1
+    finally:
+        brief.unlink()
+    assert sandboxes[0][3] == []
+
+
+def test_local_ask_does_not_bind_a_brief_under_run(tmp_path, monkeypatch):
+    # A brief's parent under a private root is skipped (the brief is inlined), never refused.
+    assert runner.covers_private_root(Path("/run/user/1000"))
+    assert runner.covers_private_root(Path("/tmp")) and not runner.covers_private_root(Path("/tmp/x"))

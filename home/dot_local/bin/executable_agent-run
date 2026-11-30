@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import datetime as dt
 import fcntl
+import fractions
 import functools
 import hashlib
 import json
@@ -203,6 +204,13 @@ def profile_snapshot():
 LOCAL_PROFILE_INPUTS = ("RULES.md", "config.yml", "models.yml", "extensions", "skills", "themes")
 
 
+def covers_private_root(path):
+    """True when binding path would replace the sandbox's private /tmp, /run, /proc or /dev."""
+    path = Path(path)
+    return any(root.is_relative_to(path) for root in map(Path, ("/tmp", "/run", "/proc", "/dev"))) or \
+        any(path.is_relative_to(root) for root in map(Path, ("/run", "/proc", "/dev")))
+
+
 def local_sandbox(worktree, run, repo, readable=()):
     """Writable worker output and private profile overlays, never caller state.
 
@@ -234,8 +242,7 @@ def local_sandbox(worktree, run, repo, readable=()):
     later = []
     for path in dict.fromkeys(Path(str(p)).resolve() for p in
                               ([*readable, repo] if worktree is None else readable)):
-        if any(root.is_relative_to(path) or path.is_relative_to(root) and root.name in {"proc", "dev", "run"}
-               for root in (Path("/tmp"), Path("/run"), Path("/proc"), Path("/dev"))):
+        if covers_private_root(path):
             raise ValueError(f"readable path {path} would replace the sandbox's private /tmp, /run, "
                              "/proc or /dev; pass the evidence directory itself")
         # An ancestor of an overlay goes first so the overlay stays writable;
@@ -726,6 +733,17 @@ def json_equal(a, b):
     return type(a) is type(b) and a == b
 
 
+def json_key(value):
+    """Hashable key with JSON equality: booleans stay apart from numbers, 1 == 1.0."""
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return (type(value).__name__, value)
+    if isinstance(value, (int, float)):
+        return ("number", value)
+    if isinstance(value, list):
+        return ("array", tuple(map(json_key, value)))
+    return ("object", frozenset((k, json_key(v)) for k, v in value.items()))
+
+
 def validate(value, schema, root=None, path="$", depth=0):
     """Validate the JSON Schema subset used by worker schemas; fail closed otherwise."""
     root = schema if root is None else root
@@ -794,8 +812,7 @@ def validate(value, schema, root=None, path="$", depth=0):
             validate(item, schema.get("items", True), root, f"{path}[{i}]", depth + 1)
         if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", len(value)):
             raise ValueError(f"{path}: array length")
-        if schema.get("uniqueItems") and any(json_equal(value[i], value[j])
-                                             for i in range(len(value)) for j in range(i)):
+        if schema.get("uniqueItems") and len({json_key(x) for x in value}) != len(value):
             raise ValueError(f"{path}: nonunique items")
     if isinstance(value, str):
         if len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", len(value)):
@@ -811,7 +828,7 @@ def validate(value, schema, root=None, path="$", depth=0):
                        ("exclusiveMaximum", "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"])):
             if bad:
                 raise ValueError(f"{path}: {k} failed")
-        if "multipleOf" in schema and abs(value / schema["multipleOf"] - round(value / schema["multipleOf"])) > 1e-9:
+        if "multipleOf" in schema and (fractions.Fraction(str(value)) / fractions.Fraction(str(schema["multipleOf"]))).denominator != 1:
             raise ValueError(f"{path}: multipleOf failed")
 
 
@@ -1058,7 +1075,8 @@ def verify_local(run, meta):
     transcript = None
     allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
     offered = argv[argv.index("--tools") + 1] if "--tools" in argv[:-1] else None
-    if offered != ",".join(allowed):
+    tools_clean = offered == ",".join(allowed)
+    if not tools_clean:
         issues.append(f"local offered tools {offered!r}, expected {','.join(allowed)!r}")
     for record in jsonl(run / "events.jsonl", issues):
         if record.get("type") == "session" and isinstance(record.get("id"), str):
@@ -1067,6 +1085,7 @@ def verify_local(run, meta):
         if record.get("type") == "message_end" and message.get("role") == "assistant":
             messages.append(message)
         if record.get("type") in {"tool_execution_start", "tool_execution_end"} and record.get("toolName") not in allowed:
+            tools_clean = False
             issues.append("prohibited tool execution: " + str(record.get("toolName")))
     if not messages:
         issues.append("local events have no assistant output")
@@ -1075,6 +1094,7 @@ def verify_local(run, meta):
     for message in messages:
         for part in message.get("content", []):
             if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"} and part.get("name") not in allowed:
+                tools_clean = False
                 issues.append("prohibited tool in events: " + str(part.get("name")))
     if len(sessions) == 1:
         session = sessions.pop()
@@ -1095,11 +1115,9 @@ def verify_local(run, meta):
                 issues.append("local sessions unreadable: " + str(exc))
     if not meta["child"]["transcript_path"]:
         issues.append("local transcript not found by session id")
-    tool_issues = len(issues)
     verification["model_ok"], verification["tools_ok"] = verify_messages(
         transcript, meta["model"], set(allowed), issues, local=True, root=run / "child")
-    verification["tools_ok"] &= not any(i.startswith(("local offered tools", "prohibited tool"))
-                                        for i in issues[:tool_issues])
+    verification["tools_ok"] &= tools_clean
     records = list(jsonl(transcript, issues, root=run / "child")) if transcript else []
     changes = [r for r in records if r.get("type") == "model_change"]
     thinking = [r for r in records if r.get("type") == "thinking_level_change"]
@@ -1118,22 +1136,25 @@ def verify_local(run, meta):
     # Only the JSON that ends the reply counts: the last fenced block (fences are
     # whole lines, so backticks inside a JSON string never delimit), or a raw
     # object that starts a line and runs to the end. Anything else fails.
-    # An earlier complete object (a draft) or braces in prose are skipped; an
-    # object still open at the end of the reply, or an unclosed fence, fails it.
-    fences = list(re.finditer(r"(?m)^```[A-Za-z]*[ \t]*$", text))
+    # An earlier complete value (a draft) or brackets in prose are skipped; a
+    # value still open at the end of the reply, or an unclosed fence, fails it.
+    text = text.replace("\r\n", "\n")
+    fences = list(re.finditer(r"(?m)^```[\w-]*[ \t]*$", text))
     if len(fences) % 2:
         raise ValueError("local reply has an unclosed code fence")
     if fences and fences[-1].end() == len(text):
         text = text[fences[-2].end():fences[-1].start()].strip()
     else:
-        for match in re.finditer(r"(?m)^\{", text):
+        for match in re.finditer(r"[{\[]", text):
             try:
                 value, end = json.JSONDecoder().raw_decode(text, match.start())
             except json.JSONDecodeError as exc:
                 if exc.pos >= len(text):  # JSON that runs off the end: unfinished
                     raise
-                continue  # braces in prose
-            if isinstance(value, dict) and end == len(text):
+                continue  # brackets in prose
+            if end == len(text):  # the first value reaching the end is the answer (must be an object)
+                if not isinstance(value, dict):
+                    break
                 text = text[match.start():]
                 break
     atomic_json(run / "result.json", json.loads(text))
@@ -1610,7 +1631,7 @@ def launch_locked(args, root, slot, runs):
                        "--session-dir", str(child / "sessions"), "--max-time", str(args.timeout),
                        "@" + str(run / "prompt.md")]
             readable = [] if lane == "local" else [*getattr(args, "add_dir", [])]
-            if lane == "ask" and not any(Path(r).is_relative_to(brief_path.parent) for r in ("/tmp", "/run")):
+            if lane == "ask" and not covers_private_root(brief_path.parent):  # the brief itself is inlined
                 readable.insert(0, brief_path.parent)
             command = local_sandbox(cwd if lane == "local" else None, run, repo,
                                     [Path(d).expanduser() for d in readable]) + command

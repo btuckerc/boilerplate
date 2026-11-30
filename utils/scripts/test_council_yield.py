@@ -246,10 +246,10 @@ def test_neon_rejects_invalid_local_result(receipts, capsys, payload):
 @pytest.mark.parametrize("retry", [False, True])
 def test_failed_local_preflight_keeps_the_scored_model_and_rounds(receipts, capsys, retry):
     home, create = receipts
-    create("2026-11-08-demo-local-r1", model="DaisyRose", effort="medium", seconds=60)
-    create("2026-11-08-demo-local-r2", model="vllm", effort="medium", score=None, state="failed", seconds=1)
+    create("2026-11-08-demo-local-r1", harness="omp", model="DaisyRose", effort="medium", seconds=60)
+    create("2026-11-08-demo-local-r2", harness="omp", model="vllm", effort="medium", score=None, state="failed", seconds=1)
     if retry:
-        create("2026-11-08-demo-local-r2", model="DaisyRose", effort="medium", score=8.0, seconds=60)
+        create("2026-11-08-demo-local-r2", harness="omp", model="DaisyRose", effort="medium", score=8.0, seconds=60)
     seat = module.read_seat(home, "2026-11-08-demo", "local")
     assert seat["model"] == "DaisyRose:medium"
     assert seat["rounds"][1]["score"] == 9.0
@@ -270,9 +270,9 @@ def test_summary_reports_active_hours_for_the_current_model(receipts, capsys):
 
 def test_unverified_bounce_never_displaces_a_verified_score(receipts):
     home, create = receipts
-    create("2026-11-08-demo-local-r1", model="DaisyRose", effort="medium", score=8.0)
-    create("2026-11-08-demo-local-r1-bounce", model="DaisyRose", effort="medium", score=4.0, state="unverified")
-    create("2026-11-08-demo-local-r2", model="other", effort="medium", score=9.0, state="failed")
+    create("2026-11-08-demo-local-r1", harness="omp", model="DaisyRose", effort="medium", score=8.0)
+    create("2026-11-08-demo-local-r1-bounce", harness="omp", model="DaisyRose", effort="medium", score=4.0, state="unverified")
+    create("2026-11-08-demo-local-r2", harness="omp", model="other", effort="medium", score=9.0, state="failed")
     seat = module.read_seat(home, "2026-11-08-demo", "local")
     assert seat["model"] == "DaisyRose:medium" and seat["rounds"][1]["score"] == 8.0
     assert seat["rounds"][2]["score"] is None
@@ -300,8 +300,15 @@ def test_unreadable_unverified_result_does_not_block_its_verified_bounce(receipt
 
 def test_seat_with_no_verified_score_is_not_counted(receipts, capsys):
     _, create = receipts
-    create("2026-11-08-demo-local-r1", model="DaisyRose", effort="medium", score=None, state="timeout")
-    create("2026-11-08-demo-local-r2", model="DaisyRose", effort="medium", score=None, state="timeout")
+    create("2026-11-08-demo-local-r1", harness="omp", model="DaisyRose", effort="medium", score=None, state="timeout")
+    create("2026-11-08-demo-local-r2", harness="omp", model="DaisyRose", effort="medium", score=None, state="timeout")
     assert module.main(["add", "2026-11-08-demo", "0", "local=0/0/0"]) == 1
     assert "no verified scored round" in capsys.readouterr().err
     assert not module.YIELD.exists()
+
+
+def test_seat_runs_must_come_from_the_seat_harness(receipts, capsys):
+    _, create = receipts
+    create("2026-11-08-demo-local-r1", harness="codex", model="gpt-6.2-sol")
+    assert module.main(["add", "2026-11-08-demo", "0", "local=0/0/0", "--dry-run"]) == 1
+    assert "must use the omp harness" in capsys.readouterr().err

@@ -35,8 +35,9 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   seat takes a temperature: diversity is model family, effort and emphasis.
 - Availability: Local needs Linux bwrap and the nous endpoint (on a GPU lease
   the endpoint answers 503 and the seat is skipped). It runs with
-  `--timeout 900 --wait 0` so it never holds a round: exit 75 (local slots
-  busy) or a timeout is a skip. Large diffs (500+ lines) usually time out. Neon sits only when `agy`
+  `--timeout 900 --wait 0` (trial settings) so it never holds a round: exit 75
+  (local slots busy) or a timeout is a skip. Diffs of 500+ lines have timed
+  out. Neon sits only when `agy`
   directs, via Antigravity's built-in `research` subagent (`Model: "inherit"`,
   read-only sandbox, no network, fresh conversation per round); never launch or
   drive `agy` from another director or the shell. A seat that is unavailable,
@@ -57,7 +58,8 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   treating it as measured. Neon's Google AI pool is unmeasured: say so.
 - Local is on trial: after five scored councils on the current local model,
   put its `council-yield summary` row (verified findings it alone found,
-  declined rate, active time) to Tucker for keep or drop.
+  declined rate, active time) to Tucker for keep or drop, with the councils
+  that skipped it and why (`agent-run list` shows each `-local-` run's state).
 
 ## Packet
 
@@ -110,7 +112,8 @@ Write `<run>/schema.json` (below) and one brief per seat,
 `<YYYY-MM-DD>-<slug>`. Start every seat in one message, each as its own shell
 call (in Claude Code, Bash with `run_in_background` and `timeout` >= 3600 s; in
 `agy`, separate `run_command` calls that continue in the background). `agent-run`
-queues a seat for a slot; relaunch one that still exits 75, never skip it.
+queues a seat for a slot; relaunch one that still exits 75, never skip it
+(Local excepted: its 75 is a skip, see Availability).
 
 ```
 agent-run ask --model <seat> --name <run>-<seat>-rN --repo <run>/tree-rN \

@@ -30,6 +30,7 @@ COUNCIL_DIR = Path.home() / ".local/state/council"
 YIELD = COUNCIL_DIR / "yield.tsv"
 HEADER = ["date", "slug", "seat", "model", "lines", "rounds", "alone", "shared", "declined", "cost_usd", "active_s"]
 SEATS = {"sol", "fable", "astra", "opus", "local", "neon"}
+HARNESS = {"sol": "codex", "astra": "codex", "fable": "claude", "opus": "claude", "local": "omp"}
 COUNTS = re.compile(r"^(?P<seat>[^=]+)=(?P<alone>\d+)/(?P<shared>\d+)/(?P<declined>\d+)$")
 RUN = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})-(?P<slug>[A-Za-z0-9][A-Za-z0-9_-]*)$")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -107,7 +108,7 @@ def _receipt(path: Path) -> dict:
             raise ValueError("score must be a number from 0 to 10")
         cost = _claude_cost(path / "events.jsonl") if meta["child"]["harness"] == "claude" else None
         return {"model": f"{model}:{effort}", "score": score, "seconds": seconds,
-                "cost": cost, "ended": ended, "run": path.name}
+                "cost": cost, "ended": ended, "run": path.name, "harness": meta["child"]["harness"]}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ReceiptError(f"{path.name}: invalid agent-run receipt: {exc}") from exc
 
@@ -146,7 +147,11 @@ def read_seat(home: Path, slug: str, seat: str) -> dict:
     for path in sorted(home.iterdir()) if home.is_dir() else []:
         match = pattern.search(path.name)
         if match and path.is_dir():
-            grouped[int(match["round"])].append((_receipt(path), bool(match["bounce"])))
+            receipt = _receipt(path)
+            if seat in HARNESS and receipt["harness"] != HARNESS[seat]:
+                raise ReceiptError(f"{path.name}: a {seat} seat run must use the {HARNESS[seat]} harness, "
+                                   f"not {receipt['harness']}")
+            grouped[int(match["round"])].append((receipt, bool(match["bounce"])))
     if not grouped:
         if seat == "neon":
             return _read_local_neon(COUNCIL_DIR, slug, home)

@@ -37,8 +37,9 @@ escalation, because it spreads load.
    hardcoded one, so OMP can lag the Codex CLI by a release or more; an OMP
    gap holds only the OMP roles. A model absent from discovery needs a pin,
    auth, or `enabledModels` change first. The local lanes and Local seat use
-   whatever nous serves (`curl http://127.0.0.1:8080/v1/models`); candidates
-   come through `nous-eval` (below), not a catalog.
+   whatever nous serves: `/models` at the local OMP profile's vLLM `baseUrl`
+   (on nous, `curl http://127.0.0.1:8080/v1/models`); candidates come through
+   `nous-eval` (below), not a catalog.
 2. **Price and shape.** Run
    `python3 ~/.local/share/decent-angl/skills/model-eval/scripts/compare.py CANDIDATE [INCUMBENT]`.
    The script blends catalog prices by the real 14-day OMP token mix.
@@ -61,7 +62,8 @@ escalation, because it spreads load.
    with `AGENT_RUN_HOME` set to a scratch directory); for an OMP role, a scratch
    profile. The local lanes and Local seat have no model-map entry: once
    `nous-eval` promotes a model and the local OMP profile names it, run
-   `agent-run ask --model local` against a scratch `AGENT_RUN_HOME`. The receipt must show the candidate served with no verification
+   `agent-run ask --model local` against a scratch `AGENT_RUN_HOME`.
+   The receipt must show the candidate served with no verification
    issue. For a worker or director candidate, run one real bounded task with
    an independent check. For an escalation or audit candidate, run two
    admission controls through the scratch `agent-run audit`: a realistic

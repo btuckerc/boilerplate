@@ -8,6 +8,7 @@ import datetime as dt
 import fcntl
 import functools
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -265,9 +266,15 @@ while True:
 def model_relay(endpoint):
     """Serve a private Unix socket that relays to the local model endpoint (daemon threads)."""
     url = urllib.parse.urlparse(endpoint)
-    if url.scheme != "http":
-        raise RuntimeError("the sandbox model relay supports only an http:// local endpoint")
     host, port = url.hostname, url.port or 80
+    try:
+        ipaddress.ip_address(host or "")
+    except ValueError:
+        host = None
+    # Inside, OMP sends Host: 127.0.0.1:<port>; an IP-literal endpoint ignores it, while a
+    # hostname endpoint may route on it, so only http://<IP>[:port] endpoints are relayed.
+    if url.scheme != "http" or host is None:
+        raise RuntimeError("the sandbox model relay needs an http://<IP address>[:port] local endpoint")
     folder = Path(tempfile.mkdtemp(prefix="agent-run-", dir=os.environ.get("XDG_RUNTIME_DIR") or None))
     path = folder / "model.sock"
     server = socket.socket(socket.AF_UNIX)
@@ -401,11 +408,6 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
                 rewritten = run / f"profile-{name}"
                 atomic_bytes(rewritten, text.replace(endpoint, loopback).encode())
                 command += ["--ro-bind", str(rewritten), str(path.resolve())]
-    # SSH keys, config and control sockets stay invisible (mounted last, so no readable
-    # bind can re-expose them): an ssh:// read helper finds nothing to authenticate with.
-    ssh = (Path.home() / ".ssh").resolve()
-    if ssh.is_dir():
-        command += ["--tmpfs", str(ssh)]
     # OMP starts SSH clients by PATH lookup for ssh:// reads. PATH inside keeps only
     # absolute entries, and every client found there is unexecutable, so no ControlPath
     # socket anywhere on the host can be reused.
@@ -414,6 +416,11 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     for client in sorted({(Path(f) / name).resolve() for f in folders for name in ("ssh", "scp", "sftp", "sshfs")
                           if (Path(f) / name).is_file()}):
         command += ["--ro-bind", "/dev/null", str(client)]
+    # SSH keys, config and control sockets stay invisible (mounted last, so no readable
+    # bind can re-expose them): an ssh:// read helper finds nothing to authenticate with.
+    ssh = (Path.home() / ".ssh").resolve()
+    if ssh.is_dir():
+        command += ["--tmpfs", str(ssh)]
     if endpoint:
         command += [sys.executable, "-I", "-c", RELAY_CODE, str(RELAY_PORT), RELAY_INSIDE]
     probe = subprocess.run(command + ["true"], env=child_env(), capture_output=True, text=True)

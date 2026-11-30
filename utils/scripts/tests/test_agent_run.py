@@ -3063,3 +3063,9 @@ def test_verify_local_flags_transcript_only_tool_results(tmp_path):
     verification = _local_reply(tmp_path, '{"score": 9}', extra_records=[record])
     assert verification["tools_ok"] is False
     assert "prohibited tool in transcript: write" in verification["issues"]
+
+
+@pytest.mark.parametrize("endpoint", ["http://nous:8080/v1", "https://100.83.125.83:8080/v1"])
+def test_model_relay_needs_an_http_ip_endpoint(endpoint):
+    with pytest.raises(RuntimeError, match="IP address"):
+        runner.model_relay(endpoint)

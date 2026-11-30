@@ -3306,3 +3306,32 @@ def test_local_ask_refuses_a_brief_whose_link_chain_visits_run(tmp_path, environ
 def test_reaches_private_root_allows_passing_through_the_root(tmp_path):
     assert not runner.reaches_private_root(Path("/var/../") / tmp_path.relative_to("/"))
     assert runner.reaches_private_root("/")  # the final path itself would cover /tmp and /run
+
+
+def test_real_local_sandbox_shows_nothing_outside_its_inputs(host_tmp, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = host_tmp / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    (home / "secret.txt").write_text("secret\n")
+    monkeypatch.setenv("HOME", str(home))
+    other = host_tmp / "other"
+    other.mkdir()
+    os.mkfifo(other / "control")
+    export = host_tmp / "export"
+    export.mkdir()
+    run = host_tmp / "run"
+    run.mkdir()
+    command = runner.local_sandbox(None, run, export)
+    script = ("import os, sys\n"
+              f"print(os.path.exists({str(other / 'control')!r}), os.path.exists({str(home / 'secret.txt')!r}),\n"
+              f"      os.path.exists('/var/lib'), os.path.isdir({str(export)!r}))\n")
+    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.split() == ["False", "False", "False", "True"]
+
+
+def test_relay_target_refuses_an_ipv6_zone_id():
+    with pytest.raises(RuntimeError, match="IP address"):
+        runner.relay_target("http://[fe80::1%25eth0]:8080/v1")

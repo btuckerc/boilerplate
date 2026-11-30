@@ -281,7 +281,7 @@ def relay_target(endpoint):
         port = None
     # Inside, OMP sends Host: 127.0.0.1:<port>; an IP-literal endpoint ignores it, while a
     # hostname endpoint may route on it.
-    if url.scheme != "http" or port is None or "@" in url.netloc:
+    if url.scheme != "http" or port is None or "@" in url.netloc or "%" in url.netloc:  # no user info or zone id
         raise RuntimeError(f"local endpoint {endpoint!r}: the sandbox model relay needs http://<IP address>[:port]")
     return url.hostname, port
 
@@ -388,18 +388,37 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
         f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f)))
     if not bwrap:
         raise RuntimeError("the nous model requires bwrap; refusing unsandboxed execution")
-    # No network namespace of the host: the only way out is the model relay below.
-    command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net",
-               "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-               "--tmpfs", "/tmp", "--tmpfs", "/run"]
+    # A minimal root: system directories, the OMP and Python installs, and (below) the
+    # explicit inputs. Nothing else on the host (home, /var, /srv, ...) exists inside, so no
+    # host socket, FIFO or file outside those trees can be reached. No host network either:
+    # the only way out is the model relay below.
+    command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net"]
+    for name in ("usr", "etc", "opt", "bin", "sbin", "lib", "lib32", "lib64", "libx32"):
+        path = Path("/") / name
+        if path.is_symlink():
+            command += ["--symlink", os.readlink(path), str(path)]
+        elif path.is_dir():
+            command += ["--ro-bind", str(path), str(path)]
+    command += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--symlink", "../run", "/var/run",
+                "--tmpfs", str((Path.home() / ".cache").resolve())]  # private, empty cache (before the binds below)
+    search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
+    runtimes = {Path(sys.base_prefix).resolve()}  # the launcher's Python
+    for name in ("omp-local", "omp"):
+        found = shutil.which(name, path=search)
+        if found and Path(found).exists():
+            runtimes.add(Path(found).resolve() if name == "omp-local" else Path(found).resolve().parent)
+            if name == "omp-local":
+                runtimes.add(Path(found).absolute())
+    for path in sorted(runtimes):
+        if not any(path.is_relative_to(Path("/") / name) for name in ("usr", "etc", "opt")):
+            command += ["--ro-bind", str(path), str(path)]
     resolver = Path(os.path.realpath("/etc/resolv.conf"))
     if resolver.is_relative_to(Path("/run")) and resolver.is_file():
         # Restore DNS configuration only, never host runtime sockets/directories.
         command += ["--ro-bind", str(resolver), str(resolver)]
     profile = Path.home() / ".omp" / "profiles" / "local"
-    cache = (Path.home() / ".cache").resolve()
     overlays = []
-    for path in (cache, profile, Path.home() / ".omp" / "natives"):
+    for path in (profile, Path.home() / ".omp" / "natives"):
         path.mkdir(parents=True, exist_ok=True)
         if covers_private_root(path.resolve()):
             raise ValueError(f"local overlay source {path.resolve()} is or reaches into the sandbox's private "
@@ -447,9 +466,6 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
                                      "/tmp, /run, /proc or /dev")
                 command += ["--ro-bind", str(path), str(path)]
         command += ["--ro-bind", str(worktree / ".git"), str(worktree / ".git")]
-    # /var/run is normally a symlink to /run; mask it independently otherwise.
-    if Path("/var/run").resolve() != Path("/run"):
-        command += ["--tmpfs", "/var/run"]
     command += ["--chdir", str(worktree)]
     for name in LOCAL_PROFILE_INPUTS:
         path = profile / "agent" / name

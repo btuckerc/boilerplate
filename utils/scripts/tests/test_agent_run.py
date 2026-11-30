@@ -3002,17 +3002,44 @@ def test_show_never_reemits_non_strict_json(environment):
     assert json.loads(shown.stdout, parse_constant=lambda c: pytest.fail(c))["result"] is None
 
 
-def test_real_local_sandbox_cannot_run_ssh_clients(host_tmp, monkeypatch):
+def test_real_local_sandbox_has_no_network_but_the_model_relay(host_tmp, monkeypatch):
     import shutil
-    if not shutil.which("bwrap") or not shutil.which("ssh"):
-        pytest.skip("bwrap or ssh unavailable")
+    import socketserver
+    import threading
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.sendall(b"model:" + self.request.recv(64))
+
+    servers = [socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo) for _ in range(2)]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    model_port, other_port = (server.server_address[1] for server in servers)
+    endpoint = f"http://127.0.0.1:{model_port}/v1"
     home = host_tmp / "home"
-    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    agent = home / ".omp/profiles/local/agent"
+    agent.mkdir(parents=True)
+    (agent / "models.yml").write_text(f"providers:\n  vllm:\n    baseUrl: {endpoint}\n")
     monkeypatch.setenv("HOME", str(home))
     export = host_tmp / "export"
     export.mkdir()
     run = host_tmp / "run"
     run.mkdir()
-    command = runner.local_sandbox(None, run, export)
-    child = subprocess.run(command + ["ssh", "-V"], capture_output=True, text=True)
-    assert child.returncode != 0
+    try:
+        command = runner.local_sandbox(None, run, export, (), endpoint)
+        script = ("import pathlib, socket, sys\n"
+                  f"s = socket.create_connection(('127.0.0.1', {model_port}), timeout=5)\n"
+                  "s.sendall(b'ping'); print(s.recv(64).decode())\n"
+                  "try: socket.create_connection(('127.0.0.1', %d), timeout=2)\n"
+                  "except OSError: print('other blocked')\n"
+                  "else: sys.exit('reached a host port')\n"
+                  "print(pathlib.Path(%r).read_text().strip().split()[-1])\n") % (other_port, str(agent / "models.yml"))
+        child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    finally:
+        for server in servers:
+            server.shutdown()
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.splitlines() == ["model:ping", "other blocked", f"http://127.0.0.1:{model_port}/v1"]
+    assert "--unshare-net" in command

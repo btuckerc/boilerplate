@@ -2955,3 +2955,14 @@ def test_verify_local_checks_every_event_shape(tmp_path, event, issue):
 def test_results_decode_strictly_everywhere(text):
     with pytest.raises(ValueError):
         runner.strict_json.decode(text)
+
+
+def test_show_never_reemits_non_strict_json(environment):
+    _, brief = environment
+    p = invoke(environment, "ask", "--model", "luna", "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
+    run, meta = last_run(environment)
+    (run / "result.json").write_text('{"measurements": [1e309]}')
+    shown = invoke(environment, "show", meta["run"], "--json")
+    assert "not strict JSON" in shown.stderr
+    assert json.loads(shown.stdout, parse_constant=lambda c: pytest.fail(c))["result"] is None

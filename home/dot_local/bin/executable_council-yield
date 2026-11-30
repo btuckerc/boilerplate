@@ -165,13 +165,17 @@ def read_seat(home: Path, slug: str, seat: str) -> dict:
     models = {r["model"] for r in scored} or {r["model"] for runs in grouped.values() for r, _ in runs}
     if len(models) != 1:
         raise ReceiptError(f"{seat}: model/effort changed between runs: {', '.join(sorted(models))}")
+    model = models.pop()
+    # Time and rounds count only runs of the scored model; an unverified launch
+    # that served anything else (or failed before naming a model) is not this seat's.
+    grouped = {n: kept for n, runs in grouped.items() if (kept := [(r, b) for r, b in runs if r["model"] == model])}
     rounds = {}
     for number, runs in sorted(grouped.items()):
         # A bounce corrects its original result without creating another round.
         final, _ = max(runs, key=lambda item: (item[0]["score"] is not None, item[1], item[0]["ended"], item[0]["run"]))
         rounds[number] = {"score": final["score"], "seconds": sum(r["seconds"] for r, _ in runs),
                           "cost": _sum_cost(r["cost"] for r, _ in runs)}
-    return {"seat": seat, "model": models.pop(), "rounds": rounds,
+    return {"seat": seat, "model": model, "rounds": rounds,
             "seconds": sum(r["seconds"] for r in rounds.values()),
             "cost": _sum_cost(r["cost"] for r in rounds.values())}
 

@@ -253,8 +253,9 @@ def test_failed_local_preflight_keeps_the_scored_model_and_rounds(receipts, caps
     seat = module.read_seat(home, "2026-11-08-demo", "local")
     assert seat["model"] == "DaisyRose:medium"
     assert seat["rounds"][1]["score"] == 9.0
-    assert seat["rounds"][2]["score"] == (8.0 if retry else None)
-    assert seat["seconds"] == (121 if retry else 61)
+    assert seat["rounds"].get(2, {}).get("score") == (8.0 if retry else None)
+    assert seat["seconds"] == (120 if retry else 60)
+    assert (2 in seat["rounds"]) == retry
 
 
 def test_summary_reports_active_hours_for_the_current_model(receipts, capsys):
@@ -275,7 +276,7 @@ def test_unverified_bounce_never_displaces_a_verified_score(receipts):
     create("2026-11-08-demo-local-r2", harness="omp", model="other", effort="medium", score=9.0, state="failed")
     seat = module.read_seat(home, "2026-11-08-demo", "local")
     assert seat["model"] == "DaisyRose:medium" and seat["rounds"][1]["score"] == 8.0
-    assert seat["rounds"][2]["score"] is None
+    assert 2 not in seat["rounds"]  # a failed run of another model is not this seat's round
 
 
 def test_summary_marks_unmeasured_active_time(receipts, capsys):
@@ -336,3 +337,11 @@ def test_failed_launch_of_another_model_does_not_block_the_verified_retry(receip
     assert module.main(["add", "2026-11-08-demo", "0", "sol=0/0/0", "fable=0/0/0", "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert "8.2" in out and "gpt-6.2-sol:xhigh" in out and "astra" not in out
+
+
+def test_unverified_run_of_another_local_model_adds_no_time(receipts):
+    home, create = receipts
+    create("2026-11-08-demo-local-r1", harness="omp", model="DaisyRose", effort="medium", seconds=60)
+    create("2026-11-08-demo-local-r2", harness="omp", model="Other", effort="medium", score=None, state="timeout", seconds=900)
+    seat = module.read_seat(home, "2026-11-08-demo", "local")
+    assert seat["model"] == "DaisyRose:medium" and list(seat["rounds"]) == [1] and seat["seconds"] == 60

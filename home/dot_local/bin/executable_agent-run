@@ -2013,7 +2013,12 @@ def management(args):
             raise ValueError("RUN is required")
         with get_run(root, args.run, persist=args.lane != "show") as (run, meta):
             if args.lane == "show":
-                result = json.loads(read_bytes(run / "result.json")) if (run / "result.json").exists() else None
+                result = None
+                if (run / "result.json").exists():
+                    try:
+                        result = strict_json.decode(read_bytes(run / "result.json").decode())
+                    except ValueError as exc:  # launch rejected it too; never re-emit invalid JSON
+                        print(f"agent-run: result.json is not strict JSON: {exc}", file=sys.stderr)
                 print_result(run, meta, result, args.json)
             elif args.lane == "cancel":
                 if meta["state"] != "running":

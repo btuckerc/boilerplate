@@ -3222,3 +3222,31 @@ def test_local_ask_resolves_dotdot_after_symlinks(tmp_path, environment, monkeyp
         pytest.skip("/var/run is not a link to /run here")
     assert runner.main(["ask", "--model", "local", "--repo", "/var/run/../tmp", "--brief", str(brief)]) != 0
     assert "private /tmp" in capsys.readouterr().err
+
+
+def test_reaches_private_root_follows_symlinked_prefixes(tmp_path):
+    if Path("/var/run").resolve() != Path("/run"):
+        pytest.skip("/var/run is not a link to /run here")
+    runtime = Path(f"/run/user/{os.getuid()}")
+    if not os.access(runtime, os.W_OK):
+        pytest.skip("no writable runtime directory")
+    link = runtime / f"agent-run-test-{os.getpid()}-{tmp_path.name}"
+    link.symlink_to(tmp_path)
+    try:
+        assert runner.reaches_private_root(Path("/var/run") / link.relative_to("/run"))
+        assert runner.reaches_private_root("/var/run/../tmp")
+        assert not runner.reaches_private_root(tmp_path)
+    finally:
+        link.unlink()
+
+
+def test_host_unix_sockets_finds_paths_with_line_separators(tmp_path):
+    folder = tmp_path / "odd name"
+    folder.mkdir()
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(folder / "service.sock"))
+    listener.listen(1)
+    try:
+        assert (folder / "service.sock").resolve() in runner.host_unix_sockets()
+    finally:
+        listener.close()

@@ -332,11 +332,18 @@ def model_relay(endpoint):
     return path
 
 
+def reaches_private_root(path):
+    """True when path, any prefix of it after symlinks (/var/run -> /run), or its target is private."""
+    path = Path(path).expanduser().absolute()
+    prefixes = [Path(*path.parts[:i]) for i in range(2, len(path.parts) + 1)]
+    return covers_private_root(path) or any(covers_private_root(p.resolve()) for p in prefixes)
+
+
 def host_unix_sockets():
     """Resolved paths of pathname Unix sockets bound in this network namespace, outside private roots."""
     found = set()
     with contextlib.suppress(OSError):
-        for line in Path("/proc/net/unix").read_text(errors="replace").splitlines()[1:]:
+        for line in Path("/proc/net/unix").read_text(errors="replace").split("\n")[1:]:  # records end in \n only
             fields = line.split(None, 7)
             if len(fields) == 8 and fields[7].startswith("/"):
                 path = Path(fields[7])
@@ -1713,13 +1720,11 @@ def prepare(args, root):
         args.worker_path = refuse_overlapping_layout(repo, root, args.worktree_root, args.run_id)
     if args.lane == "ask" and getattr(args, "model", None) == "local":  # before a slot or run directory
         brief = Path(args.brief).expanduser()
-        # absolute() keeps "..": it must resolve after any symlink before it (/var/run/../tmp is /tmp).
-        given = [Path(p).expanduser().absolute() for p in (args.repo or os.getcwd(), *getattr(args, "add_dir", []))]
-        # Each path as given (the seat reads by that name) and resolved (what is bound); for the
-        # brief, the directory it was given in (evidence beside it) and its target's directory.
-        for path in (*given, *(p.resolve() for p in given),
-                     brief.absolute().parent, brief.absolute().parent.resolve(), brief.resolve().parent):
-            if covers_private_root(path):
+        # The seat reads by the given names: every prefix of each, after symlinks, must stay outside
+        # the private roots (as must the brief's own target directory).
+        for path in (args.repo or os.getcwd(), *getattr(args, "add_dir", []), brief.absolute().parent,
+                     brief.resolve().parent):
+            if reaches_private_root(path):
                 raise ValueError(f"local consult path {path} is or reaches into the sandbox's private /tmp, /run, "
                                  "/proc or /dev; keep the brief, repo and evidence elsewhere (e.g. ~/.local/state)")
     if args.lane == "local":  # before any worktree exists; local_sandbox checks the same binds again

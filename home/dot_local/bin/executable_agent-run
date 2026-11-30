@@ -1712,8 +1712,12 @@ def prepare(args, root):
         refuse_temporary_repo(repo)
         args.worker_path = refuse_overlapping_layout(repo, root, args.worktree_root, args.run_id)
     if args.lane == "ask" and getattr(args, "model", None) == "local":  # before a slot or run directory
-        for path in (repo, Path(args.brief).expanduser().resolve().parent,
-                     *(Path(d).expanduser().resolve() for d in getattr(args, "add_dir", []))):
+        brief = Path(args.brief).expanduser()
+        given = [Path(os.path.abspath(Path(p).expanduser())) for p in (args.repo or os.getcwd(), *getattr(args, "add_dir", []))]
+        # Each path as given (the seat reads by that name) and resolved (what is bound); for the
+        # brief, the directory it was given in (evidence beside it) and its target's directory.
+        for path in (*given, *(p.resolve() for p in given),
+                     Path(os.path.abspath(brief)).parent, Path(os.path.abspath(brief)).parent.resolve(), brief.resolve().parent):
             if covers_private_root(path):
                 raise ValueError(f"local consult path {path} is or reaches into the sandbox's private /tmp, /run, "
                                  "/proc or /dev; keep the brief, repo and evidence elsewhere (e.g. ~/.local/state)")

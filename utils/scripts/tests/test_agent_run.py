@@ -3178,3 +3178,37 @@ def test_local_configuration_refuses_a_dangling_private_root_profile_link(tmp_pa
     monkeypatch.setattr(runner.urllib.request, "build_opener", lambda *a: pytest.fail("probed"))
     with pytest.raises(RuntimeError, match="private /tmp"):
         runner.local_configuration()
+
+
+def test_local_ask_refuses_a_symlinked_brief_given_in_tmp(tmp_path, environment, monkeypatch, capsys):
+    env, _ = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    real = tmp_path / "brief.md"
+    real.write_text("Review.\n")
+    link = Path("/tmp") / f"agent-run-brief-link-{os.getpid()}-{tmp_path.name}.md"
+    link.symlink_to(real)
+    export = tmp_path / "export"
+    export.mkdir()
+    try:
+        assert runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(link)]) != 0
+    finally:
+        link.unlink()
+    assert "private /tmp" in capsys.readouterr().err
+    assert not list(Path(env["AGENT_RUN_HOME"]).glob("*/meta.json"))
+
+
+def test_local_ask_refuses_an_add_dir_symlink_given_in_tmp(tmp_path, environment, monkeypatch, capsys):
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    link = Path("/tmp") / f"agent-run-evidence-link-{os.getpid()}-{tmp_path.name}"
+    link.symlink_to(evidence)
+    try:
+        assert runner.main(["ask", "--model", "local", "--repo", str(tmp_path), "--brief", str(brief),
+                            "--add-dir", str(link)]) != 0
+    finally:
+        link.unlink()
+    assert "private /tmp" in capsys.readouterr().err

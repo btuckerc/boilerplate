@@ -3212,3 +3212,13 @@ def test_local_ask_refuses_an_add_dir_symlink_given_in_tmp(tmp_path, environment
     finally:
         link.unlink()
     assert "private /tmp" in capsys.readouterr().err
+
+
+def test_local_ask_resolves_dotdot_after_symlinks(tmp_path, environment, monkeypatch, capsys):
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    if Path("/var/run").resolve() != Path("/run"):
+        pytest.skip("/var/run is not a link to /run here")
+    assert runner.main(["ask", "--model", "local", "--repo", "/var/run/../tmp", "--brief", str(brief)]) != 0
+    assert "private /tmp" in capsys.readouterr().err

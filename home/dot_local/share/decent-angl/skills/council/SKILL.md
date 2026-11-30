@@ -193,7 +193,8 @@ wording fixes that keep the meaning, need no round. On visual work, whenever
 appearance changed since `packet.md`, carry the newest applicable capture paths
 (tree id, viewport, state) and refreshed layout/style checks into every
 later-round brief—including for returning seats when the current round itself
-is non-visual. Each brief carries only:
+is non-visual. Each brief carries only the following (a Local brief, in every
+round and bounce, also ends with the budget line from Rounds):
 
 ```
 Council seat, round N. Review only. Packet: ~/.local/state/council/<run>/packet.md.

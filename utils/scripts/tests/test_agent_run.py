@@ -3110,3 +3110,18 @@ def test_local_configuration_names_a_non_ip_endpoint_before_probing(tmp_path, mo
     monkeypatch.setattr(runner.Path, "home", lambda: tmp_path)
     with pytest.raises(RuntimeError, match="needs http://<IP address>"):
         runner.local_configuration()
+
+
+def test_local_worker_under_private_worktree_root_is_refused_before_any_worktree(repo, environment):
+    env, brief = environment
+    env["AGENT_RUN_WORKTREE_ROOT"] = "/run/user/agent-run-test-worktrees"
+    before = git(repo, "worktree", "list", "--porcelain")
+    p = invoke(environment, "local", "--repo", repo, "--brief", brief)
+    assert p.returncode != 0 and "private /tmp" in p.stderr, p.stdout + p.stderr
+    assert git(repo, "worktree", "list", "--porcelain") == before
+    assert not list(Path(env["AGENT_RUN_HOME"]).glob("*/meta.json"))
+
+
+def test_relay_target_refuses_user_info():
+    with pytest.raises(RuntimeError, match="IP address"):
+        runner.relay_target("http://@100.83.125.83:8080/v1")

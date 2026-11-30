@@ -273,7 +273,7 @@ def relay_target(endpoint):
         port = None
     # Inside, OMP sends Host: 127.0.0.1:<port>; an IP-literal endpoint ignores it, while a
     # hostname endpoint may route on it.
-    if url.scheme != "http" or port is None or url.username or url.password:
+    if url.scheme != "http" or port is None or "@" in url.netloc:
         raise RuntimeError(f"local endpoint {endpoint!r}: the sandbox model relay needs http://<IP address>[:port]")
     return url.hostname, port
 
@@ -1670,6 +1670,15 @@ def prepare(args, root):
     if args.lane in {"sol", "local"}:
         refuse_temporary_repo(repo)
         args.worker_path = refuse_overlapping_layout(repo, root, args.worktree_root, args.run_id)
+    if args.lane == "local":  # before any worktree exists; local_sandbox checks the same binds again
+        for option in ("--show-toplevel", "--git-common-dir"):
+            path = Path(git(repo, "rev-parse", "--path-format=absolute", option).decode().strip()).resolve()
+            if covers_private_root(path):
+                raise ValueError(f"local worker path {path} is or reaches into the sandbox's private /tmp, /run, "
+                                 "/proc or /dev")
+        if covers_private_root(args.worker_path):
+            raise ValueError(f"local worktree {args.worker_path} is or reaches into the sandbox's private /tmp, "
+                             "/run, /proc or /dev; set AGENT_RUN_WORKTREE_ROOT elsewhere")
 
 
 def launch(args):

@@ -3250,3 +3250,34 @@ def test_host_unix_sockets_finds_paths_with_line_separators(tmp_path):
         assert (folder / "service.sock").resolve() in runner.host_unix_sockets()
     finally:
         listener.close()
+
+
+@pytest.mark.parametrize("name", [b"cr\rname", b"bad\xffbyte", b"sp ace"])
+def test_host_unix_sockets_keeps_unusual_path_bytes(tmp_path, name):
+    folder = os.path.join(os.fsencode(tmp_path), name)
+    os.mkdir(folder)
+    path = os.path.join(folder, b"service.sock")
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(path)
+    listener.listen(1)
+    try:
+        assert Path(os.fsdecode(path)).resolve() in runner.host_unix_sockets()
+    finally:
+        listener.close()
+
+
+def test_reaches_private_root_follows_links_through_private_directories(tmp_path):
+    runtime = Path(f"/run/user/{os.getuid()}")
+    if not os.access(runtime, os.W_OK):
+        pytest.skip("no writable runtime directory")
+    real = tmp_path / "evidence-real"
+    real.mkdir()
+    middle = runtime / f"agent-run-chain-{os.getpid()}-{tmp_path.name}"
+    middle.symlink_to(real)
+    start = tmp_path / "evidence"
+    start.symlink_to(middle)
+    try:
+        assert runner.reaches_private_root(start)
+        assert not runner.reaches_private_root(real)
+    finally:
+        middle.unlink()

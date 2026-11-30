@@ -333,20 +333,34 @@ def model_relay(endpoint):
 
 
 def reaches_private_root(path):
-    """True when path, any prefix of it after symlinks (/var/run -> /run), or its target is private."""
-    path = Path(path).expanduser().absolute()
-    prefixes = [Path(*path.parts[:i]) for i in range(2, len(path.parts) + 1)]
-    return covers_private_root(path) or any(covers_private_root(p.resolve()) for p in prefixes)
+    """True when resolving path visits a private root anywhere: itself, a prefix, or any
+    directory a symlink in the chain passes through (/var/run -> /run, links via /run/user)."""
+    pending = list(Path(path).expanduser().absolute().parts[1:])
+    current, hops = Path("/"), 0
+    while pending:
+        part = pending.pop(0)
+        current = current.parent if part == ".." else current if part in {"", "."} else current / part
+        if covers_private_root(current):
+            return True
+        if current.is_symlink():
+            hops += 1
+            if hops > 40:
+                return True  # a loop: refuse rather than guess
+            target = Path(os.readlink(current))
+            pending[:0] = list(target.parts[1:] if target.is_absolute() else target.parts)
+            current = Path("/") if target.is_absolute() else current.parent
+    return covers_private_root(current)
 
 
 def host_unix_sockets():
     """Resolved paths of pathname Unix sockets bound in this network namespace, outside private roots."""
     found = set()
     with contextlib.suppress(OSError):
-        for line in Path("/proc/net/unix").read_text(errors="replace").split("\n")[1:]:  # records end in \n only
+        # Bytes, split on b"\n" only (a path may hold \r, U+2028 or non-UTF-8), decoded losslessly.
+        for line in Path("/proc/net/unix").read_bytes().split(b"\n")[1:]:
             fields = line.split(None, 7)
-            if len(fields) == 8 and fields[7].startswith("/"):
-                path = Path(fields[7])
+            if len(fields) == 8 and fields[7].startswith(b"/"):
+                path = Path(os.fsdecode(fields[7]))
                 with contextlib.suppress(OSError):
                     path = path.resolve(strict=True)
                     if stat.S_ISSOCK(path.stat().st_mode) and not covers_private_root(path):

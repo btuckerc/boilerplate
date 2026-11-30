@@ -298,7 +298,7 @@ def summary(args: argparse.Namespace) -> int:
     for seat, rows in sorted(by_seat.items()):
         # Local follows whatever nous serves: keep its namespace so a different model never
         # inherits the trial count (cloud seats keep master's provider-prefix merging).
-        base = (lambda model: model.split(":")[0]) if seat == "local" else _base_model
+        base = (lambda model: model.rsplit(":", 1)[0]) if seat == "local" else _base_model  # drop only :effort
         model = base(rows[-1]["model"])
         rows = [row for row in rows if base(row["model"]) == model]
         verified = sum(int(row["alone"]) + int(row["shared"]) for row in rows)

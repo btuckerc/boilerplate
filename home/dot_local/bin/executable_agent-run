@@ -1608,6 +1608,10 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
 def local_configuration():
     """Read just vLLM's scalar settings without a YAML dependency."""
     folder = Path.home() / ".omp/profiles/local/agent"
+    for name in LOCAL_PROFILE_INPUTS:  # before any probe; local_sandbox checks them again
+        if (folder / name).exists() and covers_private_root((folder / name).resolve()):
+            raise RuntimeError(f"local profile input {(folder / name).resolve()} is or reaches into the sandbox's "
+                               "private /tmp, /run, /proc or /dev")
     endpoint = model = None
     for name in ("models.yml", "config.yml"):
         path = folder / name

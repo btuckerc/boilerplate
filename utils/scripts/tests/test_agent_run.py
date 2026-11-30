@@ -3154,3 +3154,17 @@ def test_real_local_sandbox_code_cannot_reach_a_visible_host_unix_socket(host_tm
         listener.close()
     assert child.returncode == 0, child.stderr
     assert child.stdout.splitlines() == ["blocked 111", "x"]  # the host socket path is /dev/null inside
+
+
+def test_local_configuration_refuses_a_private_root_profile_input_before_probing(tmp_path, monkeypatch):
+    agent = tmp_path / ".omp/profiles/local/agent"
+    agent.mkdir(parents=True)
+    (agent / "models.yml").symlink_to("/tmp/agent-run-scratch-profile-models.yml")
+    Path("/tmp/agent-run-scratch-profile-models.yml").write_text("providers:\n  vllm:\n    baseUrl: http://127.0.0.1:9/v1\n")
+    monkeypatch.setattr(runner.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(runner.urllib.request, "build_opener", lambda *a: pytest.fail("probed"))
+    try:
+        with pytest.raises(RuntimeError, match="private /tmp"):
+            runner.local_configuration()
+    finally:
+        Path("/tmp/agent-run-scratch-profile-models.yml").unlink()

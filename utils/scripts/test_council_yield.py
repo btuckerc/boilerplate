@@ -376,3 +376,14 @@ def test_summary_keeps_local_model_namespaces_apart(receipts, capsys):
                                  rounds="1", alone=1, shared=0, declined=0, cost_usd="", active_s=""))
     assert module.main(["summary"]) == 0
     assert "| local | lab-b/DaisyRose | 1 |" in capsys.readouterr().out
+
+
+def test_summary_keeps_tagged_local_models_apart(receipts, capsys):
+    with module.YIELD.open("w", newline="") as out:
+        writer = csv.DictWriter(out, fieldnames=module.HEADER, delimiter="\t")
+        writer.writeheader()
+        for day, model in [("01", "lab/DaisyRose:trial:medium"), ("02", "lab/DaisyRose:trial:medium"), ("03", "lab/DaisyRose:prod:medium")]:
+            writer.writerow(dict(date=f"2026-11-{day}", slug="x" + day, seat="local", model=model, lines="0",
+                                 rounds="1", alone=1, shared=0, declined=0, cost_usd="", active_s=""))
+    assert module.main(["summary"]) == 0
+    assert "| local | lab/DaisyRose:prod | 1 |" in capsys.readouterr().out

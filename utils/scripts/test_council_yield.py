@@ -358,3 +358,9 @@ def test_verified_run_reporting_blockers_keeps_its_score(receipts):
     home, create = receipts
     create("2026-11-08-demo-sol-r1", score=7.5, state="blockers")
     assert module.read_seat(home, "2026-11-08-demo", "sol")["rounds"][1]["score"] == 7.5
+
+
+def test_seat_lookup_ignores_runs_whose_name_only_ends_with_the_seat(receipts, capsys):
+    _, create = receipts
+    create("extra-ask-2026-11-08-demo-sol-r1", score=9.9)
+    assert module.main(["add", "2026-11-08-demo", "0", "sol=0/0/0", "--dry-run"]) == 1

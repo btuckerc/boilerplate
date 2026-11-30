@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -978,7 +979,7 @@ def test_local_profile_integrity_preserves_failure_states(repo, environment, mon
 @pytest.mark.parametrize("missing", [True, False])
 def test_local_never_falls_back_without_bwrap(tmp_path, monkeypatch, missing):
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(runner.shutil, "which", lambda _: None if missing else "/fake/bwrap")
+    monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: None if missing else "/fake/bwrap")
     monkeypatch.setattr(runner, "git", lambda *args: str(tmp_path / ".git").encode())
     monkeypatch.setattr(runner.subprocess, "run",
                         lambda *args, **kwargs: subprocess.CompletedProcess(args, 1, "", "probe denied"))
@@ -2242,7 +2243,7 @@ def test_r7_local_dns_only_restores_regular_resolver_under_run(tmp_path, monkeyp
         return str(resolver) if str(path) == "/etc/resolv.conf" else original_realpath(path, *args, **kwargs)
     monkeypatch.setattr(runner.os.path, "realpath", realpath)
     monkeypatch.setattr(Path, "is_file", lambda path: kind in {"file", "outside-run"} if path == resolver else original_is_file(path))
-    monkeypatch.setattr(runner.shutil, "which", lambda name: "/usr/bin/bwrap")
+    monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "git", lambda *args, **kwargs: str(tmp_path / ".git").encode())
     monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: type("Result", (), {"returncode": 0})())
     command = runner.local_sandbox(worker, run, tmp_path)
@@ -2977,7 +2978,7 @@ def test_local_ask_does_not_bind_a_brief_under_run(tmp_path, monkeypatch):
 def test_local_sandbox_refuses_readable_paths_in_or_over_private_roots(tmp_path, monkeypatch, readable):
     # Private /tmp and /run hide host runtime sockets; a re-bind would expose them.
     import shutil
-    monkeypatch.setattr(runner.shutil, "which", lambda _: "/fake/bwrap")
+    monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: "/fake/bwrap")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "run").mkdir()
     with pytest.raises(ValueError, match="private /tmp"):
@@ -3093,7 +3094,7 @@ def test_model_relay_needs_an_http_ip_endpoint(endpoint):
 
 
 def test_local_worker_refuses_a_checkout_under_a_private_root(monkeypatch, tmp_path):
-    monkeypatch.setattr(runner.shutil, "which", lambda _: "/fake/bwrap")
+    monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: "/fake/bwrap")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(runner, "git", lambda repo, *args: b"/run/user/1000/review-checkout\n")
     (tmp_path / "run").mkdir()
@@ -3125,3 +3126,31 @@ def test_local_worker_under_private_worktree_root_is_refused_before_any_worktree
 def test_relay_target_refuses_user_info():
     with pytest.raises(RuntimeError, match="IP address"):
         runner.relay_target("http://@100.83.125.83:8080/v1")
+
+
+def test_real_local_sandbox_code_cannot_reach_a_visible_host_unix_socket(host_tmp, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = host_tmp / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    export = host_tmp / "export"
+    export.mkdir()
+    run = host_tmp / "run"
+    run.mkdir()
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(export / "service.sock"))  # visible through the read-only binds
+    listener.listen(1)
+    try:
+        command = runner.local_sandbox(None, run, export)
+        script = ("import socket, sys\n"
+                  "try:\n s = socket.socket(socket.AF_UNIX); s.connect('service.sock')\n"
+                  "except OSError as e: print('blocked', e.errno)\n"
+                  "else: sys.exit('reached a host socket')\n"
+                  "a, b = socket.socketpair(); a.sendall(b'x'); print(b.recv(1).decode())\n")
+        child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    finally:
+        listener.close()
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.splitlines() == ["blocked 13", "x"]

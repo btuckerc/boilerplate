@@ -3479,3 +3479,38 @@ def test_local_sandbox_refuses_an_input_whose_link_chain_leaves_the_inputs(tmp_p
     (tmp_path / "run").mkdir()
     with pytest.raises(ValueError, match="resolves through links outside the bound inputs"):
         runner.local_sandbox(None, tmp_path / "run", case / "current", [case])
+
+
+def test_real_local_sandbox_masks_only_sockets_it_shows_and_accepts_system_links(host_tmp, monkeypatch):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = host_tmp / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    other = host_tmp / "other"
+    other.mkdir()
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(other / "service.sock"))
+    listener.listen(1)
+    run = host_tmp / "run"
+    run.mkdir()
+    try:
+        command = runner.local_sandbox(None, run, Path("/bin"))  # /bin is a system link to usr/bin
+    finally:
+        listener.close()
+    assert str(other / "service.sock") not in command
+    child = subprocess.run(command + [sys.executable, "-c", "import os; print(os.path.isdir('/bin'))"],
+                           capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0 and child.stdout.strip() == "True", child.stderr
+
+
+def test_local_sandbox_refuses_an_input_inside_the_profile(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.shutil, "which", lambda *a, **k: "/usr/bin/bwrap" if a[0] == "bwrap" else None)
+    home = tmp_path / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    (tmp_path / "run").mkdir()
+    (tmp_path / "export").mkdir()
+    with pytest.raises(ValueError, match="inside the Local profile"):
+        runner.local_sandbox(None, tmp_path / "run", tmp_path / "export", [home / ".omp/profiles/local/agent"])

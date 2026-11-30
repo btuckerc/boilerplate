@@ -379,6 +379,7 @@ def host_unix_sockets():
     return found
 
 
+SYSTEM_DIRS = ("usr", "etc", "opt", "bin", "sbin", "lib", "lib32", "lib64", "libx32")
 RELAY_PORT = 8080  # unprivileged loopback port inside the sandbox's own network namespace
 
 
@@ -404,7 +405,7 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     # host socket, FIFO or file outside those trees can be reached. No host network either:
     # the only way out is the model relay below.
     command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net"]
-    for name in ("usr", "etc", "opt", "bin", "sbin", "lib", "lib32", "lib64", "libx32"):
+    for name in SYSTEM_DIRS:
         path = Path("/") / name
         if path.is_symlink():
             command += ["--symlink", os.readlink(path), str(path)]
@@ -441,23 +442,27 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     inputs = list(dict.fromkeys(Path(str(p)).expanduser().absolute() for p in
                                 ([*readable, repo] if worktree is None else readable)))
     sources = [p.resolve() for p in inputs]
-    for path in sources:
+    for path in dict.fromkeys(sources):
         if covers_private_root(path):
             raise ValueError(f"readable path {path} is or reaches into the sandbox's private /tmp, /run, "
                              "/proc or /dev; copy the evidence elsewhere (e.g. ~/.local/state)")
+        if any(path.is_relative_to(o) for o in overlays):
+            raise ValueError(f"readable path {path} is inside the Local profile, whose private overlay OMP writes; "
+                             "pass a copy")
         plan.append(("--ro-bind", path, path))  # bound once, at its target
     # A symlinked input name gets a symlink to its target where one can be placed (outside every
     # bound input and every other input's name), so every access goes through the one masked
     # mount. Elsewhere the original link chain must be visible inside: every link it follows
     # must lie in a bound input or be another input's alias.
+    system = [Path("/") / name for name in SYSTEM_DIRS]  # present inside as on the host
     placeable = [given for given, path in zip(inputs, sources) if given != path and ".." not in given.parts
-                 and not any(given.is_relative_to(o) for o in sources)
+                 and not any(given.is_relative_to(o) for o in [*sources, *system])
                  and not any(o != given and given.is_relative_to(o) for o in inputs)]
     for given, path in zip(inputs, sources):
         if given != path and given not in placeable:
             walked = walk_path(given)
-            if walked is None or not all(any(link.is_relative_to(o) for o in sources) or link in placeable
-                                         for link in walked[1]):
+            if walked is None or not all(any(link.is_relative_to(o) for o in [*sources, *system])
+                                         or link in placeable for link in walked[1]):
                 raise ValueError(f"input {given} resolves through links outside the bound inputs; pass {path}")
     aliases = [("--symlink", str(given.resolve()), str(given)) for given in placeable]
     # All paths are resolved: ~/src may be a symlink to /srv.
@@ -530,8 +535,11 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     # Every pathname Unix socket bound on the host (outside the private /tmp and /run) is
     # covered with /dev/null, so nothing in the sandbox can connect to a host service.
     # Abstract sockets belong to the network namespace, which is private.
+    # Only sockets inside a tree the sandbox shows; masking others would recreate their paths.
+    shown = [*(step[2] for step in plan), *runtimes, *overlays, *(Path("/") / name for name in SYSTEM_DIRS)]
     for socket_path in sorted(host_unix_sockets()):
-        command += ["--ro-bind", "/dev/null", str(socket_path)]
+        if any(socket_path.is_relative_to(tree) for tree in shown):
+            command += ["--ro-bind", "/dev/null", str(socket_path)]
     # SSH keys, config and control sockets stay invisible (mounted last, so no readable
     # bind can re-expose them): an ssh:// read helper finds nothing to authenticate with.
     ssh = (Path.home() / ".ssh").resolve()

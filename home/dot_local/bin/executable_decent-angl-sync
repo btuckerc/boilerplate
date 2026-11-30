@@ -252,7 +252,7 @@ glob_regex() {
 # absent from every REV, or an untranslatable pattern, fails. Negated patterns stay denied, and a
 # pattern matches at any depth below its dir: both only widen the set.
 runtime_deny() {
-  local i decl prefix rev text found line frag out=""
+  local i decl prefix rev text found line frag piece out="" seen=$'\n'
   for ((i = 0; i < ${#RUNTIME_DECLARATIONS[@]}; i += 2)); do
     decl="${RUNTIME_DECLARATIONS[i]}"
     prefix="${RUNTIME_DECLARATIONS[i + 1]}"
@@ -274,7 +274,12 @@ runtime_deny() {
         [[ -n "$line" && "$line" != '#'* ]] || continue
         line="${line#!}"
         frag="$(glob_regex "$line")" || { printf 'Unsupported runtime pattern in %s: %s\n' "$decl" "$line" >&2; return 1; }
-        out+="${out:+|}^$prefix(.*/)?$frag(/|\$)"
+        piece="^$prefix(.*/)?$frag(/|\$)"
+        # Each outgoing commit repeats the same declarations: keep one copy of each pattern, or a
+        # long push exceeds the kernel's single-argument limit when the regex is handed to rg.
+        case "$seen" in *$'\n'"$piece"$'\n'*) continue ;; esac
+        seen+="$piece"$'\n'
+        out+="${out:+|}$piece"
       done <<<"$text"
     done
     (( found )) || { printf 'Runtime declaration %s is missing.\n' "$decl" >&2; return 1; }

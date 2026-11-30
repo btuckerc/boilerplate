@@ -340,8 +340,8 @@ def reaches_private_root(path):
     while pending:
         part = pending.pop(0)
         current = current.parent if part == ".." else current if part in {"", "."} else current / part
-        if covers_private_root(current):
-            return True
+        if any(current.is_relative_to(root) for root in map(Path, ("/tmp", "/run", "/proc", "/dev"))):
+            return True  # passing through "/" or "/home" on the way is fine; entering a private root is not
         if current.is_symlink():
             hops += 1
             if hops > 40:

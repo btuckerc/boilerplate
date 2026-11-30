@@ -3301,3 +3301,8 @@ def test_local_ask_refuses_a_brief_whose_link_chain_visits_run(tmp_path, environ
     finally:
         middle.unlink()
     assert "private /tmp" in capsys.readouterr().err
+
+
+def test_reaches_private_root_allows_passing_through_the_root(tmp_path):
+    assert not runner.reaches_private_root(Path("/var/../") / tmp_path.relative_to("/"))
+    assert runner.reaches_private_root("/")  # the final path itself would cover /tmp and /run

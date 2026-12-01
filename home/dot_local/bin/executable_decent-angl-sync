@@ -754,7 +754,7 @@ receipt_refusal() {
 # `Audited-Range: BASE..COMMIT` line starts at or before the remote base, so the
 # audit covered every outgoing commit.
 check_publish_receipt() {
-  local revision="$1" base="$2" receipt packet candidate expected digest ranges first
+  local revision="$1" base="$2" receipt packet candidate expected digest ranges first meta
   [[ ${DECENT_ANGL_PUBLISH_RECEIPT+x} ]] || return 0
   receipt="$DECENT_ANGL_PUBLISH_RECEIPT"
   packet="${DECENT_ANGL_PUBLISH_PACKET-}"
@@ -764,6 +764,20 @@ check_publish_receipt() {
       and (.candidate | type == "string" and test("^[0-9a-f]{40}$"))
       and (.packet_sha256 | type == "string" and test("^[0-9a-f]{64}$"))' "$receipt" >/dev/null 2>&1 ||
     receipt_refusal "receipt is not an accepted release PASS with candidate and packet_sha256" || return 1
+  # Only Sol audits clear the gate, and the receipt itself must say which: agent-run writes .model;
+  # omp-audit records its serving models under .identity. Older agent-run receipts name none: re-audit.
+  jq -e '([.model // empty] + (.identity.serving_models // [] | if type == "array" then . else [0] end)) as $models
+      | ($models | length) > 0
+      and all($models[]; type == "string"
+          and test("\\A(gpt-[0-9.]+-sol|openai-codex/gpt-[0-9.]+-sol)\\z"))' "$receipt" >/dev/null ||
+    receipt_refusal "receipt does not name a Sol auditor (receipts from before 2026-12-01 need a fresh audit)" || return 1
+  # An agent-run receipt sits beside its run's meta.json: it must be that finished audit run, not a consult's output.
+  meta="$(dirname "$(realpath "$receipt")")/meta.json"
+  if [[ -e "$meta" ]]; then
+    jq -e --slurpfile receipt "$receipt" '.lane == "audit" and .state == "ok" and (.run | type == "string")
+        and .run == $receipt[0].run' \
+      "$meta" >/dev/null 2>&1 || receipt_refusal "$meta is not this receipt's finished audit run" || return 1
+  fi
   candidate="$(jq -r .candidate "$receipt")" || return 1
   expected="$(jq -r .packet_sha256 "$receipt")" || return 1
   [[ "$candidate" == "$revision" ]] ||
@@ -774,7 +788,7 @@ check_publish_receipt() {
     digest="$("${SHA256[@]}" <"$packet")" || return 1
   fi
   [[ "${digest%% *}" == "$expected" ]] || receipt_refusal "packet digest differs from packet_sha256" || return 1
-  ranges="$(grep -E '^Audited-Range: ' "$packet" || true)"
+  ranges="$(grep -E '^Audited-Range: ' "$packet" | tr -d '\r' || true)"
   [[ "$ranges" =~ ^Audited-Range:\ ([0-9a-f]{40})\.\.([0-9a-f]{40})$ ]] ||
     receipt_refusal "packet needs exactly one 'Audited-Range: BASE..COMMIT' line of full ids" || return 1
   first="${BASH_REMATCH[1]}"

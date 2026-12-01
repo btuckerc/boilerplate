@@ -107,10 +107,14 @@ import json, os, pathlib, signal, sys, time
 args = sys.argv[1:]
 mode = os.environ.get("FAKE_MODE", "ok")
 prompt = sys.stdin.read()
+audit = None
+if "Candidate: " in prompt:
+    candidate = prompt.split("Candidate: ")[1].splitlines()[0]
+    audit = {"verdict": "PASS", "candidate": candidate, "findings": [], "missing_evidence": [], "summary": "synthetic audit"}
 local_child = pathlib.Path(args[args.index("--session-dir") + 1]).parent if pathlib.Path(sys.argv[0]).name == "omp-local" else None
 called = local_child / "called.json" if local_child else pathlib.Path(os.environ["FAKE_CALLED"])
 environment_receipt = local_child / "env.json" if local_child else pathlib.Path(os.environ["FAKE_ENV"])
-called.write_text(json.dumps({"args": args, "prompt": prompt,
+called.write_text(json.dumps({"args": args, "prompt": prompt, "cwd": str(pathlib.Path.cwd()),
                              "tmp": {key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP")},
                              "child": os.environ.get("AGENT_RUN_CHILD")}))
 check = {k: k in os.environ for k in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "ANTHROPIC_API_KEY", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "OPENAI_API_KEY", "PI_SESSION_FILE", "OMPCODE", "CODEX_THREAD_ID")}
@@ -128,13 +132,14 @@ if pathlib.Path(sys.argv[0]).name == "claude":
     projects = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "fake-project"
     projects.mkdir(parents=True, exist_ok=True)
     model = "claude-fable-5-5" if args[args.index("--model") + 1] == "fable" else "claude-opus-5-5"
+    tools = args[args.index("--tools") + 1].split(",") + ["StructuredOutput"]
     records = [
         {"type": "api-request", "params": {"model": model, "output_config": {"effort": "high"}}},
         {"type": "attachment", "attachment": {"type": "prompt_snapshot", "tools": [
-            {"name": name, "schema": {}} for name in ("Read", "Grep", "Glob", "WebSearch", "WebFetch", "StructuredOutput")]}},
+            {"name": name, "schema": {}} for name in tools]}},
         {"type": "assistant", "message": {"model": model, "content": [{"type": "tool_use", "name": "Read", "input": {}}]}}]
     (projects / (session + ".jsonl")).write_text("".join(json.dumps(r) + "\n" for r in records))
-    result = {"paths": [], "checks_run": [], "summary": "fake Claude consult", "blockers": []}
+    result = audit or {"paths": [], "checks_run": [], "summary": "fake Claude consult", "blockers": []}
     print(json.dumps({"is_error": False, "session_id": session, "structured_output": result, "modelUsage": {model: {"inputTokens": 1}}}))
     sys.exit(0)
 if pathlib.Path(sys.argv[0]).name == "agy" and args[-2:] == ["-p", "/usage"]:
@@ -241,10 +246,7 @@ if mode in {"sparse-transcript", "huge-line"}:
     (cwd / "keep.txt").write_text("partial oversized worker edit\n")
     with rollout.open("ab") as output:
         output.truncate(1 << 40 if mode == "sparse-transcript" else 17 * 1024 * 1024)
-result = {"paths": [], "checks_run": [], "summary": "fake worker", "blockers": ["blocked"] if mode == "blockers" else []}
-if "Candidate: " in prompt:
-    candidate = prompt.split("Candidate: ")[1].splitlines()[0]
-    result = {"verdict": "PASS", "candidate": candidate, "findings": [], "missing_evidence": [], "summary": "synthetic audit"}
+result = audit or {"paths": [], "checks_run": [], "summary": "fake worker", "blockers": ["blocked"] if mode == "blockers" else []}
 if mode == "turn-failed":
     print(json.dumps({"type": "turn.failed", "error": {"message": "invalid_json_schema: provider detail"}}))
     sys.exit(1)
@@ -415,9 +417,34 @@ def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
     result = json.loads((run / "result.json").read_text())
     assert result["packet_sha256"] == runner.hashlib.sha256(packet.read_bytes()).hexdigest()
     assert result["candidate"] == candidate and result["release"] is True
+    assert result["model"] == meta["model"] == "gpt-6.2-sol"
     assert meta["verification"]["sandbox_ok"] is True
     assert not (run / "tree/keep.txt").stat().st_mode & 0o222
     assert not (run / "packet.md").stat().st_mode & 0o222
+
+
+def test_audit_cancel_at_finalization_invalidates_the_receipt(repo, environment, monkeypatch):
+    env, packet = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
+    audit_receipt = runner.audit_receipt
+    before_finalization = []
+
+    def request_cancel(result, candidate, digest, run, verification, packet, child_ok):
+        receipt = audit_receipt(result, candidate, digest, run, verification, packet, child_ok)
+        before_finalization.append((receipt["accepted"], (packet.parent / "result.json").exists()))
+        runner.atomic_bytes(packet.parent / "cancel.requested", b"")
+        return receipt
+
+    monkeypatch.setattr(runner, "audit_receipt", request_cancel)
+    assert runner.main(["audit", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)]) == 1
+    run, meta = last_run(environment)
+    assert meta["state"] == "cancelled"
+    receipt = json.loads((run / "result.json").read_text())
+    assert receipt["accepted"] is False and receipt["verdict"] == "UNVERIFIED"
+    assert before_finalization == [(True, False)]
 
 
 @pytest.mark.parametrize("change", ["candidate", "findings", "missing", "packet", "block", "minor-block"])
@@ -3068,7 +3095,7 @@ def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None, exe
     events += list(extra_events)
     events.append({"type": "message_end", "message": message})
     write_records(tmp_path / "events.jsonl", events)
-    allowed = runner.LOCAL_ASK_TOOLS if lane in {"ask", "audit"} else runner.LOCAL_TOOLS
+    allowed = runner.LOCAL_ASK_TOOLS if lane == "ask" else runner.LOCAL_TOOLS
     meta = {"lane": lane, "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
             "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local",
                              "--tools", tools if tools is not None else ",".join(allowed)],
@@ -3157,13 +3184,6 @@ def test_real_local_ask_sandbox_reads_add_dirs_and_keeps_overlays_private(host_t
         assert not (export / "repo-file").exists()
     finally:
         shutil.rmtree(extra)
-
-
-def test_verify_local_audit_expects_only_read_tools(tmp_path):
-    verification = _local_reply(tmp_path, '{"score": 9}', lane="audit")
-    assert verification["tools_ok"] is True, verification["issues"]
-    verification = _local_reply(tmp_path / "edit", '{"score": 9}', lane="audit", executed="edit")
-    assert verification["tools_ok"] is False
 
 
 def test_verify_local_rejects_prohibited_tool_execution_event(tmp_path):
@@ -3597,24 +3617,6 @@ def test_local_ask_inlines_a_brief_anywhere_and_never_binds_its_directory(tmp_pa
     export.mkdir()
     runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(via_proc)])
     assert sandboxes and sandboxes[0][3] == []
-
-
-def test_local_audit_reads_only_its_candidate_export(repo, environment, monkeypatch):
-    env, brief = environment
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    full = git(repo, "rev-parse", "HEAD").decode().strip()
-    brief.write_text(f"Audited-Range: {full}..{full}\nThreat-Model: the served model is untrusted\n")
-    sandboxes, commands = [], []
-    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: sandboxes.append((args, kw)) or [])
-    monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
-    monkeypatch.setattr(runner, "execute", lambda command, *a, **k: commands.append(command) or
-                        (_ for _ in ()).throw(ValueError("inspected")))
-    runner.main(["audit", "--model", "local", "--repo", str(repo), "--packet", str(brief), "--candidate", full])
-    (args, kw), = sandboxes
-    assert args[0] is None and len(args) == 2 and str(kw["tree"]) == str(args[1]) + "/tree"
-    assert "read,grep,glob" in commands[0]
 
 
 def test_local_worker_resolves_its_repo_spelling(repo, environment):

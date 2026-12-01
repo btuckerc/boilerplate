@@ -422,7 +422,7 @@ SYSTEM_DIRS = ("usr", "etc", "opt", "bin", "sbin", "lib", "lib32", "lib64", "lib
 RELAY_PORT = 8080  # unprivileged loopback port inside the sandbox's own network namespace
 
 
-def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, tree=None):
+def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None):
     """Mount worker output or read-only consult inputs, plus private OMP overlays."""
     # Only absolute PATH entries: a relative one would resolve against the director's cwd.
     search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
@@ -486,7 +486,7 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, tree=
         command += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
         shown.add(path)
     inputs = dict(local_input("readable path", p)
-                  for p in ([consult, *readable] if worktree is None and tree is None else readable))
+                  for p in ([consult, *readable] if worktree is None else readable))
     for path in sorted(set(inputs.values())):
         if not any(path.is_relative_to(root) for root in system_binds):
             bind("readable path", path)
@@ -496,9 +496,7 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, tree=
     child.mkdir(exist_ok=True)
     bind("local run", run)
     bind("local child directory", child, flag="--bind")
-    if tree is not None:  # an audit's read-only candidate export inside the run directory bound above
-        _, cwd = local_path("audit tree", tree)
-    elif worktree is None:
+    if worktree is None:
         cwd = next(iter(inputs.values()))
     else:
         _, cwd = local_path("local worktree", worktree)
@@ -1497,7 +1495,7 @@ def verify_local(run, meta):
     messages = []
     sessions = set()
     transcript = None
-    allowed = LOCAL_ASK_TOOLS if meta.get("lane") in {"ask", "audit"} else LOCAL_TOOLS
+    allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
     offered = argv[argv.index("--tools") + 1] if "--tools" in argv[:-1] else None
     tools_clean = offered == ",".join(allowed)
     if not tools_clean:
@@ -1965,8 +1963,8 @@ def launch_locked(args, root, slot, runs):
         schema = json.loads(Path(args.schema).read_text())  # as given: /dev/stdin and <(...) stay readable
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
-    omp = lane == "local" or (lane in {"ask", "audit"} and args.model == "local")
-    model, effort = CODEX_MODELS["sol"] if lane in {"sol", "audit"} and not omp else ("vllm", "medium")
+    omp = lane == "local" or (lane == "ask" and args.model == "local")
+    model, effort = CODEX_MODELS["sol"] if lane in {"sol", "audit"} else ("vllm", "medium")
     harness = "omp" if omp else "codex"
     sandbox = "workspace-write" if lane == "sol" else "read-only"
     if lane == "sol":
@@ -2094,8 +2092,6 @@ def launch_locked(args, root, slot, runs):
                        "@" + str(run / "prompt.md")]
             if lane == "local":
                 command = local_sandbox(cwd, run, endpoint=endpoint) + command
-            elif lane == "audit":
-                command = local_sandbox(None, run, endpoint=endpoint, tree=cwd) + command
             else:
                 consult = Path(args.repo or os.getcwd()).expanduser().absolute()
                 command = local_sandbox(None, run, consult, [Path(d).expanduser() for d in args.add_dir], endpoint) + command
@@ -2160,11 +2156,14 @@ def launch_locked(args, root, slot, runs):
             # transcript/result, even when verification later fails.
             capture_worker_patch(meta, run)
             read_token = WORKER_READ_BYTES.set(0)
+            raw_result = None
             if harness == "codex":
                 meta["verification"] = verify_codex(run, meta)
                 if (child / "result.json").exists():
                     try:
-                        atomic_bytes(run / "result.json", read_bytes(child / "result.json", root=child))
+                        raw_result = read_bytes(child / "result.json", root=child)
+                        if lane != "audit":
+                            atomic_bytes(run / "result.json", raw_result)
                     except (OSError, ValueError) as exc:
                         meta["verification"]["issues"].append("unreadable worker result: " + str(exc))
             elif harness == "claude":
@@ -2178,13 +2177,14 @@ def launch_locked(args, root, slot, runs):
                     issue = field + " not attested"
                     if issue not in meta["verification"]["issues"]:
                         meta["verification"]["issues"].append(issue)
-            if (run / "result.json").is_file():
-                result = strict_json.decode(read_bytes(run / "result.json").decode())
             if lane == "audit":
+                if raw_result is not None:
+                    result = strict_json.decode(raw_result.decode())
                 result = audit_receipt(result, args.candidate, meta["packet_sha256"], run_id,
                                        meta["verification"], packet, child_code == 0 and terminal is None)
-                atomic_json(run / "result.json", result)
             else:
+                if (run / "result.json").is_file():
+                    result = strict_json.decode(read_bytes(run / "result.json").decode())
                 validate(result, schema)
             if terminal is None:
                 if meta["verification"]["issues"]:
@@ -2207,7 +2207,6 @@ def launch_locked(args, root, slot, runs):
             result = {"accepted": False, "verdict": "UNVERIFIED", "release": True,
                       "candidate": args.candidate, "packet_sha256": meta.get("packet_sha256", meta["brief_sha256"]),
                       "run": run_id, "findings": [], "missing_evidence": [str(exc)], "summary": "Audit failed"}
-            atomic_json(run / "result.json", result)
     finally:
         if read_token is not None:
             meta["worker_bytes_read"] = WORKER_READ_BYTES.get()
@@ -2232,6 +2231,15 @@ def launch_locked(args, root, slot, runs):
             terminal = "cancelled"
         meta.update(state=terminal or "failed", ended_at=now(), exit_code=child_code)
         atomic_json(run / "meta.json", meta)
+        if lane == "audit":
+            if not isinstance(result, dict):
+                result = {"verdict": "UNVERIFIED", "release": True, "candidate": args.candidate,
+                          "packet_sha256": meta.get("packet_sha256"), "run": run_id, "findings": [],
+                          "missing_evidence": ["no audit result"], "summary": "Audit failed"}
+            result["model"] = meta["model"]
+            if meta["state"] not in {"ok", "blockers"}:
+                result.update(accepted=False, verdict="UNVERIFIED")
+            atomic_json(run / "result.json", result)
         append_index(root, meta)
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
@@ -2518,6 +2526,27 @@ def nonnegative(value):
     return number
 
 
+LANE_HELP = {
+    "sol": "GPT-6.2 Sol (high) implements in its own worktree and returns result.patch: hard work, or after a failed check",
+    "local": "the nous model implements in its own worktree (read/edit/write/grep/glob, no process execution) and "
+             "returns result.patch: the free first choice for bounded work with a test you run. Its model and effort "
+             "evidence is worker-writable, not independent attestation; from a cloud session it is cheap compute, not "
+             "privacy (zero-cloud work starts in omp-local)",
+    "ask": "read-only consult: sol or local for a second look, luna for bounded extraction or summaries; astra, opus, "
+           "fable and neon (Gemini in agy: name every file it should open) only when Tucker asks or a council seats "
+           "them. local reads only --repo and --add-dir (not the brief's folder, nothing under /tmp or /run)",
+    "audit": "release audit of one exact commit (strict PASS/BLOCK/UNVERIFIED); result.json is the publish receipt",
+    "list": "recent runs and their states", "show": "one run's receipt and result path",
+    "cancel": "stop a run", "gc": "remove a finished run's worktree and temporary files (receipts stay)",
+}
+HELP_EPILOG = """Launch from a director: one launch per background tool call (the launch guard refuses other
+shapes and names the Bash timeout needed: --timeout + --wait + 60 s; background Bash stops at 7200 s).
+Defaults: --timeout 1800 (audit 3600), --wait 1200. Exit 75: no slot within --wait; relaunch.
+Three cloud and four local slots are shared by every session. After a worker run: review result.patch,
+git apply it yourself, run the acceptance check, then `agent-run gc ID`. Receipts live in
+$AGENT_RUN_HOME (default ~/.local/state/agent-runs); `agent-report` summarizes them by project."""
+
+
 def main(argv=None):
     nested = next((key for key in ("AGENT_RUN_CHILD", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED")
                    if key in os.environ), None)
@@ -2525,19 +2554,19 @@ def main(argv=None):
         print(f"agent-run: {nested} is set; worker environments cannot launch agent-run "
               "(run it from a director session or a plain shell)", file=sys.stderr)
         return 3
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=HELP_EPILOG,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     subs = parser.add_subparsers(dest="lane", required=True)
     for lane in ("sol", "ask", "audit", "local"):
-        sub = subs.add_parser(lane)
+        sub = subs.add_parser(lane, help=LANE_HELP[lane], description=LANE_HELP[lane])
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         sub.add_argument("--repo", required=lane in {"sol", "audit", "local"})
         sub.add_argument("--timeout", type=positive, default=3600 if lane == "audit" else 1800)
         sub.add_argument("--wait", type=nonnegative, default=1200,
                          help="seconds to queue for a free slot before exit 75 (0: fail at once)")
         if lane == "audit":
-            sub.add_argument("--model", choices=["sol", "local"], default="sol",
-                             help="local: only after OpenAI's safety filter refused the same audit twice")
+            sub.add_argument("--model", choices=["sol"], default="sol", help="audit model: Sol only")
             sub.add_argument("--packet", required=True)
             sub.add_argument("--candidate", required=True)
         else:
@@ -2545,8 +2574,10 @@ def main(argv=None):
         if lane in {"sol", "local"}:
             sub.add_argument("--base")
         if lane == "sol":
-            sub.add_argument("--net", action="store_true")
-            sub.add_argument("--setup")
+            sub.add_argument("--net", action="store_true",
+                             help="network access while Codex can read your files: director-level trust")
+            sub.add_argument("--setup", help="unsandboxed director command run in the worktree first "
+                             "(director-level trust; keeps SSH/IPC and TMPDIR, drops session and provider credentials)")
         if lane in {"sol", "local", "ask"}:
             sub.add_argument("--name")
         if lane == "ask":
@@ -2554,13 +2585,14 @@ def main(argv=None):
             sub.add_argument("--schema")
             sub.add_argument("--add-dir", action="append", default=[], metavar="DIR")
     for lane in ("list", "show", "cancel", "gc"):
-        sub = subs.add_parser(lane)
+        sub = subs.add_parser(lane, help=LANE_HELP[lane])
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         if lane == "list":
             sub.add_argument("--n", type=int, default=20)
         elif lane == "gc":
             sub.add_argument("run", nargs="?")
-            sub.add_argument("--older-than", type=nonnegative)
+            sub.add_argument("--older-than", type=nonnegative, metavar="DAYS",
+                             help="every finished run older than DAYS")
         else:
             sub.add_argument("run")
     args = parser.parse_args(argv)

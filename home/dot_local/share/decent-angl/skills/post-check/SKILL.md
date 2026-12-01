@@ -1,6 +1,6 @@
 ---
 name: post-check
-description: Check short public social posts (X, Threads, Bluesky, captions, video hooks) for AI-writing tells before Tucker posts them. Use when drafting or reviewing such a post; not for docs, READMEs, commits, emails or chat replies.
+description: Check short public social posts (X, Threads, Bluesky, captions, video hooks) and public website copy for AI-writing tells before Tucker publishes them. Use when drafting or reviewing such copy; not for docs, READMEs, commits, emails or chat replies.
 argument-hint: "[draft text or file, plus the facts it is based on]"
 ---
 
@@ -32,6 +32,16 @@ draft with the voice reference, then run this check.
    after every sentence (97.7% of stock Opus drafts vs 59% of human posts
    upstream), uniform sentence lengths, forced all-lowercase, a closing
    slogan, and claims the spark does not support.
+
+## Website copy
+
+Run the gate per paragraph (`--split`) with
+`--ignore too_short --ignore too_long --ignore wall_of_text`. Page-title and
+list separators (`About — Tucker Craig`, `Name — description`) and UI labels
+are typography, not prose: leave them unless Tucker asks. Check superlatives
+and comparisons against what the page actually measures. Skip the detector on
+page copy: on btuckerc.dev it scored UI labels as human and plain personal
+sentences as AI.
 
 ## Detector score (optional)
 

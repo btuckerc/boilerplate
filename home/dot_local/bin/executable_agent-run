@@ -1825,22 +1825,22 @@ def print_result(run, meta, result, as_json=False):
     if as_json:
         print(json.dumps({"meta": meta, "result": result}, separators=(",", ":")))
         return
+    def worker(value):  # one labelled line with no control characters: worker text cannot forge receipt lines
+        return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value))
     lines = [f"{meta['run']} {meta['state']} {meta['lane']}/{meta['model']}", f"result: {run / 'result.json'}"]
     if meta.get("worktree"):
         lines.append(f"patch: {run / 'result.patch'}")
     if meta.get("diffstat"):
         lines.append(meta["diffstat"])
+    lines.extend("verification: " + worker(x) for x in meta["verification"]["issues"])
+    if meta.get("error"):
+        lines.append("error: " + worker(meta["error"]))
     if isinstance(result, dict):
         if result.get("summary"):
-            lines.append(str(result["summary"]))
+            lines.append("summary: " + worker(result["summary"]))
         blockers = result.get("blockers")
-        lines.extend("blocker: " + str(x) for x in (blockers if isinstance(blockers, list) else []))
-    lines.extend("verification: " + str(x) for x in meta["verification"]["issues"])
-    if meta.get("error"):
-        lines.append("error: " + meta["error"])
-    text = "\n".join(lines)
-    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "?", text)  # worker text must not drive the terminal
-    print(text.encode()[:4000].decode(errors="ignore"))
+        lines.extend("blocker: " + worker(x) for x in (blockers if isinstance(blockers, list) else []))
+    print("\n".join(lines).encode()[:4000].decode(errors="ignore"))
 
 
 def audit_candidate(repo, given, packet):

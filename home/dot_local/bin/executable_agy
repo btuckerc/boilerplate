@@ -11,7 +11,7 @@ if [ "${AGENT_LOCAL_ONLY:-}" = 1 ]; then  # zero-cloud sessions (omp-local) neve
     echo "agy: AGENT_LOCAL_ONLY=1 refuses cloud models" >&2
     exit 3
 fi
-bin=$(mise which antigravity 2>/dev/null) || {  # the sha512-pinned build only
+bin=$(mise -C "$HOME" which antigravity 2>/dev/null) || {  # the global sha512 pin, never a project's mise config
     echo "agy: the antigravity CLI is not installed; run: mise install http:antigravity" >&2
     exit 127
 }

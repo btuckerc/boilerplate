@@ -2745,8 +2745,11 @@ def test_neon_receipt_ignores_refusal_text_and_strips_terminal_controls(tmp_path
     assert verification["sandbox_ok"] is False and verification["mcp_calls"] == 1
     assert "prohibited agy tool: call_mcp_tool" in verification["issues"]
     meta = {"run": "r", "state": "ok", "lane": "ask", "model": "m", "verification": {"issues": []}}
-    runner.print_result(run, meta, {"summary": "ok\x1b[2J\rhidden"})
-    assert "\x1b" not in capsys.readouterr().out
+    meta["verification"]["issues"] = ["prohibited agy tool: write_file"]
+    runner.print_result(run, meta, {"summary": "ok\x1b[2J\rhidden" + "\n" * 5000 + "r ok ask/x"})
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and out.splitlines()[2] == "verification: prohibited agy tool: write_file"
+    assert len(out.splitlines()) == 4 and out.splitlines()[3].startswith("summary: ok")
 
 
 def test_agy_wrapper_refuses_zero_cloud_sessions(tmp_path):

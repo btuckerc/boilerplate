@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Run a repository's mise check locally or before receiving a push."""
+
+import argparse
+from collections import deque
+from contextlib import suppress
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+
+def mise(args, directory, timeout, env, **streams):
+    # Never let a check install every globally configured tool first (mise auto_install is on for shells).
+    env = dict(os.environ if env is None else env, MISE_AUTO_INSTALL="0")
+    with subprocess.Popen(["mise", *args], cwd=directory, env=env,
+                          start_new_session=True, **streams) as process:
+        try:
+            stdout, _ = process.communicate(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+        return stdout, process.returncode
+
+
+def check(directory, timeout, env=None, output=None):
+    stdin = subprocess.DEVNULL if env is not None else None
+    try:
+        tasks, code = mise(["tasks", "ls", "--json", "--hidden"], directory, timeout, env,
+                           stdin=stdin, stdout=subprocess.PIPE, stderr=output)
+        if code == 0:
+            tasks = json.loads(tasks)
+            if not isinstance(tasks, list):
+                raise ValueError("mise task listing is not a JSON array")
+            if not any(task["name"] == "check" and (env is None or Path(
+                task.get("source", directory)).is_relative_to(directory)) for task in tasks):
+                return 0, "unchecked"
+            _, code = mise(["run", "check"], directory, timeout, env, stdin=stdin, stdout=output,
+                           stderr=subprocess.STDOUT if output is not None else None)
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"repo-check: {error}", file=output or sys.stderr)
+        return 1, "fail"
+    return (128 - code if code < 0 else code), ("fail" if code else "pass")
+
+
+def archive_check(commit, timeout, env):
+    with tempfile.TemporaryDirectory(prefix="repo-check-") as tree, \
+            tempfile.TemporaryFile() as archive, \
+            tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as output:
+        subprocess.run(["git", "archive", "--format=tar", commit], stdout=archive, check=True)
+        archive.seek(0)
+        with tarfile.open(fileobj=archive) as tar:
+            tar.extractall(tree, filter="data")
+        directory = Path(tree).resolve()
+        _, result = check(directory, timeout, dict(env, MISE_TRUSTED_CONFIG_PATHS=str(directory)), output)
+        if result in ("fail", "timeout"):
+            output.seek(0)
+            sys.stderr.writelines(deque(output, maxlen=40))
+        return result
+
+
+def hook(timeout, log):
+    skip = any(os.environ.get(f"GIT_PUSH_OPTION_{index}") == "skip-check"
+               for index in range(int(os.environ.get("GIT_PUSH_OPTION_COUNT", "0"))))
+    local_vars = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split()
+    env = os.environ.copy()
+    for key in [*local_vars, "GIT_QUARANTINE_PATH"]:
+        env.pop(key, None)
+    repo = Path.cwd().name.removesuffix(".git")
+    rejected = False
+    for line in sys.stdin:
+        _, commit, ref = line.split()
+        if not ref.startswith("refs/heads/") or not commit.strip("0"):
+            continue
+        start = time.monotonic()
+        try:
+            result = "skipped" if skip else archive_check(commit, timeout, env)
+        except (OSError, subprocess.CalledProcessError, tarfile.TarError) as error:
+            print(f"repo-check: {error}", file=sys.stderr)
+            result = "fail"
+        seconds = time.monotonic() - start
+        print(f"repo-check: {ref} {result} ({seconds:.3f}s)", file=sys.stderr)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc).isoformat()
+        with log.open("a", encoding="utf-8") as entries:
+            entries.write(f"{now}\t{repo}\t{ref}\t{commit}\t{result}\t{seconds:.3f}\n")
+        rejected |= result in ("fail", "timeout")
+    return int(rejected)
+
+
+def is_bare(repo):
+    return subprocess.run(["git", f"--git-dir={repo}", "rev-parse", "--is-bare-repository"],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.strip() == b"true"
+
+
+def matches(hook_path, body):
+    return not hook_path.is_symlink() and hook_path.is_file() and hook_path.read_bytes() == body
+
+
+def install(repos, body, force):
+    for repo in repos:
+        repo = repo.resolve()
+        if not is_bare(repo):
+            raise ValueError(f"{repo} is not a bare Git repository")
+        hook_path = repo / "hooks/pre-receive"
+        if matches(hook_path, body):
+            hook_path.chmod(0o755)
+        else:
+            if not force and (hook_path.exists() or hook_path.is_symlink()):
+                raise ValueError(f"{hook_path} already exists (use --force to replace it)")
+            hook_path.parent.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=hook_path.parent) as staging:
+                candidate = Path(staging) / hook_path.name
+                candidate.write_bytes(body)
+                candidate.chmod(0o755)
+                place_hook = os.replace if force else os.link
+                place_hook(candidate, hook_path)
+        subprocess.run(["git", f"--git-dir={repo}", "config", "--local",
+                        "receive.advertisePushOptions", "true"], check=True)
+
+
+def status(root, log, body):
+    latest = {}
+    with suppress(FileNotFoundError), log.open(encoding="utf-8") as entries:
+        for line in entries:
+            _, repo, _, _, result, _ = line.rstrip("\n").split("\t")
+            latest[repo] = result
+    for repo in sorted(root.iterdir()):
+        if repo.is_dir() and is_bare(repo):
+            name = repo.name.removesuffix(".git")
+            path = repo / "hooks/pre-receive"
+            state = "installed" if matches(path, body) and os.access(path, os.X_OK) else "missing"
+            print(f"{name}\t{state}\t{latest.get(name, 'none')}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="repo-check", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run_parser = commands.add_parser("run")
+    run_parser.add_argument("directory", nargs="?", type=Path, default=Path.cwd())
+    for command in (run_parser, commands.add_parser("hook")):
+        command.add_argument("--timeout", type=float, default=600, metavar="SECONDS")
+    install_parser = commands.add_parser("install")
+    install_parser.add_argument("repos", nargs="+", type=Path)
+    install_parser.add_argument("--force", action="store_true")
+    commands.add_parser("status").add_argument("root", nargs="?", type=Path,
+                                               default=Path("/srv/workspaces/git"))
+    args = parser.parse_args()
+    if hasattr(args, "timeout") and not 0 < args.timeout < float("inf"):
+        parser.error("--timeout must be positive and finite")
+    home = Path.home()
+    log = home / ".local/state/repo-check/log.tsv"
+    body = f"#!/bin/sh\nexec {shlex.quote(str(home / '.local/bin/repo-check'))} hook\n".encode()
+    if args.command == "run":
+        start = time.monotonic()
+        code, result = check(args.directory, args.timeout)
+        verdict = "FAIL" if code else "PASS"
+        print("check: none" if result == "unchecked" else f"check: {verdict} ({time.monotonic() - start:.0f}s)")
+        return code
+    if args.command == "hook":
+        return hook(args.timeout, log)
+    if args.command == "install":
+        return install(args.repos, body, args.force)
+    return status(args.root, log, body)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"repo-check: {error}")

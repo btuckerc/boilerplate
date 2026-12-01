@@ -111,6 +111,9 @@ audit = None
 if "Candidate: " in prompt:
     candidate = prompt.split("Candidate: ")[1].splitlines()[0]
     audit = {"verdict": "PASS", "candidate": candidate, "findings": [], "missing_evidence": [], "summary": "synthetic audit"}
+    if mode == "audit-block":
+        audit.update(verdict="BLOCK", findings=[{"severity": "major", "location": "keep.txt:1",
+                                               "claim": "bad result", "counterexample": "synthetic evidence"}])
 local_child = pathlib.Path(args[args.index("--session-dir") + 1]).parent if pathlib.Path(sys.argv[0]).name == "omp-local" else None
 called = local_child / "called.json" if local_child else pathlib.Path(os.environ["FAKE_CALLED"])
 environment_receipt = local_child / "env.json" if local_child else pathlib.Path(os.environ["FAKE_ENV"])
@@ -275,12 +278,23 @@ def environment(tmp_path):
         path = fake / name
         path.write_text(FAKE_CLI)
         path.chmod(0o755)
+    quota_stub = fake / "agent-quota"
+    quota_stub.write_text(r'''#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = "--json" ] || exit 2
+printf 'called\n' >> "$FAKE_QUOTA_CALLED"
+printf '%s\n' "$FAKE_QUOTA_JSON"
+exit "$FAKE_QUOTA_EXIT"
+''')
+    quota_stub.chmod(0o755)
     env = dict(os.environ)
     env.update(PATH=str(fake) + os.pathsep + env["PATH"], AGENT_RUN_HOME=str(tmp_path / "runs"),
                AGENT_RUN_WORKTREE_ROOT=str(tmp_path / "worktrees"), CODEX_HOME=str(tmp_path / "codex"),
                CLAUDE_CONFIG_DIR=str(tmp_path / "claude"), AGENT_QUOTA_HOME=str(tmp_path / "quota"),
                AGENT_RUN_AGY_HOME=str(tmp_path / "agy"),
                FAKE_CALLED=str(tmp_path / "called.json"), FAKE_ENV=str(tmp_path / "env.json"),
+               FAKE_QUOTA_CALLED=str(tmp_path / "quota-called"), FAKE_QUOTA_EXIT="0",
+               FAKE_QUOTA_JSON=json.dumps({"codex": {"seven_day": 0}, "claude": {"seven_day": 0},
+                                           "agy": {"gemini": {"seven_day": 0, "five_hour": 0}}}),
                FAKE_INDEX=str(tmp_path / "index.snapshot"), HERDR_ENV="1", HERDR_PANE_ID="director",
                HERDR_SOCKET_PATH="/tmp/fake-herdr", ANTHROPIC_API_KEY="test-not-a-key", CLAUDECODE="1",
                CLAUDE_CODE_SESSION_ID="parent-session", PI_SESSION_FILE="parent-omp", OPENAI_API_KEY="test-not-a-key",
@@ -335,6 +349,202 @@ def test_patch_has_untracked_deleted_binary_and_preserves_both_indexes(repo, env
     assert not worktree.exists() and run.is_dir()
 
 
+@pytest.fixture
+def accept_worker(repo, environment):
+    env, brief = environment
+    env["FAKE_MODE"] = "edit"
+    result = invoke(environment, "sol", "--repo", repo, "--brief", brief)
+    assert result.returncode == 0, result.stdout + result.stderr
+    mise = Path(env["PATH"].split(os.pathsep)[0]) / "mise"
+    mise.write_text("""#!/usr/bin/env python3
+import os, sys, time
+from pathlib import Path
+
+if sys.argv[1:] == ["tasks", "ls", "--json"]:
+    print(os.environ.get("FAKE_MISE_TASKS", "[]"))
+elif sys.argv[1:] == ["run", "check"]:
+    assert Path.cwd() == Path(os.environ["FAKE_MISE_TARGET"])
+    assert os.environ["OPENAI_API_KEY"] == "test-not-a-key"
+    assert Path("untracked.txt").is_file()
+    print("check stdout", flush=True)
+    print("check stderr", file=sys.stderr, flush=True)
+    if gate := os.environ.get("FAKE_MISE_GATE"):
+        while not Path(gate).exists():
+            time.sleep(0.02)
+    if os.environ.get("FAKE_MISE_SLEEP"):
+        time.sleep(60)
+    sys.exit(int(os.environ.get("FAKE_MISE_EXIT", "0")))
+else:
+    sys.exit(99)
+""")
+    mise.chmod(0o755)
+    env["FAKE_MISE_TARGET"] = str(repo)
+    return last_run(environment)
+
+
+def test_accept_applies_checks_with_director_environment_and_gcs(repo, environment, accept_worker):
+    run, meta = accept_worker
+    env, _ = environment
+    env.update(FAKE_MISE_TASKS='[{"name": "check"}]', AGENT_LOCAL_ONLY="1")
+    result = invoke(environment, "accept", meta["run"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "check stdout\ncheck stderr\n" in result.stdout
+    assert (run / "accept-check.log").read_text() == "check stdout\ncheck stderr\n"
+    receipt = json.loads((run / "meta.json").read_text())
+    accepted = receipt["accept"]
+    assert accepted["target"] == str(repo) and accepted["base_matched"] is True
+    assert accepted["applied"] is True and accepted["check"] == "pass"
+    assert accepted["check_seconds"] > 0 and accepted["at"]
+    assert receipt["gc_at"] and not Path(meta["worktree"]).exists()
+    assert (run / "result.patch").is_file()
+    assert git(repo, "rev-parse", "HEAD").decode().strip() == meta["base"]
+    assert b"untracked.txt" in git(repo, "diff", "--cached", "--name-only")
+    assert not git(repo, "diff")
+
+
+def test_accept_failed_check_keeps_patch_and_prints_path_limited_revert(repo, environment, accept_worker):
+    run, meta = accept_worker
+    env, _ = environment
+    # The TOML fallback must work without a discoverable task from mise.
+    (repo / ".mise.toml").write_text('[tasks.check]\nrun = "echo check"\n')
+    env["FAKE_MISE_EXIT"] = "7"
+    (repo / "director.txt").write_text("unrelated staged change\n")
+    git(repo, "add", "director.txt")
+    result = invoke(environment, "accept", meta["run"])
+    assert result.returncode == 1
+    assert "mise run check exited 7" in result.stderr
+    assert "restore --source=HEAD --staged --worktree" in result.stderr
+    receipt = json.loads((run / "meta.json").read_text())
+    assert receipt["accept"]["applied"] is True and receipt["accept"]["check"] == "fail"
+    assert not receipt.get("gc_at") and Path(meta["worktree"]).is_dir()
+    assert (repo / "untracked.txt").is_file()
+    assert "check stderr" in (run / "accept-check.log").read_text()
+    subprocess.run(result.stderr.splitlines()[-1].strip(), shell=True, executable="/bin/bash", check=True)
+    assert git(repo, "status", "--porcelain") == b"A  director.txt\n?? .mise.toml\n"
+
+
+def test_accept_check_timeout_logs_output_and_records_failure(environment, accept_worker):
+    run, meta = accept_worker
+    env, _ = environment
+    env.update(FAKE_MISE_TASKS='[{"name": "check"}]', FAKE_MISE_SLEEP="1")
+    result = invoke(environment, "accept", meta["run"], "--check-timeout", 1)
+    assert result.returncode == 1
+    assert "timed out" in result.stderr
+    assert "check stdout" in (run / "accept-check.log").read_text()
+    receipt = json.loads((run / "meta.json").read_text())
+    assert receipt["accept"]["check"] == "fail" and receipt["accept"]["applied"] is True
+    assert Path(meta["worktree"]).is_dir()
+
+
+def test_accept_no_check_task_marks_unchecked_and_gcs(environment, accept_worker):
+    run, meta = accept_worker
+    result = invoke(environment, "accept", meta["run"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "no check task: unchecked" in result.stdout
+    receipt = json.loads((run / "meta.json").read_text())
+    assert receipt["accept"]["check"] == "none" and receipt["accept"]["check_seconds"] == 0
+    assert not (run / "accept-check.log").exists() and not Path(meta["worktree"]).exists()
+
+
+def test_accept_serializes_different_runs_through_the_check(repo, environment, accept_worker, tmp_path):
+    run, meta = accept_worker
+    env, brief = environment
+    result = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "second")
+    assert result.returncode == 0, result.stdout + result.stderr
+    other = next(path for path in run.parent.glob("*/meta.json") if path.parent != run)
+    other_id = json.loads(other.read_text())["run"]
+    gate = tmp_path / "release-check"
+    env.update(FAKE_MISE_TASKS='[{"name": "check"}]', FAKE_MISE_GATE=str(gate))
+    command = [sys.executable, str(RUN), "accept"]
+    output = {"env": env, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    with subprocess.Popen([*command, meta["run"], "--check-timeout", "10"], **output) as first:
+        try:
+            log = run / "accept-check.log"
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not (log.exists() and "check stdout" in log.read_text()):
+                time.sleep(0.02)
+            assert log.exists() and "check stdout" in log.read_text()
+            with subprocess.Popen([*command, other_id, "--no-check"], **output) as second:
+                try:
+                    with pytest.raises(subprocess.TimeoutExpired):
+                        second.communicate(timeout=0.5)
+                finally:
+                    gate.touch()
+                _, error = second.communicate(timeout=5)
+                assert second.returncode == 1 and "uncommitted changes" in error
+        finally:
+            gate.touch()
+        stdout, stderr = first.communicate(timeout=5)
+        assert first.returncode == 0, stdout + stderr
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_accept_refuses_dirty_overlapping_target(repo, environment, accept_worker, staged):
+    run, meta = accept_worker
+    (repo / "delete.txt").write_text("director edit\n")
+    if staged:
+        git(repo, "add", "delete.txt")
+    before = git(repo, "status", "--porcelain")
+    result = invoke(environment, "accept", meta["run"], "--no-check")
+    assert result.returncode == 1
+    assert "uncommitted changes" in result.stderr and "delete.txt" in result.stderr
+    assert git(repo, "status", "--porcelain") == before
+    assert (repo / "delete.txt").read_text() == "director edit\n"
+    assert Path(meta["worktree"]).is_dir() and not (run / "accept-check.log").exists()
+
+
+def test_accept_into_moved_base_when_patch_applies(repo, environment, accept_worker, tmp_path):
+    run, meta = accept_worker
+    target = tmp_path / "other checkout"
+    git(repo, "clone", "-q", str(repo), str(target))
+    git(target, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit",
+        "-qm", "move target", "--allow-empty")
+    result = invoke(environment, "accept", meta["run"], "--into", target, "--no-check", "--keep")
+    assert result.returncode == 0, result.stdout + result.stderr
+    receipt = json.loads((run / "meta.json").read_text())
+    assert receipt["accept"]["target"] == str(target)
+    assert receipt["accept"]["base_matched"] is False and receipt["accept"]["applied"] is True
+    assert receipt["accept"]["check"] == "skipped"
+    assert Path(meta["worktree"]).is_dir() and not (run / "accept-check.log").exists()
+    assert (target / "untracked.txt").is_file()
+    assert not git(repo, "status", "--porcelain")
+
+
+def test_accept_refuses_conflicts_when_base_moved(repo, environment, accept_worker):
+    _, meta = accept_worker
+    (repo / "blob.bin").write_bytes(b"\x00director\xff")
+    git(repo, "commit", "-qam", "move base")
+    result = invoke(environment, "accept", meta["run"], "--no-check")
+    assert result.returncode == 1
+    assert "differs from base" in result.stderr and "does not apply cleanly" in result.stderr
+    assert not git(repo, "status", "--porcelain")
+    assert Path(meta["worktree"]).is_dir()
+
+
+@pytest.mark.parametrize("lane", ["audit", "ask"])
+def test_accept_refuses_non_worker_runs(environment, accept_worker, lane):
+    run, meta = accept_worker
+    (run / "meta.json").write_text(json.dumps(dict(meta, lane=lane)))
+    result = invoke(environment, "accept", meta["run"], "--no-check")
+    assert result.returncode == 1
+    assert f"got {lane}/ok" in result.stderr
+    assert Path(meta["worktree"]).is_dir()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_accept_refuses_missing_or_empty_patch(environment, accept_worker, missing):
+    run, meta = accept_worker
+    patch = run / "result.patch"
+    if missing:
+        patch.unlink()
+    else:
+        patch.write_bytes(b"")
+    result = invoke(environment, "accept", meta["run"], "--no-check")
+    assert result.returncode == 1
+    assert ("no result.patch" if missing else "result.patch is empty") in result.stderr
+    assert Path(meta["worktree"]).is_dir()
+
+
 @pytest.mark.parametrize("mode, field", [("wrong-turn", "model_ok"), ("spawn", "spawned_subagents"), ("mcp", "mcp_calls")])
 def test_rollout_verifies_every_turn_and_disallows_delegation(repo, environment, mode, field):
     env, brief = environment
@@ -352,30 +562,43 @@ def test_rollout_verifies_every_turn_and_disallows_delegation(repo, environment,
     assert meta["tokens"] == {"input_tokens": 7}
 
 
-def test_slot_exhaustion_returns_75_without_starting_child(environment):
+@pytest.mark.parametrize("lane, model, pool", [
+    ("sol", None, "codex"), ("audit", "sol", "codex"), ("local", None, "local"),
+    ("ask", "sol", "codex"), ("ask", "astra", "codex"), ("ask", "luna", "codex"),
+    ("ask", "opus", "claude"), ("ask", "fable", "claude"), ("ask", "neon", "agy"), ("ask", "local", "local"),
+])
+def test_provider_pool_routes_each_lane_and_model(lane, model, pool):
+    assert runner.provider_pool(lane, model) == pool
+
+
+@pytest.mark.parametrize("lane", ["sol", "audit", "local", "ask"])
+def test_provider_pool_rejects_unknown_model(lane):
+    with pytest.raises(ValueError, match=f"unknown {lane} model"):
+        runner.provider_pool(lane, "unknown")
+
+
+def test_legacy_cloud_lock_counts_against_codex_capacity(environment):
     env, brief = environment
     root = Path(env["AGENT_RUN_HOME"])
-    locks = [runner.acquire_slot(root) for _ in range(3)]
-    try:
+    slots = root / ".slots"
+    slots.mkdir(parents=True)
+    with contextlib.ExitStack() as locks:
+        legacy = locks.enter_context(runner.open_lock(slots / "cloud-1.lock"))
+        runner.fcntl.flock(legacy, runner.fcntl.LOCK_EX | runner.fcntl.LOCK_NB)
+        for _ in range(2):
+            locks.enter_context(runner.acquire_slot(root, "codex"))
         start = time.monotonic()
         p = invoke(environment, "ask", "--model", "luna", "--wait", "0", "--brief", brief)
-        assert p.returncode == 75
+        assert p.returncode == 75, p.stdout + p.stderr
+        assert "all codex slots busy (3 in use)" in p.stderr
         assert time.monotonic() - start < 2
         assert not Path(env["FAKE_CALLED"]).exists()
         assert not list(root.glob("*/meta.json"))
-    finally:
-        for lock in locks:
-            lock.close()
-    # The local pool is independent and has four slots.
-    local = [runner.acquire_slot(root, True) for _ in range(4)]
-    try:
-        assert all(local)
-        assert runner.acquire_slot(root, True) is None
-        with runner.acquire_slot(root):
-            pass
-    finally:
-        for lock in local:
-            lock.close()
+        for pool, size in (("claude", 2), ("agy", 1), ("local", 4)):
+            for i in range(size):
+                locks.enter_context(runner.acquire_slot(root, pool))
+                assert (slots / f"{pool}-{i}.lock").is_file()
+            assert runner.acquire_slot(root, pool) is None
 
 
 def test_local_only_refuses_cloud_before_child_or_run(environment):
@@ -388,12 +611,68 @@ def test_local_only_refuses_cloud_before_child_or_run(environment):
     assert invoke(environment, "list").returncode == 0
 
 
+@pytest.mark.parametrize("model, snapshot, pool, percent", [
+    ("luna", {"codex": {"seven_day": 94}}, "codex", "94"),
+    ("opus", {"claude": {"seven_day": 93.5}}, "claude", "93.5"),
+    ("neon", {"agy": {"gemini": {"seven_day": 92, "five_hour": 3}}}, "agy", "92"),
+    ("neon", {"agy": {"gemini": {"seven_day": 3, "five_hour": 91}}}, "agy", "91"),
+])
+def test_quota_refuses_relevant_pool_before_queueing(environment, model, snapshot, pool, percent):
+    env, brief = environment
+    env["FAKE_QUOTA_JSON"] = json.dumps(snapshot)
+    p = invoke(environment, "ask", "--model", model, "--brief", brief, "--wait", "0")
+    assert p.returncode == 77, p.stdout + p.stderr
+    assert f"{pool} quota is {percent}% used" in p.stderr
+    assert Path(env["FAKE_QUOTA_CALLED"]).read_text().splitlines() == ["called"]
+    assert not Path(env["AGENT_RUN_HOME"]).exists()
+    assert not Path(env["FAKE_CALLED"]).exists()
+
+
+@pytest.mark.parametrize("output, exit_code", [("{}", "0"), ("invalid json", "0"), ('{"codex":{"seven_day":99}}', "1")])
+def test_unknown_quota_proceeds_with_one_diagnostic(environment, output, exit_code):
+    env, brief = environment
+    env.update(FAKE_QUOTA_JSON=output, FAKE_QUOTA_EXIT=exit_code)
+    p = invoke(environment, "ask", "--model", "luna", "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stderr.splitlines() == ["agent-run: quota is unknown for codex"]
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError(), subprocess.TimeoutExpired("agent-quota", 10)])
+def test_quota_unavailable_or_timed_out_proceeds(monkeypatch, capsys, error):
+    def fail(command, **kwargs):
+        assert command == ["agent-quota", "--json"]
+        assert kwargs["timeout"] == 10
+        assert kwargs["cwd"] == Path.home()
+        raise error
+
+    monkeypatch.setattr(runner.subprocess, "run", fail)
+    assert runner.quota_admitted("codex")
+    assert capsys.readouterr().err.splitlines() == ["agent-run: quota is unknown for codex"]
+
+
+def test_quota_at_threshold_allows_launch(environment):
+    env, brief = environment
+    env["FAKE_QUOTA_JSON"] = json.dumps({"codex": {"seven_day": 90}, "claude": {"seven_day": 99}})
+    p = invoke(environment, "ask", "--model", "luna", "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "quota" not in p.stderr
+
+
+def test_ignore_quota_skips_snapshot(environment):
+    env, brief = environment
+    env["FAKE_QUOTA_JSON"] = json.dumps({"codex": {"seven_day": 99}})
+    p = invoke(environment, "ask", "--model", "luna", "--brief", brief, "--ignore-quota")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert not Path(env["FAKE_QUOTA_CALLED"]).exists()
+
+
 @pytest.mark.parametrize("model", ["opus", "fable"])
 def test_claude_subscription_env_and_persisted_transcript(environment, model):
     env, brief = environment
     p = invoke(environment, "ask", "--model", model, "--brief", brief)
     assert p.returncode == 0, p.stdout + p.stderr
     _, meta = last_run(environment)
+    assert meta["pool"] == "claude" and meta["queued_seconds"] == 0
     assert not any(json.loads(Path(env["FAKE_ENV"]).read_text()).values())
     assert meta["model"] == f"claude-{model}-5-5"
     assert Path(meta["child"]["transcript_path"]).is_file()
@@ -421,6 +700,47 @@ def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
     assert meta["verification"]["sandbox_ok"] is True
     assert not (run / "tree/keep.txt").stat().st_mode & 0o222
     assert not (run / "packet.md").stat().st_mode & 0o222
+
+
+def test_audit_cap_refuses_two_non_pass_receipts_until_override_or_pass(repo, environment):
+    env, packet = environment
+    root = Path(env["AGENT_RUN_HOME"])
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
+    audit = ("audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--wait", "0")
+    for mode in ("audit-block", "wrong-turn"):
+        env["FAKE_MODE"] = mode
+        p = invoke(environment, *audit)
+        assert p.returncode == 1, p.stdout + p.stderr
+    earlier = {json.loads(path.read_text())["verdict"]: path.parent.name for path in root.glob("*/result.json")}
+    assert earlier.keys() == {"BLOCK", "UNVERIFIED"}
+
+    for run_id, receipt_repo, state, verdict in (("cancelled-audit", repo, "cancelled", "UNVERIFIED"),
+                                                ("other-repo-pass", repo.with_name("other"), "ok", "PASS")):
+        run = root / run_id
+        run.mkdir()
+        runner.atomic_json(run / "meta.json", {"lane": "audit", "repo": str(receipt_repo), "state": state,
+                                               "ended_at": runner.now()})
+        runner.atomic_json(run / "result.json", {"verdict": verdict})
+
+    env["FAKE_MODE"] = "ok"
+    alias = repo.with_name("repo-alias")
+    alias.symlink_to(repo, target_is_directory=True)
+    with contextlib.ExitStack() as locks:
+        for _ in range(3):
+            locks.enter_context(runner.acquire_slot(root, "codex"))
+        refused = invoke(environment, *audit, "--repo", alias)
+    assert refused.returncode == 76, refused.stdout + refused.stderr
+    assert "take it to Tucker" in refused.stderr and "cancelled-audit" not in refused.stderr
+    assert all(run_id in refused.stderr for run_id in earlier.values())
+    assert Path(env["FAKE_QUOTA_CALLED"]).read_text().splitlines() == ["called", "called"]
+
+    p = invoke(environment, *audit, "--override", "Tucker approved another audit")
+    assert p.returncode == 0, p.stdout + p.stderr
+    metadata = [json.loads(path.read_text()) for path in root.glob("*/meta.json")]
+    assert [meta["audit_override"] for meta in metadata if "audit_override" in meta] == ["Tucker approved another audit"]
+    p = invoke(environment, *audit)
+    assert p.returncode == 0, p.stdout + p.stderr
 
 
 def test_audit_cancel_at_finalization_invalidates_the_receipt(repo, environment, monkeypatch):
@@ -492,7 +812,7 @@ def test_timeout_keeps_partial_patch_and_releases_slot(repo, environment):
     assert meta["state"] == "timeout"
     assert (run / "result.patch").exists()
     assert meta["ended_at"] is not None
-    lock = runner.acquire_slot(Path(env["AGENT_RUN_HOME"]))
+    lock = runner.acquire_slot(Path(env["AGENT_RUN_HOME"]), "codex")
     assert lock is not None
     lock.close()
 
@@ -1455,23 +1775,26 @@ def test_audit_mcp_end_event_is_counted_once(tmp_path, events):
 def test_busy_pool_queues_until_a_slot_frees(environment):
     env, brief = environment
     root = Path(env["AGENT_RUN_HOME"])
-    locks = [runner.acquire_slot(root) for _ in range(3)]
+    locks = [runner.acquire_slot(root, "claude") for _ in range(2)]
     proc = None
     try:
         start = time.monotonic()
-        p = invoke(environment, "ask", "--model", "luna", "--wait", "1", "--brief", brief)
+        p = invoke(environment, "ask", "--model", "opus", "--wait", "1", "--brief", brief)
         assert p.returncode == 75 and 1 <= time.monotonic() - start < 8
+        assert "all claude slots busy (2 in use)" in p.stderr
         assert [x.name for x in root.iterdir()] == [".slots"]
-        proc = subprocess.Popen([sys.executable, str(RUN), "ask", "--model", "luna", "--wait", "30", "--brief", str(brief)],
+        proc = subprocess.Popen([sys.executable, str(RUN), "ask", "--model", "opus", "--wait", "30", "--brief", str(brief)],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         first = proc.stderr.readline()
-        assert first.startswith("agent-run: queued for a worker slot, up to 30s")
+        assert first.startswith("agent-run: queued for a claude slot (2 in use), up to 30s")
         assert not Path(env["FAKE_CALLED"]).exists()
         locks.pop().close()
         _, err = proc.communicate(timeout=20)
         assert proc.returncode == 0, err
         assert "slots busy" not in first + err  # older retry wrappers grep this to relaunch
         assert Path(env["FAKE_CALLED"]).exists()
+        _, meta = last_run(environment)
+        assert meta["pool"] == "claude" and 0 < meta["queued_seconds"] < 30
     finally:
         if proc and proc.poll() is None:
             proc.kill()
@@ -1484,7 +1807,7 @@ def test_audit_cloud_slot_survives_runner_sigkill(repo, environment):
     env, brief = environment
     env["FAKE_MODE"] = "sleep"
     root = Path(env["AGENT_RUN_HOME"])
-    held = [runner.acquire_slot(root) for _ in range(2)]
+    held = [runner.acquire_slot(root, "codex") for _ in range(2)]
     proc = subprocess.Popen([sys.executable, str(RUN), "sol", "--repo", str(repo), "--brief", str(brief)],
                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     child = None
@@ -1503,7 +1826,7 @@ def test_audit_cloud_slot_survives_runner_sigkill(repo, environment):
         deadline = time.monotonic() + 5
         free = None
         while free is None and time.monotonic() < deadline:
-            free = runner.acquire_slot(root)
+            free = runner.acquire_slot(root, "codex")
             if free is None:
                 time.sleep(0.02)
         assert free is not None
@@ -1548,7 +1871,7 @@ def test_audit_real_bwrap_retains_both_locks_after_parent_closes_them(audit_sand
     from concurrent.futures import ThreadPoolExecutor
     _, worktree, run, _ = audit_sandbox
     pool = run.parent / "pool"
-    slots = [runner.acquire_slot(pool, local=True) for _ in range(4)]
+    slots = [runner.acquire_slot(pool, "local") for _ in range(4)]
     lifetime = runner.open_lock(run / "runner.lock")
     runner.fcntl.flock(lifetime, runner.fcntl.LOCK_EX)
     (run / "prompt.md").write_text("worker prompt")
@@ -1572,14 +1895,14 @@ def test_audit_real_bwrap_retains_both_locks_after_parent_closes_them(audit_sand
             with runner.open_lock(run / "runner.lock") as probe_lock:
                 with pytest.raises(BlockingIOError):
                     runner.fcntl.flock(probe_lock, runner.fcntl.LOCK_EX | runner.fcntl.LOCK_NB)
-            assert runner.acquire_slot(pool, local=True) is None
+            assert runner.acquire_slot(pool, "local") is None
         finally:
             (run / "child/release").touch()
             assert future.result(timeout=15) == (0, None)
             lifetime.close()
             for lock in slots:
                 lock.close()
-    with runner.acquire_slot(pool, local=True):
+    with runner.acquire_slot(pool, "local"):
         pass
 
 
@@ -1587,7 +1910,7 @@ def test_a2_killing_local_guardian_kills_sandbox_and_frees_locks(audit_sandbox):
     from concurrent.futures import ThreadPoolExecutor
     _, worktree, run, _ = audit_sandbox
     pool = run.parent / "pool"
-    slot = runner.acquire_slot(pool, local=True)
+    slot = runner.acquire_slot(pool, "local")
     lifetime = runner.open_lock(run / "runner.lock")
     runner.fcntl.flock(lifetime, runner.fcntl.LOCK_EX)
     (run / "prompt.md").write_text("worker prompt")
@@ -1616,7 +1939,7 @@ def test_a2_killing_local_guardian_kills_sandbox_and_frees_locks(audit_sandbox):
     assert beat.read_text() == first, "sandboxed worker outlived its guardian"
     with runner.open_lock(run / "runner.lock") as probe_lock:
         runner.fcntl.flock(probe_lock, runner.fcntl.LOCK_EX | runner.fcntl.LOCK_NB)
-    with runner.acquire_slot(pool, local=True):
+    with runner.acquire_slot(pool, "local"):
         pass
 
 
@@ -2055,6 +2378,7 @@ def test_local_worker_mounts_and_director_acceptance(repo, environment, monkeypa
                        for _, src, _ in mounts)
         assert ("--bind", str(cwd), str(cwd)) in mounts
         assert ("--ro-bind", "/dev/null", str(cwd / ".git")) in mounts  # no git metadata inside
+        assert command[command.index("--max-time") + 1] == "900"
         assert not any(Path(src).is_relative_to(repo / ".git") for _, src, _ in mounts)
         assert set(command[command.index("--tools") + 1].split(",")) == {"read", "edit", "write", "grep", "glob"}
         assert set(runner.LOCAL_TOOLS) == {"read", "edit", "write", "grep", "glob"}
@@ -2066,6 +2390,7 @@ def test_local_worker_mounts_and_director_acceptance(repo, environment, monkeypa
     assert runner.main(["local", "--repo", str(subdir), "--brief", str(brief)]) == 1
     _, meta = last_run(environment)
     assert meta["error"] == "inspected command"
+    assert not Path(env["FAKE_QUOTA_CALLED"]).exists()
 
 
 def test_r6_real_local_masks_systemd_ipc(audit_sandbox):
@@ -2955,7 +3280,7 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
                                   "properties": {"score": {"type": "number"}}}))
     slots = []
     acquire = runner.acquire_slot
-    monkeypatch.setattr(runner, "acquire_slot", lambda root, local=False: slots.append(local) or acquire(root, local))
+    monkeypatch.setattr(runner, "acquire_slot", lambda root, pool: slots.append(pool) or acquire(root, pool))
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     def inspect(command, cwd, run, meta, *args, **kwargs):
         mounts = {tuple(command[i:i + 3]) for i, op in enumerate(command) if op in {"--bind", "--ro-bind", "--symlink"}}
@@ -2965,6 +3290,7 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
         assert all(source != str(brief.parent) for _, source, _ in mounts)
         assert cwd == export and command[command.index("--chdir") + 1] == str(export)
         assert command[command.index("--tools") + 1] == "read,grep,glob"
+        assert command[command.index("--max-time") + 1] == "900"
         assert meta["lane"] == "ask" and meta["sandbox"] == "bwrap" and meta["child"]["harness"] == "omp"
         assert meta["model"] == "test-local" and meta["worktree"] is None
         prompt = runner.read_bytes(run / "prompt.md").decode()
@@ -2981,7 +3307,9 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
                         "--schema", str(schema), "--add-dir", str(evidence)]) == 1
     _, meta = last_run(environment)
     assert meta["error"] == "inspected command"
-    assert slots == [True]
+    assert slots == ["local"]
+    assert meta["pool"] == "local" and meta["queued_seconds"] == 0
+    assert not Path(env["FAKE_QUOTA_CALLED"]).exists()
 
 
 def test_real_local_ask_sandbox_writes_only_child(host_tmp, monkeypatch):

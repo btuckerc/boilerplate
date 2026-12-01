@@ -1,6 +1,6 @@
 ---
 name: release-gate
-description: Release audit procedure for a gated change - discovery pass, audit packet, agent-run audit, BLOCK handling and the stop rule. Use before publishing a change Tucker asked to audit, or one that handles secrets, writes, deletes or publishes user data, runs destructive host operations, or widens what an untrusted party can reach.
+description: Release audit procedure for a gated change - check and focused review, audit packet, agent-run audit, BLOCK handling. Use before publishing a change Tucker asked to audit, or one that handles secrets, writes, deletes or publishes user data, or runs destructive host operations.
 ---
 
 # Release gate
@@ -10,23 +10,18 @@ accepted PASS on the exact candidate clears the gate; any BLOCK or UNVERIFIED
 holds it. The gate is required before publishing, not before committing, and
 neither audits nor tests grant commit or publish authority.
 
-## 1. Discovery (once per change)
+## 1. Before the audit
 
-- One council round with at least three seats on the candidate counts. Otherwise
-  run three `agent-run ask --model sol --repo DIR --schema FILE` reviewers in
-  parallel, DIR being a clean checkout of the exact candidate commit
-  (`git worktree add --detach DIR COMMIT`), not a working tree with local edits,
-  the schema from `agent-discover schema`,
-  each brief being `agent-discover brief` plus the contract.
-- The contract opens with one `Threat-Model:` line: who is untrusted and which
-  inputs they control. Tucker, the director, and their arguments, config, paths
-  and environment are trusted.
-- Merge findings by root cause and set severity on the `agent-discover brief`
-  scale. Fix every verified blocker and major in one batch with the smallest
-  change, deleting or narrowing code before adding guards. List minors; do not
-  fix them or add tests for them. Drop false positives with a reason.
-- One Sol reviewer checks the repair delta with its callers and callees; fix
-  what it verifies, then stop reviewing.
+- The repo's `mise run check` passes on the exact candidate.
+- One focused review of the concrete risk: a council round if Tucker asked for
+  one, otherwise one `agent-run ask --model sol` on a clean checkout of the
+  candidate (`git worktree add --detach DIR COMMIT`), briefed with
+  `agent-discover brief` and a contract opening with one `Threat-Model:` line
+  (who is untrusted and which inputs they control; Tucker, the director and
+  their arguments, config, paths and environment are trusted).
+- Fix every verified blocker and major in one batch with the smallest change,
+  deleting or narrowing code before adding guards. List minors; do not fix them
+  or add tests for them.
 
 ## 2. Packet and audit
 
@@ -54,10 +49,9 @@ the change and ask Tucker. Only a Sol audit clears the gate.
 
 - Check each finding. A finding you disprove goes into the next packet as
   evidence, not into code.
-- An accepted BLOCK: repair it as in step 1 (smallest change, one delta
-  review), then audit the whole new candidate.
-- A second accepted BLOCK on the same change: replace the blocked mechanism
-  with a smaller surface (an allowlist, a refusal, deleted code), or take that
-  item out of the change and publish the rest on its own receipt.
-- A third accepted BLOCK, or a finding whose remedy needs Tucker's decision or
-  would drop requested scope: hold the change and ask Tucker, with the receipts.
+- Repair an accepted BLOCK with the smallest change, preferring a smaller
+  surface (an allowlist, a refusal, deleted code, or taking the item out of the
+  change), then audit the new candidate.
+- `agent-run audit` refuses a third attempt after two non-PASS results on the
+  repository (exit 76). Hold the change and ask Tucker with the receipts; use
+  `--override REASON` only with his answer as the reason.

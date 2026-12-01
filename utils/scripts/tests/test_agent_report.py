@@ -163,3 +163,15 @@ def test_markdown_never_prints_control_bytes_from_paths(report_env):
     receipt(root, "escape", "/tmp/x/\x1b[2Jcleared", "ask", 1)
     formatted = invoke()
     assert "\x1b" not in formatted and "?[2Jcleared" in formatted
+
+
+def test_queue_wait_and_accept_checks(report_env):
+    _, root = report_env
+    receipt(root, "q1", "/srv/workspaces/repos/a", "ask", 1, pool="claude", queued_seconds=30)
+    receipt(root, "q2", "/srv/workspaces/repos/a", "ask", 1, pool="claude", queued_seconds=90)
+    receipt(root, "w", "/srv/workspaces/repos/a", "sol", 1, pool="codex", queued_seconds=0,
+            accept={"check": "pass"})
+    data = json.loads(invoke("--json"))
+    assert data["queue_seconds"]["claude"] == {"runs": 2, "median": 90.0, "max": 90.0}
+    assert data["accept_checks"]["pass"] == 1
+    assert "Slot wait by pool" in invoke() and "check pass 1" in invoke()

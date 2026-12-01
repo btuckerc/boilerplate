@@ -94,7 +94,7 @@ def login_path(home):
     return [p for p in found.stdout.split(os.pathsep) if p]
 
 
-def check(directory, timeout, env=None, output=None):
+def check(directory, timeout, env=None, output=None, discover_only=False):
     deadline = time.monotonic() + timeout
     stdin = subprocess.DEVNULL if env is not None else None
     env = dict(os.environ if env is None else env, MISE_AUTO_INSTALL="0")
@@ -124,6 +124,8 @@ def check(directory, timeout, env=None, output=None):
     except (OSError, ValueError, RuntimeError) as error:
         return "error", f"mise tasks ls: {error}"
     has_check = any(task["name"] == "check" and in_repository(task.get("source"), directory) for task in tasks)
+    if discover_only:
+        return ("present" if has_check else "absent"), ""
     if time.monotonic() >= deadline:
         return "error", "check deadline expired during task discovery"
     if not has_check:
@@ -185,13 +187,17 @@ def hook(timeout, log):
         policy = "required" if required else "advisory"
         detail = f" ({reason})" if reason else ""
         print(f"repo-check: {ref} {result}{detail} ({policy}, {seconds:.3f}s)", file=sys.stderr)
-        log.parent.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            log.parent.mkdir(parents=True, exist_ok=True)
         now = datetime.now(timezone.utc).isoformat()
-        with log.open("a", encoding="utf-8") as entries:
-            entries.write(f"{now}\t{repo}\t{ref}\t{commit}\t{result}\t{seconds:.3f}\n")
+        try:  # a broken log never changes the decision
+            with log.open("a", encoding="utf-8") as entries:
+                entries.write(f"{now}\t{repo}\t{ref}\t{commit}\t{result}\t{seconds:.3f}\n")
+        except OSError as error:
+            print(f"repo-check: could not write {log}: {error}", file=sys.stderr)
         if required and result == "error":
             print(f"repo-check: {ref}: the check could not run ({detail.strip(' ()') or 'error'}); fix the "
-                  "environment on this host", file=sys.stderr)
+                  "commit's mise configuration or this host's environment", file=sys.stderr)
         if required and result in ("fail", "timeout", "unchecked", "error"):
             rejected = True
             if result == "unchecked":
@@ -238,8 +244,8 @@ def status(root, log, body):
     latest = {}
     with suppress(FileNotFoundError), log.open(encoding="utf-8") as entries:
         for line in entries:
-            _, repo, _, _, result, _ = line.rstrip("\n").split("\t")
-            latest[repo] = result
+            _, repo, ref, _, result, _ = line.rstrip("\n").split("\t")
+            latest[repo, ref] = result
     for repo in sorted(root.iterdir()):
         if repo.is_dir() and is_bare(repo):
             name = repo.name.removesuffix(".git")
@@ -250,7 +256,7 @@ def status(root, log, body):
                 state = "other hook" if path.exists() or path.is_symlink() else "missing"
             head = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "--quiet", "--short", "HEAD"],
                                   capture_output=True, text=True).stdout.strip() or "(none: all advisory)"
-            print(f"{name}\t{state}\trequired {head}\t{latest.get(name, 'none')}")
+            print(f"{name}\t{state}\trequired {head}\t{latest.get((name, f'refs/heads/{head}'), 'none')}")
 
 
 def main():
@@ -269,6 +275,12 @@ def main():
     for subparser in (run_parser, hook_parser):
         subparser.add_argument("--timeout", type=float, default=600, metavar="SECONDS",
                                help="time limit per check, including task discovery (default: 600)")
+    has_parser = command("has-check", "Exit 0 when a directory defines a repo-local check task, 1 when it "
+                                      "does not, 2 when discovery cannot run.")
+    has_parser.add_argument("directory", nargs="?", type=Path, default=Path.cwd(),
+                            help="working directory (default: current directory)")
+    has_parser.add_argument("--timeout", type=float, default=60, metavar="SECONDS",
+                            help="time limit for task discovery (default: 60)")
     install_parser = command("install", "Install the pre-receive hook in bare repositories.")
     install_parser.add_argument("repos", nargs="+", type=Path, help="bare repository paths")
     install_parser.add_argument("--force", action="store_true", help="replace an existing pre-receive hook")
@@ -291,6 +303,11 @@ def main():
         else:
             print(f"check: {result.upper()} ({time.monotonic() - start:.0f}s)")
         return {"pass": 0, "unchecked": 0, "fail": 1, "timeout": 124, "error": 2}[result]
+    if args.command == "has-check":
+        result, reason = check(args.directory, args.timeout, discover_only=True)
+        if result == "error":
+            print(f"repo-check: {reason}", file=sys.stderr)
+        return {"present": 0, "absent": 1}.get(result, 2)
     if args.command == "hook":
         return hook(args.timeout, log)
     if args.command == "install":

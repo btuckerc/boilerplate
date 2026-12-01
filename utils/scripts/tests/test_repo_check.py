@@ -315,3 +315,22 @@ def test_help_describes_push_policy_and_log():
     for phrase in ("new tip of each updated branch", "symbolic HEAD", "required", "advisory",
                    "~/.local/state/repo-check/log.tsv", "git push -o skip-check"):
         assert phrase in help_text
+
+
+def test_has_check_reports_presence(repos):
+    _, _, clone = repos
+    assert repo_check("has-check", str(clone)).returncode == 1
+    commit(clone, 0)
+    assert repo_check("has-check", str(clone)).returncode == 0
+
+
+def test_log_write_failure_never_changes_the_decision(repos):
+    home, bare, clone = repos
+    repo_check("install", str(bare), check=True)
+    log = home / ".local/state/repo-check/log.tsv"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.mkdir()
+    git("checkout", "-q", "-b", "topic", cwd=clone)
+    commit(clone, 0)
+    push = git("push", "origin", "HEAD:topic", cwd=clone, check=False)
+    assert push.returncode == 0 and "could not write" in push.stderr

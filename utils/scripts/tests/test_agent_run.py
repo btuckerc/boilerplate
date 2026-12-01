@@ -3357,6 +3357,24 @@ def test_local_ask_inlines_a_brief_anywhere_and_never_binds_its_directory(tmp_pa
     assert sandboxes and sandboxes[0][3] == []
 
 
+def test_local_audit_reads_only_its_candidate_export(repo, environment, monkeypatch):
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    full = git(repo, "rev-parse", "HEAD").decode().strip()
+    brief.write_text(f"Audited-Range: {full}..{full}\nThreat-Model: the served model is untrusted\n")
+    sandboxes, commands = [], []
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: sandboxes.append((args, kw)) or [])
+    monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
+    monkeypatch.setattr(runner, "execute", lambda command, *a, **k: commands.append(command) or
+                        (_ for _ in ()).throw(ValueError("inspected")))
+    runner.main(["audit", "--model", "local", "--repo", str(repo), "--packet", str(brief), "--candidate", full])
+    (args, kw), = sandboxes
+    assert args[0] is None and len(args) == 2 and str(kw["tree"]) == str(args[1]) + "/tree"
+    assert "read,grep,glob" in commands[0]
+
+
 def test_local_worker_resolves_its_repo_spelling(repo, environment):
     # The worker's checkout is never mounted, so a spelling through /proc/self/root or '..' resolves.
     via_proc = Path("/proc/self/root") / repo.relative_to("/")

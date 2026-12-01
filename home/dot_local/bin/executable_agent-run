@@ -404,7 +404,7 @@ SYSTEM_DIRS = ("usr", "etc", "opt", "bin", "sbin", "lib", "lib32", "lib64", "lib
 RELAY_PORT = 8080  # unprivileged loopback port inside the sandbox's own network namespace
 
 
-def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None):
+def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, tree=None):
     """Mount worker output or read-only consult inputs, plus private OMP overlays."""
     # Only absolute PATH entries: a relative one would resolve against the director's cwd.
     search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
@@ -468,7 +468,7 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None):
         command += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
         shown.add(path)
     inputs = dict(local_input("readable path", p)
-                  for p in ([consult, *readable] if worktree is None else readable))
+                  for p in ([consult, *readable] if worktree is None and tree is None else readable))
     for path in sorted(set(inputs.values())):
         if not any(path.is_relative_to(root) for root in system_binds):
             bind("readable path", path)
@@ -478,7 +478,9 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None):
     child.mkdir(exist_ok=True)
     bind("local run", run)
     bind("local child directory", child, flag="--bind")
-    if worktree is None:
+    if tree is not None:  # an audit's read-only candidate export inside the run directory bound above
+        _, cwd = local_path("audit tree", tree)
+    elif worktree is None:
         cwd = next(iter(inputs.values()))
     else:
         _, cwd = local_path("local worktree", worktree)
@@ -1843,8 +1845,8 @@ def launch_locked(args, root, slot, runs):
         schema = json.loads(Path(args.schema).read_text())
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
-    model, effort = CODEX_MODELS["sol"] if lane in {"sol", "audit"} else ("vllm", "medium")
-    omp = lane == "local" or (lane == "ask" and args.model == "local")
+    omp = lane == "local" or (lane in {"ask", "audit"} and args.model == "local")
+    model, effort = CODEX_MODELS["sol"] if lane in {"sol", "audit"} and not omp else ("vllm", "medium")
     harness = "omp" if omp else "codex"
     sandbox = "workspace-write" if lane == "sol" else "read-only"
     if lane == "sol":
@@ -1959,11 +1961,13 @@ def launch_locked(args, root, slot, runs):
                        "--thinking", effort,
                        "--config", str(overlay), "--no-extensions", "--no-skills", "--no-rules",
                        "--no-context-files", "--no-lsp", "--no-title",
-                       "--tools", ",".join(LOCAL_ASK_TOOLS if lane == "ask" else LOCAL_TOOLS),
+                       "--tools", ",".join(LOCAL_TOOLS if lane == "local" else LOCAL_ASK_TOOLS),
                        "--session-dir", str(child / "sessions"), "--max-time", str(args.timeout),
                        "@" + str(run / "prompt.md")]
             if lane == "local":
                 command = local_sandbox(cwd, run, endpoint=endpoint) + command
+            elif lane == "audit":
+                command = local_sandbox(None, run, endpoint=endpoint, tree=cwd) + command
             else:
                 consult = Path(args.repo or os.getcwd()).expanduser().absolute()
                 command = local_sandbox(None, run, consult, [Path(d).expanduser() for d in args.add_dir], endpoint) + command
@@ -2385,6 +2389,8 @@ def main(argv=None):
         sub.add_argument("--wait", type=nonnegative, default=1200,
                          help="seconds to queue for a free slot before exit 75 (0: fail at once)")
         if lane == "audit":
+            sub.add_argument("--model", choices=["sol", "local"], default="sol",
+                             help="local: only after OpenAI's safety filter refused the same audit twice")
             sub.add_argument("--packet", required=True)
             sub.add_argument("--candidate", required=True)
         else:

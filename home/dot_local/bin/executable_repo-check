@@ -83,9 +83,14 @@ def login_path(home):
     try:
         found = subprocess.run(["bash", "-lc", 'printf %s "$PATH"'], capture_output=True, text=True, timeout=5,
                                stdin=subprocess.DEVNULL, env={"HOME": str(home), "PATH": os.defpath})
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"repo-check: login PATH unavailable ({exc}); the check runs with sshd's PATH", file=sys.stderr)
         return []
-    return [p for p in found.stdout.split(os.pathsep) if p] if found.returncode == 0 else []
+    if found.returncode:
+        print(f"repo-check: login PATH unavailable (bash -l exited {found.returncode}); the check runs with sshd's PATH",
+              file=sys.stderr)
+        return []
+    return [p for p in found.stdout.split(os.pathsep) if p]
 
 
 def check(directory, timeout, env=None, output=None):
@@ -181,6 +186,9 @@ def hook(timeout, log):
         now = datetime.now(timezone.utc).isoformat()
         with log.open("a", encoding="utf-8") as entries:
             entries.write(f"{now}\t{repo}\t{ref}\t{commit}\t{result}\t{seconds:.3f}\n")
+        if required and result == "error":
+            print(f"repo-check: {ref} ALLOWED WITHOUT A CHECK: the check could not run ({detail.strip(' ()') or 'error'}). "
+                  "Fix the environment; the floor is off until then.", file=sys.stderr)
         if required and result in ("fail", "timeout", "unchecked"):
             rejected = True
             if result == "unchecked":
@@ -237,7 +245,9 @@ def status(root, log, body):
                 state = "installed" if os.access(path, os.X_OK) else "not executable"
             else:
                 state = "other hook" if path.exists() or path.is_symlink() else "missing"
-            print(f"{name}\t{state}\t{latest.get(name, 'none')}")
+            head = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "--quiet", "--short", "HEAD"],
+                                  capture_output=True, text=True).stdout.strip() or "(none: all advisory)"
+            print(f"{name}\t{state}\trequired {head}\t{latest.get(name, 'none')}")
 
 
 def main():

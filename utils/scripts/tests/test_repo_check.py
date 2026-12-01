@@ -148,7 +148,7 @@ def test_push_acceptance(repos, monkeypatch):
     assert [row[1:5] for row in rows] == expected
     assert all(float(row[5]) >= 0 for row in rows)
     assert list((home.parent / "scratch").iterdir()) == []
-    assert repo_check("status", str(bare.parent), check=True).stdout == "example\tinstalled\tskipped\n"
+    assert repo_check("status", str(bare.parent), check=True).stdout == "example\tinstalled\trequired release\tskipped\n"
 
 
 def test_advisory_branch_failure_allows_push(repos):
@@ -297,15 +297,15 @@ def test_status_reports_hook_state(repos):
     _, bare, _ = repos
     hook = bare / "hooks/pre-receive"
     args = ("status", str(bare.parent))
-    assert repo_check(*args, check=True).stdout == "example\tmissing\tnone\n"
+    assert repo_check(*args, check=True).stdout == "example\tmissing\trequired main\tnone\n"
     hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     hook.chmod(0o755)
-    assert repo_check(*args, check=True).stdout == "example\tother hook\tnone\n"
+    assert repo_check(*args, check=True).stdout == "example\tother hook\trequired main\tnone\n"
     repo_check("install", "--force", str(bare), check=True)
     hook.chmod(0o644)
-    assert repo_check(*args, check=True).stdout == "example\tnot executable\tnone\n"
+    assert repo_check(*args, check=True).stdout == "example\tnot executable\trequired main\tnone\n"
     hook.chmod(0o755)
-    assert repo_check(*args, check=True).stdout == "example\tinstalled\tnone\n"
+    assert repo_check(*args, check=True).stdout == "example\tinstalled\trequired main\tnone\n"
 
 
 def test_help_describes_push_policy_and_log():

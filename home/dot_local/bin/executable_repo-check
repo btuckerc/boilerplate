@@ -159,6 +159,8 @@ def hook(timeout, log):
         env.pop(key, None)
     default_ref = subprocess.run(["git", "symbolic-ref", "--quiet", "HEAD"],
                                  capture_output=True, text=True).stdout.strip()
+    if not default_ref:
+        print("repo-check: bare HEAD names no branch, so every branch is advisory", file=sys.stderr)
     repo = Path.cwd().name.removesuffix(".git")
     rejected = False
     for line in sys.stdin:

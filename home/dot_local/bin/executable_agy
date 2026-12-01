@@ -7,6 +7,10 @@
 # ~/.gemini rather than the desktop keyring (the CLI does that when it sees SSH_CONNECTION), and
 # ambient Google API keys or cloud credentials never replace the personal login. The binary is the
 # mise pin http:antigravity.
+if [ "${AGENT_LOCAL_ONLY:-}" = 1 ]; then  # zero-cloud sessions (omp-local) never reach Google
+    echo "agy: AGENT_LOCAL_ONLY=1 refuses cloud models" >&2
+    exit 3
+fi
 bin=$(mise which antigravity 2>/dev/null) || {  # the sha512-pinned build only
     echo "agy: the antigravity CLI is not installed; run: mise install http:antigravity" >&2
     exit 127

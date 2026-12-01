@@ -103,13 +103,18 @@ CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "hig
 # Neon runs the unmodified Antigravity CLI in print mode on Tucker's sign-in, which Google's terms
 # (clause 6, 2026-12-01) allow as a subagent of another harness. The slug carries the effort.
 AGY_MODELS = {"neon": ("gemini-4-neon-high", "high")}
-# Session-only settings: the saved allow list is replaced, and shell, file writes (edit_file included)
-# and MCP are refused. agy's own terminal sandbox needs unprivileged user namespaces, which nous's
-# AppArmor withholds, so the shell is denied outright rather than sandboxed.
+# agy runs a runner-written custom agent from a runner-owned workspace (never the reviewed repo, whose
+# .agents hooks, skills and mise config would load), with only these tools. Session-only settings also
+# replace the saved allow list and refuse shell, file writes and MCP. agy's own terminal sandbox needs
+# unprivileged user namespaces, which nous's AppArmor withholds, so the shell is absent, not sandboxed.
+AGY_TOOLS = ("read_file", "search_web", "finish")
+AGY_AGENT = ("---\nname: agent-run-consult\ndescription: Read-only agent-run consult.\nmainAgent: true\n"
+             "subagent: false\nhidden: true\ninheritMcp: false\nexcludeDefaultComponents: true\n"
+             f"tools: [{', '.join(AGY_TOOLS)}]\n---\n# agent-run consult\n"
+             "Read files and answer in the requested structured output; never change anything.\n")
 AGY_SETTINGS = {"permissions": {"allow": [], "deny": ["command(*)", "write_file(*)", "mcp(*)"]},
-                "toolPermission": "always-proceed"}
-AGY_READ_TOOLS = {"read_file", "search_web", "update_steps", "finish"}
-AGY_SPAWN_TOOLS = {"invoke_subagent", "manage_subagents", "send_message"}
+                "toolPermission": "always-proceed", "allowNonWorkspaceAccess": True}
+AGY_SPAWN_TOOLS = {"invoke_subagent", "manage_subagents", "send_message", "schedule"}
 MAX_AGY_PROMPT = 120 * 1024  # agy takes the prompt only as an argument; Linux caps one at 128 KiB
 DISABLE_FLAGS = ["--disable", "hooks", "--disable", "multi_agent", "--disable", "plugins",
                  "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
@@ -1346,19 +1351,19 @@ def agy_home():
 
 
 def verify_agy(run, meta):
-    """agy's print result plus its own conversation transcript, which the denied tools cannot write.
+    """agy's print result plus its own conversation transcript, which no allowed tool can write.
 
-    Every planner response must name the pinned model slug (which carries the effort). Each tool call
-    is matched in order with the step that records its outcome: anything outside AGY_READ_TOOLS
-    must have been refused by a deny rule.
+    Every planner response must name the pinned model slug (which carries the effort), and every tool
+    call must be one of AGY_TOOLS: the runner's agent offers no other, so any other name means the
+    allowlist did not hold.
     """
     verification = blank_verification()
-    verification.update(tools_ok=False, sandbox_evidence="deny-rules+transcript-tools",
+    verification.update(tools_ok=False, sandbox_evidence="agent-allowlist+transcript-tools",
                         attestation_evidence="transcript", effort_evidence="model-slug")
     issues = verification["issues"]
     try:
         data = json.loads(read_bytes(run / "events.jsonl"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         issues.append("agy printed no JSON result: " + str(exc))
         return verification
     if not isinstance(data, dict):
@@ -1382,30 +1387,23 @@ def verify_agy(run, meta):
         issues.append("agy transcript not found by conversation id")
         return verification
     meta["child"]["transcript_path"] = str(transcript.resolve())
-    models, pending, tools_ok = [], collections.deque(), True
+    models, tools_ok = [], True
     for record in jsonl(transcript, issues):
-        if record.get("type") == "PLANNER_RESPONSE":
-            models.append(record.get("model"))
-            calls = record.get("tool_calls") or []
-            if not isinstance(calls, list):
-                tools_ok = False
-                issues.append("unreadable agy tool calls")
-                continue
-            for call in calls:
-                name = call.get("name") if isinstance(call, dict) else None
-                verification["spawned_subagents"] += int(name in AGY_SPAWN_TOOLS)
-                verification["mcp_calls"] += int(isinstance(name, str) and name.startswith("mcp"))
-                pending.append(name)
-        elif record.get("source") == "MODEL" and pending:
-            name = pending.popleft()
-            refused = record.get("status") == "ERROR" and "Permission denied for " in str(record.get("error"))
-            if name not in AGY_READ_TOOLS and not refused:
-                tools_ok = False
-                issues.append(f"prohibited agy tool ran: {name}")
-    for name in pending:
-        if name not in AGY_READ_TOOLS:
+        if record.get("type") != "PLANNER_RESPONSE":
+            continue
+        models.append(record.get("model"))
+        calls = record.get("tool_calls") or []
+        if not isinstance(calls, list):
             tools_ok = False
-            issues.append(f"prohibited agy tool has no recorded outcome: {name}")
+            issues.append("unreadable agy tool calls")
+            continue
+        for call in calls:
+            name = call.get("name") if isinstance(call, dict) else None
+            verification["spawned_subagents"] += int(name in AGY_SPAWN_TOOLS)
+            verification["mcp_calls"] += int(isinstance(name, str) and "mcp" in name)
+            if name not in AGY_TOOLS:
+                tools_ok = False
+                issues.append(f"prohibited agy tool: {name}")
     verification["model_ok"] = bool(models) and all(m == meta["model"] for m in models)
     if not verification["model_ok"]:
         issues.append("agy planner model mismatch or no planner response")
@@ -1841,6 +1839,7 @@ def print_result(run, meta, result, as_json=False):
     if meta.get("error"):
         lines.append("error: " + meta["error"])
     text = "\n".join(lines)
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "?", text)  # worker text must not drive the terminal
     print(text.encode()[:4000].decode(errors="ignore"))
 
 
@@ -2000,8 +1999,8 @@ def launch_locked(args, root, slot, runs):
         acceptance = ("The director runs the acceptance check; you cannot execute processes. "
                       "In checks_run list the checks you could not run." if lane == "local" else
                       "You cannot execute processes; never claim a check you did not run." if omp else
-                      "You cannot execute processes and read_file cannot list directories: open the paths "
-                      "the brief names; never claim a check you did not run." if harness == "agy" else
+                      "You cannot execute processes, list directories or search files: open the absolute "
+                      "paths the brief names; never claim a check you did not run." if harness == "agy" else
                       "Run the brief's acceptance check yourself.")
         prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {args.timeout:g} seconds. Network: {network_note}.\n"
         cwd = repo
@@ -2079,14 +2078,22 @@ def launch_locked(args, root, slot, runs):
             for directory in dict.fromkeys([str(brief_path.parent), *getattr(args, "add_dir", [])]):
                 command += ["--add-dir", str(Path(directory).expanduser().resolve())]
         elif harness == "agy":
+            readable = dict.fromkeys(str(Path(d).expanduser().resolve())
+                                     for d in [repo, brief_path.parent, *getattr(args, "add_dir", [])])
+            prompt += "\nRepository and readable folders (absolute paths): " + ", ".join(readable) + "\n"
             if len(prompt.encode()) > MAX_AGY_PROMPT:
                 raise ValueError(f"neon prompt is over {MAX_AGY_PROMPT} bytes (agy takes it as one argument); "
                                  "put long evidence in files the brief names")
-            command = ["agy", "--model", model, "--mode", "plan", "--settings", json.dumps(AGY_SETTINGS),
-                       "--output-format", "json", "--json-schema", json.dumps(schema)]
-            for directory in dict.fromkeys([str(brief_path.parent), *getattr(args, "add_dir", [])]):
-                command += ["--add-dir", str(Path(directory).expanduser().resolve())]
-            command += ["-p", prompt]
+            # The runner's own workspace: agy loads .agents config (hooks, skills, agents) and resolves
+            # mise from its working directory, so it never starts in the reviewed repo.
+            atomic_bytes(run / "prompt.md", prompt.encode())
+            cwd = child / "agy"
+            for folder in (cwd, cwd / ".agents", cwd / ".agents" / "agents"):
+                folder.mkdir()
+            atomic_bytes(cwd / ".agents" / "agents" / "agent-run-consult.md", AGY_AGENT.encode())
+            command = ["agy", "--agent", "agent-run-consult", "--model", model, "--mode", "plan",
+                       "--settings", json.dumps(AGY_SETTINGS), "--output-format", "json",
+                       "--json-schema", json.dumps(schema), "-p", prompt]
         else:
             command = ["codex", "exec", "--ignore-user-config", "--ignore-rules"]
             for directory in getattr(args, "add_dir", []):

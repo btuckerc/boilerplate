@@ -11,8 +11,8 @@ from pathlib import Path
 import subprocess
 import time
 
-AGY_GROUPS = {"gemini": "gemini", "3p": "claude"}  # bucket id prefix -> label (3p: Claude and GPT models)
-AGY_WINDOWS = {"weekly": "seven_day", "5h": "five_hour"}
+AGY_BUCKETS = {"gemini-weekly": ("gemini", "seven_day"), "gemini-5h": ("gemini", "five_hour"),
+               "3p-weekly": ("claude", "seven_day"), "3p-5h": ("claude", "five_hour")}  # 3p: Claude and GPT
 
 
 def timestamp(value):
@@ -92,22 +92,25 @@ def codex_snapshot(home, now):
 
 
 def agy_snapshot(timeout=30):
-    """Remaining percent per agy pool and window, from `agy -p /usage`; {} when unknown."""
+    """Remaining percent per agy pool and window, from `agy -p /usage`; {} when unknown.
+
+    Runs from HOME so a repository's mise config cannot pick the agy binary."""
     out = {}
     try:
         proc = subprocess.run(["agy", "--output-format", "json", "-p", "/usage"], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=timeout)
-        groups = json.loads(proc.stdout)["command"]["data"]["groups"]
-        for group in groups:
+                              capture_output=True, text=True, timeout=timeout, cwd=Path.home())
+        data = json.loads(proc.stdout)
+        if proc.returncode or data.get("status") != "SUCCESS":
+            return {}
+        for group in data["command"]["data"]["groups"]:
             for bucket in group.get("buckets") or []:
-                label = AGY_GROUPS.get(str(bucket.get("id", "")).split("-", 1)[0])
-                window = AGY_WINDOWS.get(bucket.get("window"))
+                label, window = AGY_BUCKETS.get(bucket.get("id"), (None, None))
                 fraction = bucket.get("remaining_fraction")
-                if (label and window and isinstance(fraction, (int, float)) and not isinstance(fraction, bool)
+                if (label and isinstance(fraction, (int, float)) and not isinstance(fraction, bool)
                         and 0 <= fraction <= 1):
                     out.setdefault(label, {})[window] = round(fraction * 100, 1)
                     out[label][window + "_resets_at"] = bucket.get("reset_time")
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return {}
     return out
 
@@ -132,9 +135,10 @@ def main(argv=None):
         claude = ("claude no-snapshot" if c["seven_day"] is None else
                   f"claude 7d {display(c['seven_day'])}"
                   f"{' stale' if c['stale'] else ''}")
+        pools = {"gemini": {}, **(data["agy"] or {})}  # Neon's pool is always shown, unknown when absent
         agy = ("" if data["agy"] is None else " | agy unknown" if not data["agy"] else
                "".join(f" | agy {label} 7d {display(pool.get('seven_day'))} 5h {display(pool.get('five_hour'))}"
-                       for label, pool in sorted(data["agy"].items(), key=lambda item: item[0] != "gemini")))
+                       for label, pool in pools.items()))
         print(f"{claude} | codex 7d {display(x['seven_day'])}"
               f"{' stale' if x['stale'] else ''}{agy} remaining")
     return 0

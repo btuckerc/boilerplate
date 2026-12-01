@@ -31,9 +31,10 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   run. "Sol high council" seats Sol alone; named seats replace the set.
 - Seats are read-only: Codex seats run in a read-only sandbox, Claude seats
   with Read/Grep/Glob/WebSearch/WebFetch only and no MCP, Local in bwrap with
-  read/grep/glob only on a local slot, Neon in `agy` plan mode with shell, file
-  writes and MCP refused (read_file and search_web only: it cannot list
-  directories or search files, so its brief names every file; see Rounds). `agent-run` fixes model and effort; no
+  read/grep/glob only on a local slot, Neon as a runner-written `agy` agent
+  with read_file, search_web and finish only, started outside the reviewed repo
+  (it cannot list directories or search files, so its brief names every file;
+  see Rounds). `agent-run` fixes model and effort; no
   seat takes a temperature: diversity is model family, effort and emphasis.
 - Availability: Local needs Linux bwrap and the nous endpoint (on a GPU lease
   the endpoint answers 503 and the seat is skipped). It runs with
@@ -52,9 +53,9 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   true: Codex uses rollout evidence; Claude uses API-request effort/model and
   prompt-snapshot tool evidence; Local uses session changes plus runner-attested
   bwrap (worker-writable, not independent attestation); Neon uses its `agy`
-  conversation transcript (the model slug carries the effort, and every tool
-  beyond reading and search must show a permission refusal). Missing evidence
-  is unverified, not assumed.
+  conversation transcript (the model slug carries the effort, and any tool call
+  outside its three tools fails the receipt). Missing evidence is unverified,
+  not assumed.
 - Run `agent-quota` before each round and skip a seat whose pool is under 10%
   (Fable and Opus share the Claude 7-day pool with Claude Code; Claude has no
   5-hour limit; Neon uses the `agy gemini` pool in `agent-quota` output and is

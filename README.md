@@ -115,7 +115,7 @@ IPC and temporary-directory settings, but drops session identity and provider
 credential variables; it is not marked as an agent-run child. `--net` gives a Sol worker
 network access while Codex can read the director's files: it requires
 director-level trust, the same as `--setup`.
-`agent-quota` prints both subscriptions' remaining quota. `agent-triage`
+`agent-quota` prints remaining Claude, Codex and agy (Gemini, Claude/GPT) quota; agy reports its own through `agy -p /usage`. `agent-triage`
 (formerly `omp-triage`) is an optional advisory that names the lane a request
 fits. The status line shows fleet guard markers (`fleet: config drift`,
 `nous inference down`) as OMP's does, and `omp-board` accepts a Claude Code

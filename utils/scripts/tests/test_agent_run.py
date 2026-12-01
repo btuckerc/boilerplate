@@ -149,11 +149,14 @@ if pathlib.Path(sys.argv[0]).name == "agy":
     logs = pathlib.Path(os.environ["AGENT_RUN_AGY_HOME"]) / "brain" / conversation / ".system_generated/logs"
     logs.mkdir(parents=True, exist_ok=True)
     model = "gemini-4-neon-low" if mode == "agy-wrong-model" else args[args.index("--model") + 1]
-    calls = [{"name": "read_file", "args": {}}, {"name": "run_command", "args": {}}]
-    outcomes = [{"status": "DONE"}, {"status": "ERROR", "error": "permission check failed: Permission denied for unsandboxed(rg x)"}]
-    if mode == "agy-write-ran":
-        calls.append({"name": "write_file", "args": {}})
-        outcomes.append({"status": "DONE"})
+    agent = pathlib.Path(".agents/agents/agent-run-consult.md")
+    pathlib.Path(os.environ["FAKE_ENV"]).with_name("agy.json").write_text(json.dumps(
+        {"cwd": os.getcwd(), "agent": agent.read_text() if agent.is_file() else None}))
+    calls = [{"name": "read_file", "args": {}}, {"name": "search_web", "args": {}}]
+    outcomes = [{"status": "DONE"}, {"status": "DONE"}]
+    if mode == "agy-denied-call":
+        calls.append({"name": "schedule", "args": {}})
+        outcomes.append({"status": "ERROR", "error": "permission check failed: Permission denied for schedule"})
     records = [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE"},
                {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": model, "tool_calls": calls}]
     records += [{"source": "MODEL", "type": "GENERIC", **outcome} for outcome in outcomes]
@@ -2701,12 +2704,17 @@ def test_neon_ask_runs_agy_read_only_with_a_transcript_receipt(environment):
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
     args = called["args"]
     assert args[args.index("--model") + 1] == "gemini-4-neon-high" and args[args.index("--mode") + 1] == "plan"
+    assert args[args.index("--agent") + 1] == "agent-run-consult" and "--add-dir" not in args
     assert json.loads(args[args.index("--settings") + 1]) == runner.AGY_SETTINGS
     assert args[-2] == "-p" and "Brief:" in args[-1] and called["child"] == "1"
+    assert str(Path.cwd().resolve()) in args[-1] and args[-1] == (run / "prompt.md").read_text()
+    workspace = json.loads(Path(env["FAKE_ENV"]).with_name("agy.json").read_text())
+    assert workspace["cwd"] == str((run / "child/agy").resolve())  # never the reviewed repo
+    assert workspace["agent"] == runner.AGY_AGENT and "tools: [read_file, search_web, finish]" in workspace["agent"]
     assert not any(json.loads(Path(env["FAKE_ENV"]).read_text()).values())
 
 
-@pytest.mark.parametrize("mode, issue", [("agy-write-ran", "prohibited agy tool ran: write_file"),
+@pytest.mark.parametrize("mode, issue", [("agy-denied-call", "prohibited agy tool: schedule"),
                                          ("agy-wrong-model", "agy planner model mismatch"),
                                          ("agy-error", "agy reported failure: quota exhausted")])
 def test_neon_receipt_fails_closed(environment, mode, issue):
@@ -2716,6 +2724,49 @@ def test_neon_receipt_fails_closed(environment, mode, issue):
     assert p.returncode == 1
     _, meta = last_run(environment)
     assert meta["state"] == "unverified" and any(i.startswith(issue) for i in meta["verification"]["issues"])
+
+
+def test_neon_receipt_ignores_refusal_text_and_strips_terminal_controls(tmp_path, monkeypatch, capsys):
+    run = tmp_path / "run"
+    (run / "child").mkdir(parents=True)
+    conversation = "5106b5e4-d476-45c4-82fc-4ed1523ba1c8"
+    logs = tmp_path / "agy/brain" / conversation / ".system_generated/logs"
+    logs.mkdir(parents=True)
+    records = [{"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                "tool_calls": [{"name": "call_mcp_tool"}, {"name": "finish"}]},
+               {"source": "MODEL", "type": "GENERIC", "status": "ERROR", "error": "Permission denied for mcp(x)"}]
+    (logs / "transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    (run / "events.jsonl").write_text(json.dumps({"conversation_id": conversation, "status": "SUCCESS",
+                                                  "structured_output": {"summary": "x"}}))
+    monkeypatch.setenv("AGENT_RUN_AGY_HOME", str(tmp_path / "agy"))
+    meta = {"model": "gemini-4-neon-high", "child": {}}
+    with runner.pin_directory(run) as directory:
+        verification = runner.verify_agy(directory, meta)
+    assert verification["sandbox_ok"] is False and verification["mcp_calls"] == 1
+    assert "prohibited agy tool: call_mcp_tool" in verification["issues"]
+    meta = {"run": "r", "state": "ok", "lane": "ask", "model": "m", "verification": {"issues": []}}
+    runner.print_result(run, meta, {"summary": "ok\x1b[2J\rhidden"})
+    assert "\x1b" not in capsys.readouterr().out
+
+
+def test_agy_wrapper_refuses_zero_cloud_sessions(tmp_path):
+    wrapper = Path(__file__).resolve().parents[3] / "home/dot_local/bin/executable_agy"
+    p = subprocess.run(["sh", str(wrapper), "-p", "hi"], env={"PATH": "/usr/bin:/bin", "AGENT_LOCAL_ONLY": "1"},
+                       capture_output=True, text=True)
+    assert p.returncode == 3 and "AGENT_LOCAL_ONLY" in p.stderr
+
+
+@pytest.mark.parametrize("stdout, code", [
+    ('{"status":"ERROR","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.7}]}]}}}', 0),
+    ('{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.7}]}]}}}', 7),
+    ("[" * 100000, 0)])
+def test_agy_quota_is_unknown_when_usage_fails(tmp_path, monkeypatch, stdout, code):
+    agy = tmp_path / "agy"
+    (tmp_path / "out.txt").write_text(stdout)
+    agy.write_text(f"#!/bin/sh\ncat '{tmp_path / 'out.txt'}'\nexit {code}\n")
+    agy.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    assert quota.agy_snapshot() == {}
 
 
 def test_neon_needs_an_object_schema(environment, tmp_path):

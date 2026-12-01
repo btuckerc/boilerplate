@@ -2754,6 +2754,8 @@ def test_neon_receipt_ignores_refusal_text_and_strips_terminal_controls(tmp_path
     assert "\x1b" not in "".join(out) and out[2] == "verification: prohibited agy tool: write_file"
     assert out[3].startswith("summary: ok") and out[4] == "    | a |" and out[5] == "    r ok ask/x"
     capsys.readouterr()
+    runner.print_result(run, meta, {"summary": "lone \ud800 surrogate"})
+    assert capsys.readouterr().out.splitlines()[0] == "r ok ask/m"
     runner.print_result(run, meta, {"summary": "row\n" * 2000, "blockers": ["missing artifact"]})
     assert capsys.readouterr().out.splitlines()[3] == "blocker: missing artifact"
     assert all(line.startswith("    ") for line in out[4:-1])  # the last line may be cut at 4000 bytes
@@ -2786,7 +2788,23 @@ def test_neon_refuses_evidence_in_agy_folders(environment):
     p = invoke(environment, "ask", "--model", "neon", "--add-dir", evidence, "--brief", brief)
     assert p.returncode == 1 and not Path(env["FAKE_CALLED"]).exists()
     _, meta = last_run(environment)
-    assert "agy's own folders are denied" in meta["error"]
+    assert "agy's own folders" in meta["error"]
+
+
+@pytest.mark.parametrize("model", ["neon", "sol"])
+def test_no_lane_reads_a_brief_that_resolves_into_agy_folders(environment, tmp_path, model):
+    env, _ = environment
+    token = Path(env["AGENT_RUN_AGY_HOME"]) / "antigravity-oauth-token"
+    token.parent.mkdir(parents=True)
+    token.write_text("synthetic-secret")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "REVIEW.md").symlink_to(token)
+    p = invoke(environment, "ask", "--model", model, "--brief", checkout / "REVIEW.md")
+    assert p.returncode != 0 and "agy's own folders" in p.stderr + p.stdout
+    assert not Path(env["FAKE_CALLED"]).exists()
+    runs = Path(env["AGENT_RUN_HOME"])
+    assert not any("synthetic-secret" in f.read_text(errors="ignore") for f in runs.rglob("*") if f.is_file())
 
 
 def test_agy_quota_json_always_has_both_pools(tmp_path, monkeypatch, capsys):

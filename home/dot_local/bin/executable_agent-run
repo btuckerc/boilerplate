@@ -1355,6 +1355,16 @@ def agy_private():
     return list(dict.fromkeys(p.resolve() for p in (Path.home() / ".gemini", agy_home())))
 
 
+def refuse_agy_private(path):
+    """Every lane: no director-named input that resolves into agy's folders (its OAuth token among them)
+    is read by the runner or offered to a worker."""
+    resolved = Path(path).expanduser().resolve()
+    if any(resolved.is_relative_to(p) for p in agy_private()):
+        raise ValueError(f"{path} resolves into agy's own folders ({resolved}), which agent-run never reads; "
+                         "copy the evidence elsewhere")
+    return resolved
+
+
 def agy_settings():
     private = [str(p) for p in agy_private()]
     return {"permissions": {"allow": [], "deny": AGY_DENY + [f"read_file({p})" for p in private]},
@@ -1852,7 +1862,7 @@ def print_result(run, meta, result, as_json=False):
         lines.extend("blocker: " + worker(x) for x in (blockers if isinstance(blockers, list) else []))
         if result.get("summary"):
             lines.append("summary: " + worker(result["summary"]))
-    print("\n".join(lines).encode()[:4000].decode(errors="ignore"))
+    print("\n".join(lines).encode(errors="replace")[:4000].decode(errors="ignore"))
 
 
 def audit_candidate(repo, given, packet):
@@ -1938,11 +1948,11 @@ def launch_locked(args, root, slot, runs):
     repo = Path(args.repo or os.getcwd()).expanduser().resolve()
     if not repo.is_dir():
         raise ValueError(f"not a directory: {repo}")
-    brief_path = Path(args.packet if lane == "audit" else args.brief).expanduser().resolve()
+    brief_path = refuse_agy_private(args.packet if lane == "audit" else args.brief)
     brief = brief_path.read_bytes()
     schema = AUDIT_SCHEMA if lane == "audit" else RESULT_SCHEMA
     if lane == "ask" and args.schema:
-        schema = json.loads(Path(args.schema).read_text())
+        schema = json.loads(refuse_agy_private(args.schema).read_text())
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
     omp = lane == "local" or (lane in {"ask", "audit"} and args.model == "local")
@@ -2090,11 +2100,8 @@ def launch_locked(args, root, slot, runs):
             for directory in dict.fromkeys([str(brief_path.parent), *getattr(args, "add_dir", [])]):
                 command += ["--add-dir", str(Path(directory).expanduser().resolve())]
         elif harness == "agy":
-            readable = dict.fromkeys(str(Path(d).expanduser().resolve())
+            readable = dict.fromkeys(str(refuse_agy_private(d))
                                      for d in [repo, brief_path.parent, *getattr(args, "add_dir", [])])
-            for folder in readable:
-                if any(Path(folder).is_relative_to(p) for p in agy_private()):
-                    raise ValueError(f"neon cannot read {folder}: agy's own folders are denied; copy the evidence elsewhere")
             prompt += "\nRepository and readable folders (absolute paths): " + ", ".join(readable) + "\n"
             if len(prompt.encode()) > MAX_AGY_PROMPT:
                 raise ValueError(f"neon prompt is over {MAX_AGY_PROMPT} bytes (agy takes it as one argument); "

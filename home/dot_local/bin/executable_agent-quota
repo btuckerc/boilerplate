@@ -128,6 +128,8 @@ def main(argv=None):
     codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
     data = {"claude": claude_snapshot(quota_home, now), "codex": codex_snapshot(codex_home, now),
             "agy": None if os.environ.get("AGENT_LOCAL_ONLY") == "1" else agy_snapshot()}
+    if data["agy"]:  # both pools always present, empty (unknown) when /usage left one out
+        data["agy"] = {"gemini": {}, "claude": {}, **data["agy"]}
     if args.json:
         print(json.dumps(data, separators=(",", ":")))
     else:
@@ -135,10 +137,9 @@ def main(argv=None):
         claude = ("claude no-snapshot" if c["seven_day"] is None else
                   f"claude 7d {display(c['seven_day'])}"
                   f"{' stale' if c['stale'] else ''}")
-        pools = {"gemini": {}, "claude": {}, **(data["agy"] or {})}  # both pools always shown, unknown when absent
         agy = ("" if data["agy"] is None else " | agy unknown" if not data["agy"] else
                "".join(f" | agy {label} 7d {display(pool.get('seven_day'))} 5h {display(pool.get('five_hour'))}"
-                       for label, pool in pools.items()))
+                       for label, pool in data["agy"].items()))
         print(f"{claude} | codex 7d {display(x['seven_day'])}"
               f"{' stale' if x['stale'] else ''}{agy} remaining")
     return 0

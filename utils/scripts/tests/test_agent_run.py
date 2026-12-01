@@ -2753,6 +2753,9 @@ def test_neon_receipt_ignores_refusal_text_and_strips_terminal_controls(tmp_path
     out = capsys.readouterr().out.splitlines()
     assert "\x1b" not in "".join(out) and out[2] == "verification: prohibited agy tool: write_file"
     assert out[3].startswith("summary: ok") and out[4] == "    | a |" and out[5] == "    r ok ask/x"
+    capsys.readouterr()
+    runner.print_result(run, meta, {"summary": "row\n" * 2000, "blockers": ["missing artifact"]})
+    assert capsys.readouterr().out.splitlines()[3] == "blocker: missing artifact"
     assert all(line.startswith("    ") for line in out[4:-1])  # the last line may be cut at 4000 bytes
 
 
@@ -2774,6 +2777,23 @@ def test_agy_quota_is_unknown_when_usage_fails(tmp_path, monkeypatch, stdout, co
     agy.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
     assert quota.agy_snapshot() == {}
+
+
+def test_neon_refuses_evidence_in_agy_folders(environment):
+    env, brief = environment
+    evidence = Path(env["AGENT_RUN_AGY_HOME"]) / "brain"
+    evidence.mkdir(parents=True)
+    p = invoke(environment, "ask", "--model", "neon", "--add-dir", evidence, "--brief", brief)
+    assert p.returncode == 1 and not Path(env["FAKE_CALLED"]).exists()
+    _, meta = last_run(environment)
+    assert "agy's own folders are denied" in meta["error"]
+
+
+def test_agy_quota_json_always_has_both_pools(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(quota, "agy_snapshot", lambda: {"gemini": {"seven_day": 42}})
+    monkeypatch.delenv("AGENT_LOCAL_ONLY", raising=False)
+    assert quota.main(["--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["agy"] == {"gemini": {"seven_day": 42}, "claude": {}}
 
 
 def test_neon_needs_an_object_schema(environment, tmp_path):

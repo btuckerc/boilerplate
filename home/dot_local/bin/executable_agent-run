@@ -1351,8 +1351,12 @@ def agy_home():
     return Path(os.environ.get("AGENT_RUN_AGY_HOME", "~/.gemini/antigravity-cli")).expanduser()
 
 
+def agy_private():
+    return list(dict.fromkeys(p.resolve() for p in (Path.home() / ".gemini", agy_home())))
+
+
 def agy_settings():
-    private = dict.fromkeys(str(p.resolve()) for p in (Path.home() / ".gemini", agy_home()))
+    private = [str(p) for p in agy_private()]
     return {"permissions": {"allow": [], "deny": AGY_DENY + [f"read_file({p})" for p in private]},
             "toolPermission": "always-proceed", "allowNonWorkspaceAccess": True}
 
@@ -1843,11 +1847,11 @@ def print_result(run, meta, result, as_json=False):
     lines.extend("verification: " + worker(x) for x in meta["verification"]["issues"])
     if meta.get("error"):
         lines.append("error: " + worker(meta["error"]))
-    if isinstance(result, dict):
-        if result.get("summary"):
-            lines.append("summary: " + worker(result["summary"]))
+    if isinstance(result, dict):  # blockers before the summary, which may be long
         blockers = result.get("blockers")
         lines.extend("blocker: " + worker(x) for x in (blockers if isinstance(blockers, list) else []))
+        if result.get("summary"):
+            lines.append("summary: " + worker(result["summary"]))
     print("\n".join(lines).encode()[:4000].decode(errors="ignore"))
 
 
@@ -2088,6 +2092,9 @@ def launch_locked(args, root, slot, runs):
         elif harness == "agy":
             readable = dict.fromkeys(str(Path(d).expanduser().resolve())
                                      for d in [repo, brief_path.parent, *getattr(args, "add_dir", [])])
+            for folder in readable:
+                if any(Path(folder).is_relative_to(p) for p in agy_private()):
+                    raise ValueError(f"neon cannot read {folder}: agy's own folders are denied; copy the evidence elsewhere")
             prompt += "\nRepository and readable folders (absolute paths): " + ", ".join(readable) + "\n"
             if len(prompt.encode()) > MAX_AGY_PROMPT:
                 raise ValueError(f"neon prompt is over {MAX_AGY_PROMPT} bytes (agy takes it as one argument); "

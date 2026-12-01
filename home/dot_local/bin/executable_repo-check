@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Run a repository's mise check locally or before receiving a push."""
+"""Run a repository's mise check locally or before receiving a push.
+
+The hook checks the new tip of each updated branch, skipping intermediate
+commits. On the default branch (the bare repository's symbolic HEAD), a
+failed, timed-out, or missing check rejects the push (required). Checks on
+other branches are advisory. Mise errors are logged and allow the push.
+Use git push -o skip-check for Tucker-approved exceptions. It always allows
+the push and logs skipped for each updated branch.
+"""
 
 import argparse
 from collections import deque
@@ -8,7 +16,9 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import selectors
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,13 +27,42 @@ import tempfile
 import time
 
 
-def mise(args, directory, timeout, env, **streams):
-    # Never let a check install every globally configured tool first (mise auto_install is on for shells).
-    env = dict(os.environ if env is None else env, MISE_AUTO_INSTALL="0")
-    with subprocess.Popen(["mise", *args], cwd=directory, env=env,
+def find_mise(home, path):
+    for candidate in ("mise", home / ".local/bin/mise", home / ".local/share/mise/bin/mise",
+                      "/usr/local/bin/mise", "/usr/bin/mise"):
+        if executable := shutil.which(candidate, path=path):
+            return Path(executable).absolute()
+    return None
+
+
+def stream_output(process, deadline):
+    last_byte = b"\n"
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while (remaining := deadline - time.monotonic()) > 0 and selector.select(remaining):
+                chunk = process.stdout.read1(65536)
+                if not chunk:
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
+                    return
+                last_byte = chunk[-1:]
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+        raise subprocess.TimeoutExpired(process.args, 0)
+    finally:
+        if last_byte != b"\n":
+            sys.stdout.write("\n")
+
+
+def mise(executable, args, directory, deadline, env, *, stream=False, **streams):
+    with subprocess.Popen([executable, *args], cwd=directory, env=env,
                           start_new_session=True, **streams) as process:
         try:
-            stdout, _ = process.communicate(timeout=timeout)
+            stdout = None
+            if stream:
+                stream_output(process, deadline)
+            else:
+                stdout, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
@@ -31,26 +70,68 @@ def mise(args, directory, timeout, env, **streams):
         return stdout, process.returncode
 
 
-def check(directory, timeout, env=None, output=None):
-    stdin = subprocess.DEVNULL if env is not None else None
+def in_repository(source, directory):
+    if source is None:
+        return True
+    if isinstance(source, str) and source:
+        with suppress(OSError, RuntimeError, ValueError):
+            return (directory / source).resolve().is_relative_to(directory)
+    return False
+
+
+def login_path(home):
     try:
-        tasks, code = mise(["tasks", "ls", "--json", "--hidden"], directory, timeout, env,
-                           stdin=stdin, stdout=subprocess.PIPE, stderr=output)
-        if code == 0:
-            tasks = json.loads(tasks)
-            if not isinstance(tasks, list):
-                raise ValueError("mise task listing is not a JSON array")
-            if not any(task["name"] == "check" and (env is None or Path(
-                task.get("source", directory)).is_relative_to(directory)) for task in tasks):
-                return 0, "unchecked"
-            _, code = mise(["run", "check"], directory, timeout, env, stdin=stdin, stdout=output,
-                           stderr=subprocess.STDOUT if output is not None else None)
+        found = subprocess.run(["bash", "-lc", 'printf %s "$PATH"'], capture_output=True, text=True, timeout=5,
+                               stdin=subprocess.DEVNULL, env={"HOME": str(home), "PATH": os.defpath})
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [p for p in found.stdout.split(os.pathsep) if p] if found.returncode == 0 else []
+
+
+def check(directory, timeout, env=None, output=None):
+    deadline = time.monotonic() + timeout
+    stdin = subprocess.DEVNULL if env is not None else None
+    env = dict(os.environ if env is None else env, MISE_AUTO_INSTALL="0")
+    home = Path.home()
+    path = env.get("PATH", os.defpath)
+    executable = find_mise(home, path)
+    if executable is None:
+        return "error", "mise not found"
+    # A push over ssh gets sshd's minimal PATH: add the user's login PATH (rustup, go, bun...) and mise's dirs.
+    env["PATH"] = os.pathsep.join(map(str, (home / ".local/bin", home / ".local/share/mise/shims",
+                                            *login_path(home), path)))
+    try:
+        directory = directory.resolve()
+        tasks, code = mise(executable, ["tasks", "ls", "--json", "--hidden"], directory, deadline,
+                           env, stdin=stdin, stdout=subprocess.PIPE, stderr=output)
+        if code:
+            return "error", f"mise tasks ls exited with status {code}"
+        tasks = json.loads(tasks)
+        if not isinstance(tasks, list) or any(
+            not isinstance(task, dict) or not isinstance(task.get("name"), str) for task in tasks
+        ):
+            return "error", "invalid mise task listing"
     except subprocess.TimeoutExpired:
-        return 124, "timeout"
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"repo-check: {error}", file=output or sys.stderr)
-        return 1, "fail"
-    return (128 - code if code < 0 else code), ("fail" if code else "pass")
+        return "error", "mise tasks ls timed out"
+    except (OSError, ValueError, RuntimeError) as error:
+        return "error", f"mise tasks ls: {error}"
+    has_check = any(task["name"] == "check" and in_repository(task.get("source"), directory) for task in tasks)
+    if time.monotonic() >= deadline:
+        return "error", "check deadline expired during task discovery"
+    if not has_check:
+        return "unchecked", ""
+    try:
+        if output is not None:
+            output.seek(0)
+            output.truncate()
+        _, code = mise(executable, ["run", "check"], directory, deadline, env, stdin=stdin,
+                       stdout=subprocess.PIPE if output is None else output,
+                       stderr=subprocess.STDOUT, stream=output is None)
+    except subprocess.TimeoutExpired:
+        return "timeout", ""
+    except OSError as error:
+        return "error", f"mise run check: {error}"
+    return ("fail" if code else "pass"), ""
 
 
 def archive_check(commit, timeout, env):
@@ -62,11 +143,11 @@ def archive_check(commit, timeout, env):
         with tarfile.open(fileobj=archive) as tar:
             tar.extractall(tree, filter="data")
         directory = Path(tree).resolve()
-        _, result = check(directory, timeout, dict(env, MISE_TRUSTED_CONFIG_PATHS=str(directory)), output)
-        if result in ("fail", "timeout"):
+        result, reason = check(directory, timeout, dict(env, MISE_TRUSTED_CONFIG_PATHS=str(directory)), output)
+        if result in ("fail", "timeout", "error"):
             output.seek(0)
-            sys.stderr.writelines(deque(output, maxlen=40))
-        return result
+            return result, reason, "".join(deque(output, maxlen=40))
+        return result, reason, ""
 
 
 def hook(timeout, log):
@@ -76,6 +157,8 @@ def hook(timeout, log):
     env = os.environ.copy()
     for key in [*local_vars, "GIT_QUARANTINE_PATH"]:
         env.pop(key, None)
+    default_ref = subprocess.run(["git", "symbolic-ref", "--quiet", "HEAD"],
+                                 capture_output=True, text=True).stdout.strip()
     repo = Path.cwd().name.removesuffix(".git")
     rejected = False
     for line in sys.stdin:
@@ -84,17 +167,26 @@ def hook(timeout, log):
             continue
         start = time.monotonic()
         try:
-            result = "skipped" if skip else archive_check(commit, timeout, env)
+            result, reason, tail = ("skipped", "", "") if skip else archive_check(commit, timeout, env)
         except (OSError, subprocess.CalledProcessError, tarfile.TarError) as error:
-            print(f"repo-check: {error}", file=sys.stderr)
-            result = "fail"
+            result, reason, tail = "error", str(error), ""
         seconds = time.monotonic() - start
-        print(f"repo-check: {ref} {result} ({seconds:.3f}s)", file=sys.stderr)
+        required = ref == default_ref
+        policy = "required" if required else "advisory"
+        detail = f" ({reason})" if reason else ""
+        print(f"repo-check: {ref} {result}{detail} ({policy}, {seconds:.3f}s)", file=sys.stderr)
         log.parent.mkdir(parents=True, exist_ok=True)
         now = datetime.now(timezone.utc).isoformat()
         with log.open("a", encoding="utf-8") as entries:
             entries.write(f"{now}\t{repo}\t{ref}\t{commit}\t{result}\t{seconds:.3f}\n")
-        rejected |= result in ("fail", "timeout")
+        if required and result in ("fail", "timeout", "unchecked"):
+            rejected = True
+            if result == "unchecked":
+                print(f"repo-check: {ref} has no check task", file=sys.stderr)
+            print(f"repo-check: {ref} rejected. Log at {log}. "
+                  "Use git push -o skip-check only for Tucker-approved exceptions.", file=sys.stderr)
+        if tail:
+            print(tail, end="" if tail.endswith("\n") else "\n", file=sys.stderr)
     return int(rejected)
 
 
@@ -139,22 +231,35 @@ def status(root, log, body):
         if repo.is_dir() and is_bare(repo):
             name = repo.name.removesuffix(".git")
             path = repo / "hooks/pre-receive"
-            state = "installed" if matches(path, body) and os.access(path, os.X_OK) else "missing"
+            if matches(path, body):
+                state = "installed" if os.access(path, os.X_OK) else "not executable"
+            else:
+                state = "other hook" if path.exists() or path.is_symlink() else "missing"
             print(f"{name}\t{state}\t{latest.get(name, 'none')}")
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="repo-check", description=__doc__)
+    epilog = "Hook results are logged to ~/.local/state/repo-check/log.tsv. Use git push -o skip-check to bypass a check."
+    parser = argparse.ArgumentParser(prog="repo-check", description=__doc__, epilog=epilog,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    run_parser = commands.add_parser("run")
-    run_parser.add_argument("directory", nargs="?", type=Path, default=Path.cwd())
-    for command in (run_parser, commands.add_parser("hook")):
-        command.add_argument("--timeout", type=float, default=600, metavar="SECONDS")
-    install_parser = commands.add_parser("install")
-    install_parser.add_argument("repos", nargs="+", type=Path)
-    install_parser.add_argument("--force", action="store_true")
-    commands.add_parser("status").add_argument("root", nargs="?", type=Path,
-                                               default=Path("/srv/workspaces/git"))
+
+    def command(name, description):
+        return commands.add_parser(name, help=description, description=description, epilog=epilog)
+
+    run_parser = command("run", "Run the check in a working directory.")
+    run_parser.add_argument("directory", nargs="?", type=Path, default=Path.cwd(),
+                            help="working directory (default: current directory)")
+    hook_parser = command("hook", "Check branch updates read from Git pre-receive input.")
+    for subparser in (run_parser, hook_parser):
+        subparser.add_argument("--timeout", type=float, default=600, metavar="SECONDS",
+                               help="time limit per check, including task discovery (default: 600)")
+    install_parser = command("install", "Install the pre-receive hook in bare repositories.")
+    install_parser.add_argument("repos", nargs="+", type=Path, help="bare repository paths")
+    install_parser.add_argument("--force", action="store_true", help="replace an existing pre-receive hook")
+    status_parser = command("status", "Show hook status and the last logged result for each bare repository.")
+    status_parser.add_argument("root", nargs="?", type=Path, default=Path("/srv/workspaces/git"),
+                               help="directory containing bare repositories (default: /srv/workspaces/git)")
     args = parser.parse_args()
     if hasattr(args, "timeout") and not 0 < args.timeout < float("inf"):
         parser.error("--timeout must be positive and finite")
@@ -163,10 +268,14 @@ def main():
     body = f"#!/bin/sh\nexec {shlex.quote(str(home / '.local/bin/repo-check'))} hook\n".encode()
     if args.command == "run":
         start = time.monotonic()
-        code, result = check(args.directory, args.timeout)
-        verdict = "FAIL" if code else "PASS"
-        print("check: none" if result == "unchecked" else f"check: {verdict} ({time.monotonic() - start:.0f}s)")
-        return code
+        result, reason = check(args.directory, args.timeout)
+        if result == "unchecked":
+            print("check: NONE")
+        elif result == "error":
+            print(f"check: ERROR ({' '.join(reason.splitlines())})")
+        else:
+            print(f"check: {result.upper()} ({time.monotonic() - start:.0f}s)")
+        return {"pass": 0, "unchecked": 0, "fail": 1, "timeout": 124, "error": 2}[result]
     if args.command == "hook":
         return hook(args.timeout, log)
     if args.command == "install":

@@ -2101,8 +2101,6 @@ def launch(args):
     with slot:
         if waited:  # recheck the repository as it is now
             repo = prepare(args, root, pool)
-            if args.lane == "audit" and not audit_admitted(root, args.repo_identity, args.audit_base, args.override):
-                return 76
             if check_quota and quota_admitted(pool, note_unknown=quota is not None) is False:
                 return 77
         with pin_directory(root) as root, contextlib.ExitStack() as runs:
@@ -2319,6 +2317,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["ignored_base"] = sorted(ignored_files(cwd))
             atomic_json(run / "meta.json", meta)
         if not terminal:
+            if lane == "audit" and not audit_admitted(root, args.repo_identity, args.audit_base, args.override):
+                meta["error"] = "audit cap reached before dispatch"
+                return 76
             child_code, terminal = execute(command, cwd, run, meta, deadline, interrupted,
                                            runner_lock=runner_lock, slot_lock=slot)
             # Persist the partial patch before reading any worker-produced
@@ -2614,15 +2615,54 @@ def gc_run(run, meta):
     atomic_json(run / "meta.json", meta)
 
 
+def export_staged_tree(target, tree, destination):
+    # Use the target's objects with empty archive metadata. Otherwise checkout
+    # attributes or the tree's export-ignore rules can change the snapshot.
+    objects = git(target, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    object_format = git(target, "rev-parse", "--show-object-format").decode().strip()
+    with tempfile.TemporaryDirectory(prefix="agent-run-archive-") as directory:
+        storage = Path(directory) / "snapshot.git"
+        archive = Path(directory) / "tree.tar"
+        git(directory, "init", "--bare", "--quiet", "--template=", f"--object-format={object_format}", str(storage))
+        env = dict(child_env(), GIT_OBJECT_DIRECTORY=os.fsdecode(objects.removesuffix(b"\n")),
+                   GIT_ATTR_NOSYSTEM="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+        env.pop("GIT_ATTR_SOURCE", None)
+        command = ["git", "-C", str(storage), "-c", "core.attributesFile=/dev/null", "archive", "--format=tar",
+                   "--worktree-attributes", f"--output={archive}", tree]
+        result = subprocess.run(command, env=env, stderr=subprocess.PIPE)
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode(errors="replace").strip() or "git archive failed")
+
+        def archive_member(member, path):
+            filtered = tarfile.data_filter(member, path)
+            return filtered.replace(linkname=member.linkname) if member.issym() else filtered
+
+        with tarfile.open(archive) as tar:
+            tar.extractall(destination, filter=archive_member)
+    # Check forward links after their targets exist, using the staged link text.
+    for path in destination.rglob("*"):
+        if path.is_symlink() and not path.resolve().is_relative_to(destination):
+            raise ValueError(f"archive symlink escapes candidate: {path.relative_to(destination)!s}")
+
+
 def accept(args, root):
-    def run_check():
-        env = dict(child_env(setup=True), MISE_AUTO_INSTALL="0")
+    def repo_check(env):
         sibling = Path(__file__).absolute().with_name("repo-check")
         executable = sibling if sibling.is_file() and os.access(sibling, os.X_OK) else shutil.which(
             "repo-check", path=env.get("PATH", os.defpath))
         if executable is None:
             raise RuntimeError("repo-check executable not found")
-        command = [str(Path(executable).absolute()), "run", str(target), "--timeout", str(args.check_timeout)]
+        return str(Path(executable).absolute())
+
+    def has_check():
+        env = dict(child_env(setup=True), MISE_AUTO_INSTALL="0")
+        code = subprocess.run([repo_check(env), "has-check", str(target)], cwd=target, env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        if code not in (0, 1):
+            raise RuntimeError(f"repo-check has-check could not discover the repository's check (exit {code})")
+        return code == 0
+
+    def run_check(tree):
         interrupted = False
 
         def interrupt(signum, frame):
@@ -2632,11 +2672,18 @@ def accept(args, root):
         with contextlib.ExitStack() as check:
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 check.callback(signal.signal, sig, signal.signal(sig, interrupt))
+            directory = check.enter_context(tempfile.TemporaryDirectory(prefix="agent-run-check-"))
+            snapshot = Path(directory).resolve()
+            export_staged_tree(target, tree, snapshot)
+            if interrupted:
+                return "interrupted"
+            env = dict(child_env(setup=True), MISE_AUTO_INSTALL="0", MISE_TRUSTED_CONFIG_PATHS=str(snapshot))
+            command = [repo_check(env), "run", str(snapshot), "--timeout", str(args.check_timeout)]
             log_path = run / "accept-check.log"
             atomic_bytes(log_path, b"")
             log = check.enter_context(atomic_stream(log_path))
             ready = check.enter_context(selectors.DefaultSelector())
-            with subprocess.Popen(command, cwd=target, stdout=subprocess.PIPE, env=env,
+            with subprocess.Popen(command, cwd=snapshot, stdout=subprocess.PIPE, env=env,
                                   stderr=subprocess.STDOUT, start_new_session=True) as proc:
                 try:
                     ready.register(proc.stdout, selectors.EVENT_READ)
@@ -2719,7 +2766,8 @@ def accept(args, root):
         target = Path(os.fsdecode(top)).resolve()
         if not args.keep and meta.get("worktree") and target == Path(meta["worktree"]).resolve():
             raise ValueError("accept target is the worker worktree. Use --keep to retain it.")
-        lock = files.enter_context(open_lock(git_common_dir(target) / "agent-run-accept.lock"))
+        git_dir = git(target, "rev-parse", "--absolute-git-dir").removesuffix(b"\n")
+        lock = files.enter_context(open_lock(Path(os.fsdecode(git_dir)).resolve() / "agent-run-accept.lock"))
         fcntl.flock(lock, fcntl.LOCK_EX)
         head = git(target, "rev-parse", "--verify", "HEAD").decode().strip()
         base_matched = head == meta["base"]
@@ -2741,19 +2789,23 @@ def accept(args, root):
         if any(path.is_absolute() or not path.parts or ".." in path.parts for path in paths):
             raise ValueError("result.patch contains an unsafe path")
 
+        pathspecs = [str(path) for path in sorted(paths)]
+
+        def staged_entries():
+            rows = git(target, "--literal-pathspecs", "ls-files", "-s", "-z", "--", *pathspecs)
+            entries = [os.fsdecode(row) for row in rows.split(b"\0") if row]
+            present = {row.split("\t", 1)[1] for row in entries}
+            return {"entries": entries, "absent": [path for path in pathspecs if path not in present]}
+
         previous = meta.get("accept") or {}
-        resumed = False
-        if previous.get("target") == str(target):
-            # Reject other runs' staged changes even when their patches match.
-            try:
-                apply_git("--check", "--reverse", "--cached")
-            except RuntimeError:
-                pass
-            else:
-                resumed = True
+        resumed = (previous.get("target") == str(target) and previous.get("applied") is True
+                   and previous.get("staged_entries") is not None and staged_entries() == previous["staged_entries"])
         receipt = {"phase": "applying", "target": str(target), "base_matched": base_matched,
-                   "applied": False, "check": None, "check_seconds": 0, "at": now()}
-        if not resumed:
+                   "applied": False, "had_check": None, "tree": None, "check": None, "check_seconds": 0,
+                   "outcome": None, "reason": None, "at": now()}
+        if resumed:
+            receipt.update(had_check=previous.get("had_check"), staged_entries=previous["staged_entries"])
+        else:
             before = target_status()
             parents = {parent for path in paths for parent in path.parents}
             overlaps_patch = sorted(path for path, status in before.items() if status != b"!!"
@@ -2762,6 +2814,14 @@ def accept(args, root):
                 names = ", ".join(repr(str(path)) for path in overlaps_patch)
                 raise ValueError(f"target has uncommitted changes overlapping the patch: {names}")
             meta["accept"] = receipt
+            if not args.no_check:
+                try:
+                    receipt["had_check"] = has_check()
+                except (OSError, RuntimeError) as exc:
+                    reason = diagnostic(exc)
+                    receipt.update(phase="failed", outcome="rejected", reason=reason, at=now())
+                    atomic_json(run / "meta.json", meta)
+                    raise RuntimeError(reason) from exc
             atomic_json(run / "meta.json", meta)
             applying = False
             try:
@@ -2774,12 +2834,14 @@ def accept(args, root):
                 applying = True
                 apply_git("--index", "--3way")
             except (OSError, RuntimeError) as exc:
-                receipt.update(phase="failed", at=now())
+                reason = f"git apply failed: {diagnostic(exc)}"
+                if not applying:
+                    reason = (f"target HEAD {head} differs from base {meta['base']} "
+                              f"and the patch does not apply cleanly: {diagnostic(exc)}")
+                receipt.update(phase="failed", outcome="rejected", reason=reason, at=now())
                 atomic_json(run / "meta.json", meta)
                 if not applying:
-                    raise RuntimeError(f"target HEAD {head} differs from base {meta['base']} "
-                                       f"and the patch does not apply cleanly: {diagnostic(exc)}\n"
-                                       "Target index and worktree were unchanged.") from exc
+                    raise RuntimeError(f"{reason}\nTarget index and worktree were unchanged.") from exc
                 try:
                     after = target_status()
                 except (OSError, RuntimeError) as status_error:
@@ -2793,48 +2855,37 @@ def accept(args, root):
                                       and after.get(path) not in {b"??", b"!!"}}
                         if restorable:
                             change += "\n" + recovery(restorable)
-                raise RuntimeError(f"git apply failed: {diagnostic(exc)}\n{change}") from exc
+                raise RuntimeError(f"{reason}\n{change}") from exc
 
+        meta["accept"] = receipt
         receipt.update(phase="applied", applied=True, at=now())
-        if not resumed:
-            atomic_json(run / "meta.json", meta)
-        if not args.no_check:
-            pathspecs = [f":(literal){path}" for path in sorted(paths)]
-            changed = git(target, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none",
-                          "--", *pathspecs)
-            # A deleted path can reappear as an untracked file that diff omits.
-            untracked = git(target, "ls-files", "--others", "-z", "--", *pathspecs)
-            mismatches = set((changed + untracked).split(b"\0")) - {b""}
-            if mismatches:
-                names = ", ".join(repr(os.fsdecode(path)) for path in sorted(mismatches))
-                raise ValueError(f"patch paths differ from the index: {names}; stage or restore them, then rerun accept")
-        if resumed:
-            # Preserve the earlier check record until the retry clears preflight.
-            meta["accept"] = receipt
-            atomic_json(run / "meta.json", meta)
         verdict = "skipped"
         failure = None
+        started = time.monotonic()
+        try:
+            if not resumed:
+                receipt["staged_entries"] = staged_entries()
+            atomic_json(run / "meta.json", meta)
+            receipt["tree"] = git(target, "write-tree").decode().strip()
+            if not args.no_check:
+                atomic_json(run / "meta.json", meta)
+                verdict = run_check(receipt["tree"])
+        except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
+            verdict = "error"
+            failure = diagnostic(exc)
+        else:
+            failure = {"fail": "repo-check failed", "timeout": "repo-check timed out",
+                       "error": "repo-check reported an error",
+                       "interrupted": "acceptance check interrupted"}.get(verdict)
+            if verdict == "none" and receipt["had_check"]:
+                failure = "the patch removed the repository's check"
         if not args.no_check:
-            started = time.monotonic()
-            try:
-                verdict = run_check()
-            except (OSError, ValueError, RuntimeError) as exc:
-                verdict = "error"
-                failure = diagnostic(exc)
-            else:
-                failure = {"fail": "repo-check failed", "timeout": "repo-check timed out",
-                           "error": "repo-check reported an error",
-                           "interrupted": "acceptance check interrupted"}.get(verdict)
-                if verdict == "none" and any(
-                    str(path) in {"mise.toml", ".mise.toml"}
-                    or str(path).startswith((".mise/", "mise/", ".config/mise/")) for path in paths
-                ):
-                    failure = "patch changed or removed the check definition; review it"
             receipt["check_seconds"] = time.monotonic() - started
-        receipt.update(check=verdict, at=now())
+        receipt.update(check=verdict, outcome="accepted" if failure is None else "rejected", reason=failure, at=now())
         atomic_json(run / "meta.json", meta)
         if failure is not None:
-            print(f"agent-run: {failure}\nPatch is still applied. {recovery(paths)}", file=sys.stderr)
+            print(f"agent-run: {failure}\nPatch is still applied. Fix the change and rerun accept.\n{recovery(paths)}",
+                  file=sys.stderr)
             return 1
         if not args.keep:
             gc_run(run, meta)

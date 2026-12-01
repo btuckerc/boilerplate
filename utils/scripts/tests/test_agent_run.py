@@ -385,7 +385,8 @@ assert os.environ["HOME"] == os.environ["FAKE_CHECK_HOME"]
 assert os.environ["MISE_AUTO_INSTALL"] == "0"
 definition = os.environ.get("FAKE_CHECK_DEFINITION")
 if mode == "has-check":
-    assert not options and (target / ".git").exists()
+    assert not options and not (target / ".git").exists()  # a staged export, like run
+    assert os.environ["MISE_TRUSTED_CONFIG_PATHS"] == str(target)
     sys.exit(int(os.environ.get("FAKE_HAS_CHECK_EXIT", 0 if definition and (target / definition).is_file() else 1)))
 assert mode == "run" and options == ["--timeout", os.environ.get("FAKE_CHECK_TIMEOUT", "900")]
 assert os.environ["MISE_TRUSTED_CONFIG_PATHS"] == str(target)

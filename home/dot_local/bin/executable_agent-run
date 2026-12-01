@@ -2655,9 +2655,14 @@ def accept(args, root):
         return str(Path(executable).absolute())
 
     def has_check():
+        # Same shape as the post-apply check: discover on an export of the staged tree, not the live checkout.
         env = dict(child_env(setup=True), MISE_AUTO_INSTALL="0")
-        code = subprocess.run([repo_check(env), "has-check", str(target)], cwd=target, env=env,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        with tempfile.TemporaryDirectory(prefix="agent-run-baseline-") as directory:
+            snapshot = Path(directory)
+            export_staged_tree(target, git(target, "write-tree").decode().strip(), snapshot)
+            code = subprocess.run([repo_check(env), "has-check", str(snapshot)], cwd=snapshot,
+                                  env=dict(env, MISE_TRUSTED_CONFIG_PATHS=str(snapshot)), stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
         if code not in (0, 1):
             raise RuntimeError(f"repo-check has-check could not discover the repository's check (exit {code})")
         return code == 0
@@ -2879,6 +2884,8 @@ def accept(args, root):
                        "interrupted": "acceptance check interrupted"}.get(verdict)
             if verdict == "none" and receipt["had_check"]:
                 failure = "the patch removed the repository's check"
+            elif failure is None and git(target, "write-tree").decode().strip() != receipt["tree"]:
+                failure = "the target's index changed during the check; rerun accept"
         if not args.no_check:
             receipt["check_seconds"] = time.monotonic() - started
         receipt.update(check=verdict, outcome="accepted" if failure is None else "rejected", reason=failure, at=now())

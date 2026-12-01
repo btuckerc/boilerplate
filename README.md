@@ -74,7 +74,9 @@ Python installs, the detached worktree (writable, without Git metadata) and the 
 launch inputs (read-only), and no host network except a relay to the model.
 The caller's checkout is not visible, so anything a worker needs must be
 committed or in the brief. `/tmp`, `/run` and `~/.cache` are private scratch
-discarded at exit. Local inputs may not be HOME, an ancestor of it, or inside a
+discarded at exit. Every `.omp` directory from OMP's working directory up to
+HOME shows as empty inside (a linked `.omp` there, or an input inside one, is
+refused), so a reviewed repository cannot add OMP plugin tools. Local inputs may not be HOME, an ancestor of it, or inside a
 hidden directory directly under it other than `~/.local/state/{council,model-eval,briefs}`. Codex Sol
 workers exclude implicit `/tmp` and `$TMPDIR` writes; their only writable
 roots are the worktree and `RUN/child/tmp`, also their `TMPDIR`, `TMP` and

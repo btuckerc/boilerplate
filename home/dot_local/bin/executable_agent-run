@@ -486,6 +486,20 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None):
         # No git metadata: the worker cannot run processes, and the runner captures the patch on the host.
         command += ["--ro-bind", "/dev/null", str(cwd / ".git")]
     command += ["--chdir", str(cwd)]
+    # OMP imports plugin tool code from the first .omp it finds walking up from its cwd
+    # (.omp/plugins/node_modules), whatever --tools and the disabled providers say. Hide every
+    # .omp on that walk (it stops at HOME) behind an empty read-only directory; a linked .omp
+    # could resolve differently inside, so refuse it.
+    for parent in (cwd, *cwd.parents):
+        if parent == home.resolve():
+            break
+        omp = parent / ".omp"
+        if omp.is_symlink():
+            raise ValueError(f"{omp} is a symlink; Local refuses a linked .omp above its working directory")
+        if omp.is_dir():
+            if any(path.is_relative_to(omp) for path in (cwd, *inputs.values())):
+                raise ValueError(f"Local inputs cannot be inside {omp}; OMP would load plugins from it")
+            command += ["--tmpfs", str(omp), "--remount-ro", str(omp)]
     for name in LOCAL_PROFILE_INPUTS:
         path = profile / "agent" / name
         # Symlink targets can live under the writable cache. Pin them too;

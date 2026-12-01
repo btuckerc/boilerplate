@@ -3272,6 +3272,70 @@ def test_real_local_sandbox_shows_nothing_outside_its_inputs(host_tmp, monkeypat
     assert child.stdout.split() == ["False", "False", "False", "True"]
 
 
+@pytest.mark.parametrize("lane", ["ask", "local"])
+def test_real_local_sandbox_hides_repository_omp_plugins(host_tmp, monkeypatch, lane):
+    import shutil
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap unavailable")
+    home = host_tmp / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    outer = host_tmp / "outer"
+    repo = outer / "repo"
+    for root in (outer, repo):
+        tool = root / ".omp/plugins/node_modules/probe/tools/index.ts"
+        tool.parent.mkdir(parents=True)
+        tool.write_text("export default () => [];\n")
+    run = host_tmp / "run"
+    run.mkdir()
+    # ask: the consult path sits inside another input, so OMP's walk would reach outer/.omp too.
+    command = (runner.local_sandbox(None, run, repo, [outer]) if lane == "ask"
+               else runner.local_sandbox(repo, run, readable=[outer]))
+    script = ("import os, pathlib\n"
+              f"for root in ({str(repo)!r}, {str(outer)!r}):\n"
+              "    omp = pathlib.Path(root, '.omp')\n"
+              "    print(omp.is_dir(), os.listdir(omp))\n"
+              "try: pathlib.Path('.omp/x').write_text('x')\n"
+              "except OSError: print('read-only')\n")
+    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.split("\n")[:3] == ["True []", "True []", "read-only"]
+    assert (repo / ".omp/plugins/node_modules/probe/tools/index.ts").exists()
+    # The walk also covers ancestors that are not inputs (a system bind can show them).
+    command = runner.local_sandbox(None, run, repo)
+    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.split("\n")[:3] == ["True []", "True []", "read-only"]
+
+
+def test_local_sandbox_refuses_a_linked_omp_on_the_walk(tmp_path, monkeypatch, mocked_bwrap_probe):
+    home = tmp_path / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    repo = tmp_path / "outer/repo"
+    (repo / "settings").mkdir(parents=True)
+    (tmp_path / "outer/.omp").symlink_to("repo/settings")
+    run = tmp_path / "run"
+    run.mkdir()
+    with pytest.raises(ValueError, match="linked .omp"):
+        runner.local_sandbox(None, run, repo)
+
+
+@pytest.mark.parametrize("inside", ["consult", "add-dir"])
+def test_local_sandbox_refuses_inputs_inside_a_masked_omp(tmp_path, monkeypatch, mocked_bwrap_probe, inside):
+    home = tmp_path / "home"
+    (home / ".omp/profiles/local/agent").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    repo = tmp_path / "repo"
+    plugins = repo / ".omp/plugins"
+    plugins.mkdir(parents=True)
+    run = tmp_path / "run"
+    run.mkdir()
+    consult, readable = (plugins, []) if inside == "consult" else (repo, [plugins])
+    with pytest.raises(ValueError, match="cannot be inside"):
+        runner.local_sandbox(None, run, consult, readable)
+
+
 def test_relay_target_refuses_an_ipv6_zone_id():
     with pytest.raises(RuntimeError, match="IP address"):
         runner.relay_target("http://[fe80::1%25eth0]:8080/v1")

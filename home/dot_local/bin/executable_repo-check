@@ -104,8 +104,10 @@ def check(directory, timeout, env=None, output=None):
     if executable is None:
         return "error", "mise not found"
     # A push over ssh gets sshd's minimal PATH: add the user's login PATH (rustup, go, bun...) and mise's dirs.
-    env["PATH"] = os.pathsep.join(map(str, (home / ".local/bin", home / ".local/share/mise/shims",
-                                            *login_path(home), path)))
+    # The login PATH comes last, so it never shadows the caller's own entries (a virtualenv, say) with /usr/bin.
+    entries = [str(home / ".local/bin"), str(home / ".local/share/mise/shims"), *path.split(os.pathsep),
+               *login_path(home)]
+    env["PATH"] = os.pathsep.join(dict.fromkeys(e for e in entries if e))
     try:
         directory = directory.resolve()
         tasks, code = mise(executable, ["tasks", "ls", "--json", "--hidden"], directory, deadline,

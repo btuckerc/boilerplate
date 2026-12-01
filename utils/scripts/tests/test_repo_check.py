@@ -182,27 +182,29 @@ def test_mise_home_fallback_under_minimal_path(repos, minimal_path):
     assert [row[2:5] for row in log_rows(home)] == [["refs/heads/main", oid, "pass"]]
 
 
-def test_missing_mise_allows_push(repos, minimal_path):
+def test_missing_mise_rejects_the_required_push(repos, minimal_path):
     home, bare, clone = repos
     if any(shutil.which(path) for path in ("/usr/local/bin/mise", "/usr/bin/mise")):
         pytest.skip("system mise is available as a fallback")
     (home / ".local/bin/mise").unlink()
     repo_check("install", str(bare), check=True)
     oid = commit(clone, 0)
-    push = git("push", "origin", "HEAD:main", cwd=clone)
+    push = git("push", "origin", "HEAD:main", cwd=clone, check=False)
     assert "refs/heads/main error (mise not found)" in push.stderr
+    assert push.returncode != 0 and "refs/heads/main rejected" in push.stderr
     assert [row[2:5] for row in log_rows(home)] == [["refs/heads/main", oid, "error"]]
     run = repo_check("run", cwd=clone)
     assert (run.returncode, run.stdout) == (2, "check: ERROR (mise not found)\n")
 
 
-def test_mise_listing_failure_allows_push(repos, monkeypatch):
+def test_mise_listing_failure_rejects_the_required_push(repos, monkeypatch):
     home, bare, clone = repos
     repo_check("install", str(bare), check=True)
     oid = commit(clone, 0)
     monkeypatch.setenv("CHECK_TEST_LIST_EXIT", "7")
-    push = git("push", "origin", "HEAD:main", cwd=clone)
+    push = git("push", "origin", "HEAD:main", cwd=clone, check=False)
     assert "refs/heads/main error (mise tasks ls exited with status 7)" in push.stderr
+    assert push.returncode != 0 and "refs/heads/main rejected" in push.stderr
     assert [row[2:5] for row in log_rows(home)] == [["refs/heads/main", oid, "error"]]
     run = repo_check("run", cwd=clone)
     assert (run.returncode, run.stdout) == (2, "check: ERROR (mise tasks ls exited with status 7)\n")

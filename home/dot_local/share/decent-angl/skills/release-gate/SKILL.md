@@ -53,6 +53,7 @@ the change and ask Tucker. Only a Sol audit clears the gate.
 - Repair an accepted BLOCK with the smallest change, preferring a smaller
   surface (an allowlist, a refusal, deleted code, or taking the item out of the
   change), then audit the new candidate.
-- `agent-run audit` refuses a third attempt after two non-PASS results on the
-  repository (exit 76). Hold the change and ask Tucker with the receipts; use
+- `agent-run audit` refuses a third attempt after two accepted BLOCKs on the
+  same change (same repository and Audited-Range base) with no PASS between
+  (exit 76). Hold the change and ask Tucker with the receipts; use
   `--override REASON` only with his answer as the reason.

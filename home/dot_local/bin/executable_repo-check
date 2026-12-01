@@ -4,7 +4,8 @@
 The hook checks the new tip of each updated branch, skipping intermediate
 commits. On the default branch (the bare repository's symbolic HEAD), a
 failed, timed-out, or missing check rejects the push (required). Checks on
-other branches are advisory. Mise errors are logged and allow the push.
+other branches are advisory. A check that cannot run (mise missing, task
+discovery failing, an export error) also rejects on the default branch.
 Use git push -o skip-check for Tucker-approved exceptions. It always allows
 the push and logs skipped for each updated branch.
 """
@@ -187,9 +188,9 @@ def hook(timeout, log):
         with log.open("a", encoding="utf-8") as entries:
             entries.write(f"{now}\t{repo}\t{ref}\t{commit}\t{result}\t{seconds:.3f}\n")
         if required and result == "error":
-            print(f"repo-check: {ref} ALLOWED WITHOUT A CHECK: the check could not run ({detail.strip(' ()') or 'error'}). "
-                  "Fix the environment; the floor is off until then.", file=sys.stderr)
-        if required and result in ("fail", "timeout", "unchecked"):
+            print(f"repo-check: {ref}: the check could not run ({detail.strip(' ()') or 'error'}); fix the "
+                  "environment on this host", file=sys.stderr)
+        if required and result in ("fail", "timeout", "unchecked", "error"):
             rejected = True
             if result == "unchecked":
                 print(f"repo-check: {ref} has no check task", file=sys.stderr)

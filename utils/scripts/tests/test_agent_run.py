@@ -2833,7 +2833,7 @@ def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None, exe
     events += list(extra_events)
     events.append({"type": "message_end", "message": message})
     write_records(tmp_path / "events.jsonl", events)
-    allowed = runner.LOCAL_ASK_TOOLS if lane == "ask" else runner.LOCAL_TOOLS
+    allowed = runner.LOCAL_ASK_TOOLS if lane in {"ask", "audit"} else runner.LOCAL_TOOLS
     meta = {"lane": lane, "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
             "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local",
                              "--tools", tools if tools is not None else ",".join(allowed)],
@@ -2922,6 +2922,13 @@ def test_real_local_ask_sandbox_reads_add_dirs_and_keeps_overlays_private(host_t
         assert not (export / "repo-file").exists()
     finally:
         shutil.rmtree(extra)
+
+
+def test_verify_local_audit_expects_only_read_tools(tmp_path):
+    verification = _local_reply(tmp_path, '{"score": 9}', lane="audit")
+    assert verification["tools_ok"] is True, verification["issues"]
+    verification = _local_reply(tmp_path / "edit", '{"score": 9}', lane="audit", executed="edit")
+    assert verification["tools_ok"] is False
 
 
 def test_verify_local_rejects_prohibited_tool_execution_event(tmp_path):

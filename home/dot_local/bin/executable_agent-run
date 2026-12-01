@@ -1380,7 +1380,7 @@ def verify_local(run, meta):
     messages = []
     sessions = set()
     transcript = None
-    allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
+    allowed = LOCAL_ASK_TOOLS if meta.get("lane") in {"ask", "audit"} else LOCAL_TOOLS
     offered = argv[argv.index("--tools") + 1] if "--tools" in argv[:-1] else None
     tools_clean = offered == ",".join(allowed)
     if not tools_clean:

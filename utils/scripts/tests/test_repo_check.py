@@ -334,3 +334,14 @@ def test_log_write_failure_never_changes_the_decision(repos):
     commit(clone, 0)
     push = git("push", "origin", "HEAD:topic", cwd=clone, check=False)
     assert push.returncode == 0 and "could not write" in push.stderr
+
+
+def test_export_ignore_cannot_hide_a_failing_file(repos):
+    home, bare, clone = repos
+    repo_check("install", str(bare), check=True)
+    commit(clone, 3)
+    (clone / ".gitattributes").write_text("CHECK_EXIT export-ignore\n", encoding="utf-8")
+    git("add", ".gitattributes", cwd=clone)
+    git("commit", "-m", "hide the failing marker from git archive", cwd=clone)
+    push = git("push", "origin", "HEAD:main", cwd=clone, check=False)
+    assert push.returncode != 0 and "refs/heads/main fail" in push.stderr

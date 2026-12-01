@@ -145,13 +145,15 @@ def check(directory, timeout, env=None, output=None, discover_only=False):
 
 
 def archive_check(commit, timeout, env):
+    # Check out every tracked file of the commit through a throwaway index: unlike git archive, this ignores
+    # packaging attributes such as export-ignore, so the hook checks the same tree accept does.
     with tempfile.TemporaryDirectory(prefix="repo-check-") as tree, \
-            tempfile.TemporaryFile() as archive, \
+            tempfile.TemporaryDirectory(prefix="repo-check-index-") as scratch, \
             tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as output:
-        subprocess.run(["git", "archive", "--format=tar", commit], stdout=archive, check=True)
-        archive.seek(0)
-        with tarfile.open(fileobj=archive) as tar:
-            tar.extractall(tree, filter="data")
+        git_env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / "index"))
+        subprocess.run(["git", "read-tree", commit], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", f"--work-tree={tree}", "checkout-index", "--all"], env=git_env, check=True,
+                       capture_output=True)
         directory = Path(tree).resolve()
         result, reason = check(directory, timeout, dict(env, MISE_TRUSTED_CONFIG_PATHS=str(directory)), output)
         if result in ("fail", "timeout", "error"):
@@ -193,7 +195,7 @@ def hook(timeout, log):
         try:  # a broken log never changes the decision
             with log.open("a", encoding="utf-8") as entries:
                 entries.write(f"{now}\t{repo}\t{ref}\t{commit}\t{result}\t{seconds:.3f}\n")
-        except OSError as error:
+        except (OSError, UnicodeError) as error:
             print(f"repo-check: could not write {log}: {error}", file=sys.stderr)
         if required and result == "error":
             print(f"repo-check: {ref}: the check could not run ({detail.strip(' ()') or 'error'}); fix the "

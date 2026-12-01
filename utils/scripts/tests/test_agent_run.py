@@ -385,7 +385,8 @@ assert os.environ["HOME"] == os.environ["FAKE_CHECK_HOME"]
 assert os.environ["MISE_AUTO_INSTALL"] == "0"
 definition = os.environ.get("FAKE_CHECK_DEFINITION")
 if mode == "has-check":
-    assert not options and not (target / ".git").exists()  # a staged export, like run
+    assert options == ["--timeout", os.environ.get("FAKE_CHECK_TIMEOUT", "900")]
+    assert not (target / ".git").exists()  # a staged export, like run
     assert os.environ["MISE_TRUSTED_CONFIG_PATHS"] == str(target)
     sys.exit(int(os.environ.get("FAKE_HAS_CHECK_EXIT", 0 if definition and (target / definition).is_file() else 1)))
 assert mode == "run" and options == ["--timeout", os.environ.get("FAKE_CHECK_TIMEOUT", "900")]
@@ -471,7 +472,7 @@ def test_accept_failed_check_keeps_patch_and_prints_path_limited_revert(repo, en
     result = invoke(environment, "accept", meta["run"])
     assert result.returncode == 1
     assert "repo-check failed" in result.stderr
-    assert "Fix the change and rerun accept" in result.stderr
+    assert "stage the fix, run `repo-check run`" in result.stderr
     assert "restore --staged --worktree --source=HEAD --" in result.stderr
     assert "director.txt" not in result.stderr and "reset" not in result.stderr
     receipt = json.loads((run / "meta.json").read_text())
@@ -770,7 +771,7 @@ def test_accept_retry_checks_staged_patch_despite_worktree_fix(repo, environment
     assert git(repo, "show", f":{name}") == b"new file\n"
     result = invoke(environment, "accept", meta["run"])
     assert result.returncode == 1 and "repo-check failed" in result.stderr
-    assert "Fix the change and rerun accept" in result.stderr
+    assert "stage the fix, run `repo-check run`" in result.stderr
     assert "check: FAIL (stub)" in result.stdout
     receipt = json.loads((run / "meta.json").read_text())
     assert receipt["accept"]["tree"] == prior_receipt["tree"] and receipt["accept"]["outcome"] == "rejected"

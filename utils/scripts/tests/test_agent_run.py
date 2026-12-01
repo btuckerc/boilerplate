@@ -42,16 +42,23 @@ def git(repo, *args):
 REAL_TMP_TESTS = {"test_r2_refuses_real_tmp_repo_before_dispatch", "test_a3_state_temp_overlap_refused_without_state"}
 
 
+def sandbox_tmp():
+    root = Path("/var/tmp").resolve()
+    if runner.covers_private_root(root) or not os.access(root, os.W_OK):
+        root = Path(tempfile.gettempdir()).resolve()
+    if runner.covers_private_root(root):
+        pytest.skip("no writable temporary directory outside the sandbox's private roots")
+    return Path(tempfile.mkdtemp(prefix="", dir=root))
+
+
 @pytest.fixture
 def tmp_path(request, tmp_path_factory):
     # Sandbox inputs may not live under the sandbox's private /tmp, so this module's
-    # temporary directories live under /var/tmp (REAL_TMP_TESTS keep pytest's).
+    # temporary directories prefer /var/tmp (REAL_TMP_TESTS keep pytest's).
     if request.node.originalname in REAL_TMP_TESTS:
         yield tmp_path_factory.mktemp("real-tmp")
         return
-    if runner.covers_private_root(Path("/var/tmp").resolve()):
-        pytest.skip("/var/tmp is under /tmp")
-    path = Path(tempfile.mkdtemp(prefix="agent-run-test-", dir="/var/tmp")).resolve()
+    path = sandbox_tmp()
     yield path
     for folder, _, _ in os.walk(path):  # audit trees are made read-only on purpose
         with contextlib.suppress(OSError):
@@ -61,12 +68,23 @@ def tmp_path(request, tmp_path_factory):
 
 @pytest.fixture
 def host_tmp():
-    # Real-sandbox tests need paths outside the sandbox's private /tmp.
-    if runner.covers_private_root(Path("/var/tmp").resolve()):
-        pytest.skip("/var/tmp is under /tmp")
-    path = Path(tempfile.mkdtemp(prefix="agent-run-test-", dir="/var/tmp")).resolve()
+    path = sandbox_tmp()
     yield path
     shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def mocked_bwrap_probe(monkeypatch):
+    which, run = shutil.which, subprocess.run
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: "/fake/bwrap" if name == "bwrap" else which(name, *a, **kw))
+
+    def probe(command, *args, **kwargs):
+        if command[0] == "/fake/bwrap":
+            assert command[-1] == "true"
+            return subprocess.CompletedProcess(command, 0)
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", probe)
 
 
 @pytest.fixture
@@ -239,10 +257,10 @@ def environment(tmp_path):
     return env, brief
 
 
-def invoke(environment, *args, timeout=15):
+def invoke(environment, *args, timeout=15, cwd=None):
     env, _ = environment
     return subprocess.run([sys.executable, str(RUN), *map(str, args)], env=env, capture_output=True,
-                          text=True, timeout=timeout)
+                          text=True, timeout=timeout, cwd=cwd)
 
 
 def last_run(environment):
@@ -486,7 +504,7 @@ def test_local_edit_isolated_with_patch_final_json_and_transcript(repo, environm
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("AGENT_LOCAL_ONLY", "1")
-    monkeypatch.setattr(runner, "local_configuration", lambda: "test-local")
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     original_head = git(repo, "rev-parse", "HEAD").decode().strip()
     if director_activity:
         execute = runner.execute
@@ -857,10 +875,10 @@ def test_real_local_bwrap_isolation(repo, environment, tmp_path, monkeypatch):
     git(repo, "worktree", "add", "--detach", str(worktree), "HEAD")
     run = Path(env["AGENT_RUN_HOME"]) / "sandbox"
     run.mkdir(parents=True)
-    # Pass every path through a symlinked parent, as ~/src -> /srv on nous.
+    # Run and worktree paths can also be given through a symlinked parent.
     linked = tmp_path / "linked"
     linked.symlink_to(tmp_path)
-    command = runner.local_sandbox(*(linked / p.relative_to(tmp_path) for p in (worktree, run, repo)))
+    command = runner.local_sandbox(*(linked / p.relative_to(tmp_path) for p in (worktree, run)))
     def git_snapshot():
         return {
             "head": git(repo, "rev-parse", "HEAD"),
@@ -872,6 +890,8 @@ def test_real_local_bwrap_isolation(repo, environment, tmp_path, monkeypatch):
     fake = run / "child.py"
     fake.write_text(
         "import pathlib, subprocess, sys\n"
+        f"assert not pathlib.Path({str(repo)!r}).exists()  # neither the caller checkout nor its git dir\n"
+        "assert subprocess.run(['git', 'rev-parse', '--git-dir'], capture_output=True).returncode != 0\n"
         f"denied = [pathlib.Path({str(repo)!r}) / 'keep.txt', pathlib.Path({str(agent)!r}) / 'config.yml',\n"
         f"          pathlib.Path({str(home)!r}) / '.omp/agent/config.yml']\n"
         "for path in denied:\n"
@@ -966,8 +986,8 @@ def test_local_profile_integrity_preserves_failure_states(repo, environment, mon
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(runner, "local_configuration", lambda: "test-local")
-    monkeypatch.setattr(runner, "local_sandbox", lambda *args: ["bwrap", "--ro-bind", "/", "/"])
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
     snapshots = iter([{"local_profile_inputs": "before"}, {"local_profile_inputs": "after"}])
     monkeypatch.setattr(runner, "profile_snapshot", lambda: next(snapshots))
     monkeypatch.setattr(runner, "verify_local", lambda *args: dict(
@@ -989,12 +1009,12 @@ def test_local_profile_integrity_preserves_failure_states(repo, environment, mon
 def test_local_never_falls_back_without_bwrap(tmp_path, monkeypatch, missing):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: None if missing else "/fake/bwrap")
-    monkeypatch.setattr(runner, "git", lambda *args: str(tmp_path / ".git").encode())
+    monkeypatch.setattr(runner, "git", lambda *args: str(tmp_path / "worktree" / ".git").encode())
     monkeypatch.setattr(runner.subprocess, "run",
                         lambda *args, **kwargs: subprocess.CompletedProcess(args, 1, "", "probe denied"))
     (tmp_path / "run").mkdir()
     with pytest.raises(RuntimeError, match="refusing unsandboxed"):
-        runner.local_sandbox(tmp_path / "worktree", tmp_path / "run", tmp_path / "repo")
+        runner.local_sandbox(tmp_path / "worktree", tmp_path / "run")
 
 
 @pytest.mark.parametrize("nested", [
@@ -1150,8 +1170,10 @@ def test_r2_refuses_real_tmp_repo_before_dispatch(repo, environment, lane, targe
         env["TMPDIR"] = str(repo / ".git")
         env["AGENT_RUN_TMP_ROOTS"] = str(repo / ".git")
     p = invoke(environment, lane, "--repo", repo, "--brief", brief)
-    assert p.returncode == 2, p.stdout + p.stderr
-    assert "temporary" in p.stderr
+    if lane == "local" and target == "common" and runner.covers_private_root(repo):
+        assert p.returncode == 1 and "private /tmp" in p.stderr, p.stdout + p.stderr
+    else:
+        assert p.returncode == 2 and "temporary" in p.stderr, p.stdout + p.stderr
     assert not list(Path(env["AGENT_RUN_HOME"]).glob("*/meta.json"))
     assert not Path(env["AGENT_RUN_WORKTREE_ROOT"]).exists()
 
@@ -1246,7 +1268,7 @@ def audit_sandbox(repo, tmp_path, monkeypatch):
     home = tmp_path / "audit-home"
     cache = home / ".cache"
     cache.mkdir(parents=True)
-    caller = cache / "caller"
+    caller = tmp_path / "caller"
     git(repo, "clone", "-q", str(repo), str(caller))
     (caller / "subdir").mkdir()
     agent = home / ".omp/profiles/local/agent"
@@ -1264,11 +1286,11 @@ def audit_sandbox(repo, tmp_path, monkeypatch):
     return caller, worktree, run, agent
 
 
-def sandbox_child(sandbox, source, *, repo=None):
-    caller, worktree, run, _ = sandbox
+def sandbox_child(sandbox, source):
+    _, worktree, run, _ = sandbox
     script = run / "child/fake.py"
     script.write_text(source)
-    command = runner.local_sandbox(worktree, run, repo or caller)
+    command = runner.local_sandbox(worktree, run)
     result = subprocess.run(command + [sys.executable, str(script)], cwd=worktree,
                             env=runner.child_env(), capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -1309,14 +1331,13 @@ def test_audit_real_profile_symlink_replacement_never_persists(audit_sandbox):
     assert (run / "child/profile-ok").read_text() == "ok"
 
 
-def test_audit_subdir_repo_protects_checkout_and_worktree_gitdir(audit_sandbox):
-    caller, worktree, run, _ = audit_sandbox
+def test_audit_worker_cannot_read_caller_files(audit_sandbox):
+    caller, worktree, _, _ = audit_sandbox
     sandbox_child(audit_sandbox,
                   "from pathlib import Path\n"
-                  f"try: Path({str(caller / 'keep.txt')!r}).write_text('bad sibling')\n"
-                  "except OSError: pass\n"
-                  "Path('keep.txt').write_text('worker edit')\n",
-                  repo=caller / "subdir")
+                  f"assert not Path({str(caller / 'keep.txt')!r}).exists()\n"
+                  f"assert not Path({str(caller / 'subdir')!r}).exists()\n"
+                  "Path('keep.txt').write_text('worker edit')\n")
     assert (caller / "keep.txt").read_text() == "original\n"
     assert (worktree / "keep.txt").read_text() == "worker edit"
 
@@ -1441,7 +1462,7 @@ def test_audit_real_bwrap_retains_both_locks_after_parent_closes_them(audit_sand
                       f"root = Path({str(run / 'child')!r})\n"
                       "(root / 'ready').write_text('ready')\n"
                       "while not (root / 'release').exists(): time.sleep(0.02)\n")
-    command = runner.local_sandbox(worktree, run, audit_sandbox[0]) + [sys.executable, str(script)]
+    command = runner.local_sandbox(worktree, run) + [sys.executable, str(script)]
     meta = {"lane": "local", "run": "audit", "state": "running"}
     with ThreadPoolExecutor(max_workers=1) as workers:
         future = workers.submit(runner.execute, command, worktree, run, meta,
@@ -1481,7 +1502,7 @@ def test_a2_killing_local_guardian_kills_sandbox_and_frees_locks(audit_sandbox):
                       f"beat = Path({str(beat)!r})\n"
                       "n = 0\n"
                       "while True:\n    n += 1; beat.write_text(str(n)); time.sleep(0.02)\n")
-    command = runner.local_sandbox(worktree, run, audit_sandbox[0]) + [sys.executable, str(script)]
+    command = runner.local_sandbox(worktree, run) + [sys.executable, str(script)]
     meta = {"lane": "local", "run": "audit", "state": "running"}
     with ThreadPoolExecutor(max_workers=1) as workers:
         future = workers.submit(runner.execute, command, worktree, run, meta,
@@ -1515,8 +1536,7 @@ def test_audit_linked_caller_checkout_and_its_index_are_read_only(audit_sandbox)
                   "from pathlib import Path\n"
                   f"for path in (Path({str(linked / 'keep.txt')!r}), Path({str(gitdir / 'index')!r})):\n"
                   " try: path.write_bytes(b'bad caller write')\n"
-                  " except OSError: pass\n",
-                  repo=linked / "subdir")
+                  " except OSError: pass\n")
     assert (linked / "keep.txt").read_text() == "original\n"
     assert (gitdir / "index").read_bytes() == before
 
@@ -1741,7 +1761,7 @@ def test_a2_local_stdio_exposes_no_host_control_file_descriptors(audit_sandbox):
         "    except OSError: pass\n"
         "  except OSError: pass\n"
         f"pathlib.Path({str(run / 'child/exposed.json')!r}).write_text(json.dumps(exposed))\n")
-    command = runner.local_sandbox(worktree, run, caller) + [sys.executable, str(source)]
+    command = runner.local_sandbox(worktree, run) + [sys.executable, str(source)]
     with runner.open_lock(run / "runner.lock") as lock:
         runner.fcntl.flock(lock, runner.fcntl.LOCK_EX)
         assert runner.execute(command, worktree, run, {"lane": "local"},
@@ -1826,8 +1846,8 @@ def test_a3_fifo_transcript_settles_with_patch(repo, environment, lane):
         source = (
             "import runpy,subprocess,sys\n"
             f"m=runpy.run_path({str(RUN)!r}); g=m['main'].__globals__\n"
-            "g['local_configuration']=lambda:'test-local'\n"
-            "g['local_sandbox']=lambda *a:[]\n"
+            "g['local_configuration']=lambda:('test-local',None)\n"
+            "g['local_sandbox']=lambda *a,**kw:[]\n"
             "def execute(command,cwd,run,meta,*a,**kw):\n"
             " p=subprocess.run(command,cwd=cwd,env=g['child_env'](),input=b'',capture_output=True)\n"
             " g['atomic_bytes'](run/'events.jsonl',p.stdout)\n"
@@ -1876,8 +1896,8 @@ def test_a3_patch_precedes_transcript_verification(repo, environment, monkeypatc
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(runner, "local_configuration", lambda: "test-local")
-    monkeypatch.setattr(runner, "local_sandbox", lambda *a: [])
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    monkeypatch.setattr(runner, "local_sandbox", lambda *a, **kw: [])
     monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
 
     def finish(command, cwd, run, *args, **kwargs):
@@ -1924,14 +1944,23 @@ def test_r6_workers_cannot_launch_runner(monkeypatch, capsys, key):
     assert runner.child_env({})["AGENT_RUN_CHILD"] == "1"
 
 
-def test_r6_local_tools_and_director_acceptance(repo, environment, monkeypatch):
+def test_local_worker_mounts_and_director_acceptance(repo, environment, monkeypatch, mocked_bwrap_probe):
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(runner, "local_configuration", lambda: "test-local")
-    monkeypatch.setattr(runner, "local_sandbox", lambda *args: [])
-    monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
+    monkeypatch.setenv("HOME", str(repo.parent / "home"))
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    subdir = repo / "subdir"
+    subdir.mkdir()
+
     def inspect(command, cwd, run, *args, **kwargs):
+        mounts = {tuple(command[i:i + 3]) for i, op in enumerate(command) if op in {"--bind", "--ro-bind"}}
+        assert not any(repo.is_relative_to(src)
+                       or (Path(src).is_relative_to(repo) and not Path(src).is_relative_to(repo / ".git"))
+                       for _, src, _ in mounts)
+        assert ("--bind", str(cwd), str(cwd)) in mounts
+        assert ("--ro-bind", "/dev/null", str(cwd / ".git")) in mounts  # no git metadata inside
+        assert not any(Path(src).is_relative_to(repo / ".git") for _, src, _ in mounts)
         assert set(command[command.index("--tools") + 1].split(",")) == {"read", "edit", "write", "grep", "glob"}
         assert set(runner.LOCAL_TOOLS) == {"read", "edit", "write", "grep", "glob"}
         prompt = runner.read_bytes(run / "prompt.md").decode()
@@ -1939,7 +1968,7 @@ def test_r6_local_tools_and_director_acceptance(repo, environment, monkeypatch):
         assert "checks_run" in prompt and "could not run" in prompt
         raise ValueError("inspected command")
     monkeypatch.setattr(runner, "execute", inspect)
-    assert runner.main(["local", "--repo", str(repo), "--brief", str(brief)]) == 1
+    assert runner.main(["local", "--repo", str(subdir), "--brief", str(brief)]) == 1
     _, meta = last_run(environment)
     assert meta["error"] == "inspected command"
 
@@ -1958,7 +1987,7 @@ def test_r6_real_local_masks_systemd_ipc(audit_sandbox):
                   f"p=subprocess.run(['systemd-run','--user','--wait','--collect','touch',{str(marker)!r}],timeout=5)\n"
                   "assert p.returncode != 0\n")
     assert not marker.exists()
-    command = runner.local_sandbox(audit_sandbox[1], run, caller)
+    command = runner.local_sandbox(audit_sandbox[1], run)
     assert "--unshare-ipc" in command
 
 
@@ -1970,7 +1999,7 @@ def test_r6_real_guardian_ignores_worktree_imports(audit_sandbox):
     (run / "prompt.md").write_text("brief")
     script = run / "child/probe.py"
     script.write_text("from pathlib import Path\nPath('keep.txt').write_text('sandbox started')\n")
-    command = runner.local_sandbox(worktree, run, caller) + [sys.executable, "-I", str(script)]
+    command = runner.local_sandbox(worktree, run) + [sys.executable, "-I", str(script)]
     meta = {"lane": "local"}
     code, terminal = runner.execute(command, worktree, run, meta, time.monotonic() + 5, [False])
     assert code == 0 and terminal is None
@@ -2253,9 +2282,9 @@ def test_r7_local_restores_no_resolver_under_run(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(runner.os.path, "realpath", realpath)
     monkeypatch.setattr(Path, "is_file", lambda path: kind in {"file", "outside-run"} if path == resolver else original_is_file(path))
     monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: "/usr/bin/bwrap")
-    monkeypatch.setattr(runner, "git", lambda *args, **kwargs: str(tmp_path / ".git").encode())
+    monkeypatch.setattr(runner, "git", lambda *args, **kwargs: str(tmp_path / "worker" / ".git").encode())
     monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: type("Result", (), {"returncode": 0})())
-    command = runner.local_sandbox(worker, run, tmp_path)
+    command = runner.local_sandbox(worker, run)
     bindings = [command[i:i + 3] for i, token in enumerate(command) if token == "--ro-bind"]
     # No network inside, so no resolver is restored: nothing is bound back into the private /run.
     assert ["--ro-bind", str(resolver), str(resolver)] not in bindings
@@ -2646,24 +2675,33 @@ def test_agy_director_is_recorded_and_its_markers_stay_out_of_workers(environmen
     assert runner.parent_identity({"CLAUDE_CODE_SESSION_ID": "s", "AGENT_RUN_PARENT": "agy"})["harness"] == "claude"
 
 
-def test_local_ask_is_read_only_on_a_local_slot(tmp_path, environment, monkeypatch):
+def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, environment, monkeypatch,
+                                                           mocked_bwrap_probe):
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("AGENT_LOCAL_ONLY", "1")  # the local seat is not a cloud worker
-    export = tmp_path / "tree-r1"  # a council export: not a Git repository
-    export.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    export = tmp_path / "repos" / "tree-r1"  # a council export: not a Git repository
+    export.mkdir(parents=True)
+    (home / "src").symlink_to(export.parent)
+    given = home / "src" / export.name
     schema = tmp_path / "schema.json"
     schema.write_text(json.dumps({"type": "object", "required": ["score"],
                                   "properties": {"score": {"type": "number"}}}))
-    slots, sandboxes = [], []
+    slots = []
     acquire = runner.acquire_slot
     monkeypatch.setattr(runner, "acquire_slot", lambda root, local=False: slots.append(local) or acquire(root, local))
-    monkeypatch.setattr(runner, "local_configuration", lambda: "test-local")
-    monkeypatch.setattr(runner, "local_sandbox", lambda *args: sandboxes.append(args) or [])
-    monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     def inspect(command, cwd, run, meta, *args, **kwargs):
-        assert command[0] == "omp-local"
+        mounts = {tuple(command[i:i + 3]) for i, op in enumerate(command) if op in {"--bind", "--ro-bind", "--symlink"}}
+        assert ("--symlink", str(export), str(given)) in mounts
+        assert ("--ro-bind", str(export), str(export)) in mounts
+        assert ("--ro-bind", str(evidence), str(evidence)) in mounts
+        assert all(source != str(brief.parent) for _, source, _ in mounts)
+        assert cwd == export and command[command.index("--chdir") + 1] == str(export)
         assert command[command.index("--tools") + 1] == "read,grep,glob"
         assert meta["lane"] == "ask" and meta["sandbox"] == "bwrap" and meta["child"]["harness"] == "omp"
         assert meta["model"] == "test-local" and meta["worktree"] is None
@@ -2677,12 +2715,11 @@ def test_local_ask_is_read_only_on_a_local_slot(tmp_path, environment, monkeypat
     monkeypatch.setattr(runner, "execute", inspect)
     evidence = tmp_path / "evidence"
     evidence.mkdir()
-    assert runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(brief),
+    assert runner.main(["ask", "--model", "local", "--repo", "~/src/" + export.name, "--brief", str(brief),
                         "--schema", str(schema), "--add-dir", str(evidence)]) == 1
     _, meta = last_run(environment)
     assert meta["error"] == "inspected command"
-    assert slots == [True] and sandboxes[0][0] is None and Path(sandboxes[0][2]) == export.resolve()
-    assert sandboxes[0][3] == [evidence]  # the brief is inlined; its directory is never bound
+    assert slots == [True]
 
 
 def test_real_local_ask_sandbox_writes_only_child(host_tmp, monkeypatch):
@@ -2850,22 +2887,24 @@ def test_validator_accepts_large_integers():
     runner.validate({"n": 10 ** 400}, {"anyOf": [{"type": "object"}, {"type": "string"}]})
 
 
-def test_real_local_ask_sandbox_reads_add_dirs_and_keeps_overlays_under_repo(host_tmp, monkeypatch):
+def test_real_local_ask_sandbox_reads_add_dirs_and_keeps_overlays_private(host_tmp, monkeypatch):
     tmp_path = host_tmp
     import shutil
     if not shutil.which("bwrap"):
         pytest.skip("bwrap unavailable")
-    home = tmp_path / "home"  # the consult repo is an ancestor of the private OMP overlays
+    home = tmp_path / "home"
     profile = home / ".omp/profiles/local"
     (profile / "agent").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    export = tmp_path / "export"
+    export.mkdir()
     extra = tmp_path / "evidence"
     extra.mkdir()
     try:
         (extra / "evidence.txt").write_text("evidence\n")
         run = home / ".local/state/run"
         run.mkdir(parents=True)
-        command = runner.local_sandbox(None, run, home, [extra])
+        command = runner.local_sandbox(None, run, export, [extra])
         script = ("import pathlib, sys\n"
                   f"extra = pathlib.Path({str(extra)!r})\n"
                   "print((extra / 'evidence.txt').read_text(), end='')\n"
@@ -2873,14 +2912,14 @@ def test_real_local_ask_sandbox_reads_add_dirs_and_keeps_overlays_under_repo(hos
                   "except OSError: pass\n"
                   "else: sys.exit('wrote add-dir')\n"
                   f"pathlib.Path({str(profile / 'agent.db')!r}).write_text('private')\n"
-                  "try: pathlib.Path('home-file').write_text('bad')\n"
+                  "try: pathlib.Path('repo-file').write_text('bad')\n"
                   "except OSError: pass\n"
                   "else: sys.exit('wrote repo')\n")
         child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True)
         assert child.returncode == 0, child.stderr
         assert child.stdout == "evidence\n"
         assert not (extra / "new").exists() and not (profile / "agent.db").exists()
-        assert not (home / "home-file").exists()
+        assert not (export / "repo-file").exists()
     finally:
         shutil.rmtree(extra)
 
@@ -2915,30 +2954,6 @@ def test_local_sandbox_refuses_readable_paths_over_private_roots(tmp_path, monke
         runner.local_sandbox(None, tmp_path / "run", export, [Path(readable)])
 
 
-def test_real_local_ask_export_under_cache_stays_read_only(host_tmp, monkeypatch):
-    tmp_path = host_tmp
-    import shutil
-    if not shutil.which("bwrap"):
-        pytest.skip("bwrap unavailable")
-    home = tmp_path / "home"
-    (home / ".omp/profiles/local/agent").mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(home))
-    export = home / ".cache/export"
-    export.mkdir(parents=True)
-    (export / "keep.txt").write_text("original\n")
-    run = home / ".local/state/run"
-    run.mkdir(parents=True)
-    command = runner.local_sandbox(None, run, export)
-    script = ("import pathlib, sys\n"
-              "try: pathlib.Path('keep.txt').write_text('bad')\n"
-              "except OSError: pass\n"
-              "else: sys.exit('export writable')\n"
-              f"pathlib.Path({str(home / '.cache/other')!r}).write_text('private')\n")
-    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True)
-    assert child.returncode == 0, child.stderr
-    assert (export / "keep.txt").read_text() == "original\n" and not (home / ".cache/other").exists()
-
-
 @pytest.mark.parametrize("items,ok", [([1, 1.0], False), ([1, True], True), ([[1], [1.0]], False), ([{"a": 1}, {"a": True}], True)])
 def test_validator_unique_items_use_json_equality(items, ok):
     if ok:
@@ -2969,7 +2984,7 @@ def test_local_sandbox_refuses_readable_paths_in_or_over_private_roots(tmp_path,
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "run").mkdir()
     with pytest.raises(ValueError, match="private /tmp"):
-        runner.local_sandbox(None, tmp_path / "run", tmp_path / "home", [Path(readable)])
+        runner.local_sandbox(None, tmp_path / "run", tmp_path / "export", [Path(readable)])
 
 
 def test_print_result_tolerates_non_list_blockers(tmp_path, capsys):
@@ -3051,7 +3066,7 @@ def test_real_local_sandbox_has_no_network_but_the_model_relay(host_tmp, monkeyp
                   "except OSError: print('other blocked')\n"
                   "else: sys.exit('reached a host port')\n"
                   "print(pathlib.Path(%r).read_text().strip().split()[-1])\n"
-                  "print(sorted(p.name for p in pathlib.Path(%r).iterdir()))\n"
+                  "print(pathlib.Path(%r).exists())\n"
                   "import os, subprocess\n"
                   "print(all(os.path.isabs(f) for f in os.environ['PATH'].split(os.pathsep)))\n"
                   "try: ok = subprocess.run(['ssh', '-V'], capture_output=True).returncode == 0\n"
@@ -3063,7 +3078,7 @@ def test_real_local_sandbox_has_no_network_but_the_model_relay(host_tmp, monkeyp
         for server in servers:
             server.shutdown()
     assert child.returncode == 0, child.stderr
-    assert child.stdout.splitlines() == ["model:ping", "other blocked", f"http://127.0.0.1:{runner.RELAY_PORT}/v1", "[]",
+    assert child.stdout.splitlines() == ["model:ping", "other blocked", f"http://127.0.0.1:{runner.RELAY_PORT}/v1", "False",
                                         "True", "ssh blocked"]
     assert "--unshare-net" in command
 
@@ -3078,15 +3093,6 @@ def test_verify_local_flags_transcript_only_tool_results(tmp_path):
 def test_model_relay_needs_an_http_ip_endpoint(endpoint):
     with pytest.raises(RuntimeError, match="IP address"):
         runner.model_relay(endpoint)
-
-
-def test_local_worker_refuses_a_checkout_under_a_private_root(monkeypatch, tmp_path):
-    monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: "/fake/bwrap")
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(runner, "git", lambda repo, *args: b"/run/user/1000/review-checkout\n")
-    (tmp_path / "run").mkdir()
-    with pytest.raises(ValueError, match="private /tmp"):
-        runner.local_sandbox(tmp_path / "worktree", tmp_path / "run", tmp_path / "repo")
 
 
 def test_local_configuration_names_a_non_ip_endpoint_before_probing(tmp_path, monkeypatch):
@@ -3127,12 +3133,12 @@ def test_real_local_sandbox_code_cannot_reach_a_visible_host_unix_socket(host_tm
     run = host_tmp / "run"
     run.mkdir()
     listener = socket.socket(socket.AF_UNIX)
-    listener.bind(str(export / "service.sock"))  # visible through the read-only binds
+    listener.bind(str(export / "sock"))  # visible through the read-only binds
     listener.listen(1)
     try:
         command = runner.local_sandbox(None, run, export)
         script = ("import socket, sys\n"
-                  "try:\n s = socket.socket(socket.AF_UNIX); s.connect('service.sock')\n"
+                  "try:\n s = socket.socket(socket.AF_UNIX); s.connect('sock')\n"
                   "except OSError as e: print('blocked', e.errno)\n"
                   "else: sys.exit('reached a host socket')\n"
                   "a, b = socket.socketpair(); a.sendall(b'x'); print(b.recv(1).decode())\n")
@@ -3143,44 +3149,66 @@ def test_real_local_sandbox_code_cannot_reach_a_visible_host_unix_socket(host_tm
     assert child.stdout.splitlines() == ["blocked 111", "x"]  # the host socket path is /dev/null inside
 
 
-def test_local_configuration_refuses_a_private_root_profile_input_before_probing(tmp_path, monkeypatch):
-    agent = tmp_path / ".omp/profiles/local/agent"
+@pytest.mark.parametrize("case", ["home", "ancestor", "cwd", "add-dir", "worker", "symlink"])
+def test_local_refuses_home_or_ancestor_before_creating_run(tmp_path, environment, case):
+    env, brief = environment
+    home = tmp_path / "homes" / "user"
+    home.mkdir(parents=True)
+    env["HOME"] = str(home)
+    export = tmp_path / "export"
+    export.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(home)
+    mode, selection = {
+        "home": (["ask", "--model", "local"], ["--repo", "~"]),
+        "ancestor": (["ask", "--model", "local"], ["--repo", home.parent]),
+        "cwd": (["ask", "--model", "local"], []),
+        "add-dir": (["ask", "--model", "local"], ["--repo", export, "--add-dir", home]),
+        "worker": (["local"], ["--repo", home]),
+        "symlink": (["ask", "--model", "local"], ["--repo", alias]),
+    }[case]
+    p = invoke(environment, *mode, *selection, "--brief", brief, cwd=home if case == "cwd" else None)
+    assert p.returncode == 1 and "contains or is HOME" in p.stderr, p.stdout + p.stderr
+    assert not Path(env["AGENT_RUN_HOME"]).exists()  # slot and run state are both absent
+    assert not Path(env["AGENT_RUN_WORKTREE_ROOT"]).exists()
+
+
+@pytest.mark.parametrize("name", [".cache/export", ".omp/profiles", ".omp/profiles/local/agent", ".omp/natives"])
+def test_local_refuses_overlay_overlap_before_creating_run(tmp_path, environment, name):
+    env, brief = environment
+    home = tmp_path / "home"
+    env["HOME"] = str(home)
+    private = home / name
+    private.mkdir(parents=True)
+    p = invoke(environment, "ask", "--model", "local", "--repo", private, "--brief", brief)
+    assert p.returncode == 1 and "overlaps the private Local path" in p.stderr, p.stdout + p.stderr
+    assert not Path(env["AGENT_RUN_HOME"]).exists()
+
+
+@pytest.mark.parametrize("target", ["/proc/self/status", "/tmp/agent-run-deleted-rules.md"])
+def test_local_sandbox_refuses_private_root_profile_links(tmp_path, monkeypatch, mocked_bwrap_probe, target):
+    home = tmp_path / "home"
+    agent = home / ".omp/profiles/local/agent"
     agent.mkdir(parents=True)
-    (agent / "models.yml").symlink_to("/tmp/agent-run-scratch-profile-models.yml")
-    Path("/tmp/agent-run-scratch-profile-models.yml").write_text("providers:\n  vllm:\n    baseUrl: http://127.0.0.1:9/v1\n")
-    monkeypatch.setattr(runner.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(runner.urllib.request, "build_opener", lambda *a: pytest.fail("probed"))
-    try:
-        with pytest.raises(RuntimeError, match="private /tmp"):
-            runner.local_configuration()
-    finally:
-        Path("/tmp/agent-run-scratch-profile-models.yml").unlink()
+    (agent / "RULES.md").symlink_to(target)
+    monkeypatch.setenv("HOME", str(home))
+    (tmp_path / "run").mkdir()
+    (tmp_path / "export").mkdir()
+    with pytest.raises(ValueError, match="local profile input .*private /tmp"):
+        runner.local_sandbox(None, tmp_path / "run", tmp_path / "export")
 
 
-def test_local_configuration_refuses_a_dangling_private_root_profile_link(tmp_path, monkeypatch):
-    agent = tmp_path / ".omp/profiles/local/agent"
-    agent.mkdir(parents=True)
-    (agent / "RULES.md").symlink_to("/tmp/agent-run-deleted-rules.md")
-    monkeypatch.setattr(runner.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(runner.urllib.request, "build_opener", lambda *a: pytest.fail("probed"))
-    with pytest.raises(RuntimeError, match="private /tmp"):
-        runner.local_configuration()
-
-
-def test_local_ask_refuses_an_add_dir_symlink_given_in_tmp(tmp_path, environment, monkeypatch, capsys):
+def test_local_ask_refuses_an_add_dir_given_under_a_private_root(tmp_path, environment, monkeypatch, capsys):
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     evidence = tmp_path / "evidence"
     evidence.mkdir()
-    link = Path("/tmp") / f"agent-run-evidence-link-{os.getpid()}-{tmp_path.name}"
-    link.symlink_to(evidence)
-    try:
-        assert runner.main(["ask", "--model", "local", "--repo", str(tmp_path), "--brief", str(brief),
-                            "--add-dir", str(link)]) != 0
-    finally:
-        link.unlink()
+    link = Path("/proc/self/root") / evidence.relative_to("/")
+    assert runner.main(["ask", "--model", "local", "--repo", str(evidence), "--brief", str(brief),
+                        "--add-dir", str(link)]) != 0
     assert "private /tmp" in capsys.readouterr().err
+    assert not Path(env["AGENT_RUN_HOME"]).exists()
 
 
 def test_local_ask_resolves_dotdot_after_symlinks(tmp_path, environment, monkeypatch, capsys):
@@ -3191,32 +3219,17 @@ def test_local_ask_resolves_dotdot_after_symlinks(tmp_path, environment, monkeyp
         pytest.skip("/var/run is not a link to /run here")
     assert runner.main(["ask", "--model", "local", "--repo", "/var/run/../tmp", "--brief", str(brief)]) != 0
     assert "contains '..'" in capsys.readouterr().err
-
-
-def test_reaches_private_root_follows_symlinked_prefixes(tmp_path):
-    if Path("/var/run").resolve() != Path("/run"):
-        pytest.skip("/var/run is not a link to /run here")
-    runtime = Path(f"/run/user/{os.getuid()}")
-    if not os.access(runtime, os.W_OK):
-        pytest.skip("no writable runtime directory")
-    link = runtime / f"agent-run-test-{os.getpid()}-{tmp_path.name}"
-    link.symlink_to(tmp_path)
-    try:
-        assert runner.reaches_private_root(Path("/var/run") / link.relative_to("/run"))
-        assert runner.reaches_private_root("/var/run/../tmp")
-        assert not runner.reaches_private_root(tmp_path)
-    finally:
-        link.unlink()
+    assert not Path(env["AGENT_RUN_HOME"]).exists()
 
 
 def test_host_unix_sockets_finds_paths_with_line_separators(tmp_path):
     folder = tmp_path / "odd name"
     folder.mkdir()
     listener = socket.socket(socket.AF_UNIX)
-    listener.bind(str(folder / "service.sock"))
+    listener.bind(str(folder / "sock"))
     listener.listen(1)
     try:
-        assert (folder / "service.sock").resolve() in runner.host_unix_sockets()
+        assert (folder / "sock").resolve() in runner.host_unix_sockets()
     finally:
         listener.close()
 
@@ -3225,7 +3238,7 @@ def test_host_unix_sockets_finds_paths_with_line_separators(tmp_path):
 def test_host_unix_sockets_keeps_unusual_path_bytes(tmp_path, name):
     folder = os.path.join(os.fsencode(tmp_path), name)
     os.mkdir(folder)
-    path = os.path.join(folder, b"service.sock")
+    path = os.path.join(folder, b"sock")
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(path)
     listener.listen(1)
@@ -3233,28 +3246,6 @@ def test_host_unix_sockets_keeps_unusual_path_bytes(tmp_path, name):
         assert Path(os.fsdecode(path)).resolve() in runner.host_unix_sockets()
     finally:
         listener.close()
-
-
-def test_reaches_private_root_follows_links_through_private_directories(tmp_path):
-    runtime = Path(f"/run/user/{os.getuid()}")
-    if not os.access(runtime, os.W_OK):
-        pytest.skip("no writable runtime directory")
-    real = tmp_path / "evidence-real"
-    real.mkdir()
-    middle = runtime / f"agent-run-chain-{os.getpid()}-{tmp_path.name}"
-    middle.symlink_to(real)
-    start = tmp_path / "evidence"
-    start.symlink_to(middle)
-    try:
-        assert runner.reaches_private_root(start)
-        assert not runner.reaches_private_root(real)
-    finally:
-        middle.unlink()
-
-
-def test_reaches_private_root_allows_passing_through_the_root(tmp_path):
-    assert not runner.reaches_private_root(Path("/var/../") / tmp_path.relative_to("/"))
-    assert runner.reaches_private_root("/")  # the final path itself would cover /tmp and /run
 
 
 def test_real_local_sandbox_shows_nothing_outside_its_inputs(host_tmp, monkeypatch):
@@ -3287,55 +3278,87 @@ def test_relay_target_refuses_an_ipv6_zone_id():
 
 
 def test_local_ask_inlines_a_brief_anywhere_and_never_binds_its_directory(tmp_path, environment, monkeypatch):
-    env, _ = environment
+    env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    brief = Path("/tmp") / f"agent-run-brief-{os.getpid()}-{tmp_path.name}.md"
-    brief.write_text("Review.\n")
+    via_proc = Path("/proc/self/root") / brief.relative_to("/")
     sandboxes = []
-    monkeypatch.setattr(runner, "local_configuration", lambda: "test-local")
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     monkeypatch.setattr(runner, "local_sandbox", lambda *args: sandboxes.append(args) or [])
     monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
     monkeypatch.setattr(runner, "execute", lambda *a, **k: (_ for _ in ()).throw(ValueError("inspected")))
     export = tmp_path / "export"
     export.mkdir()
-    try:
-        runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(brief)])
-    finally:
-        brief.unlink()
+    runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(via_proc)])
     assert sandboxes and sandboxes[0][3] == []
 
 
-def test_real_local_sandbox_symlinked_add_dir_and_home_repo(host_tmp, monkeypatch):
-    import shutil
-    if not shutil.which("bwrap"):
-        pytest.skip("bwrap unavailable")
-    home = host_tmp / "home"
-    (home / ".omp/profiles/local/agent").mkdir(parents=True)
-    (home / ".cache").mkdir()
-    (home / ".cache/host-cache.txt").write_text("host cache\n")
-    monkeypatch.setenv("HOME", str(home))
-    target = host_tmp / "release42"
-    target.mkdir()
-    (target / "report.md").write_text("report\n")
-    link = home / "latest-evidence"
-    link.symlink_to(target)
-    run = host_tmp / "run"
-    run.mkdir()
-    command = runner.local_sandbox(None, run, home, [link])
-    script = ("import os\n"
-              f"print(open({str(link / 'report.md')!r}).read().strip(), os.path.exists({str(home / '.cache/host-cache.txt')!r}))\n")
-    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
-    assert child.returncode == 0, child.stderr
-    assert child.stdout.split() == ["report", "False"]
-
-
-def test_local_worker_walks_its_repo_path_for_private_roots(repo, environment, capsys):
-    env, brief = environment
+def test_local_worker_resolves_its_repo_spelling(repo, environment):
+    # The worker's checkout is never mounted, so a spelling through /proc/self/root or '..' resolves.
     via_proc = Path("/proc/self/root") / repo.relative_to("/")
-    p = invoke(environment, "local", "--repo", via_proc, "--brief", brief)
-    assert p.returncode != 0 and "private /tmp" in p.stderr, p.stdout + p.stderr
-    assert not list(Path(env["AGENT_RUN_HOME"]).glob("*/meta.json"))
+    for given in (via_proc, repo / "sub" / ".."):
+        p = invoke(environment, "local", "--repo", given, "--brief", environment[1])
+        assert "private /tmp" not in p.stderr and "contains '..'" not in p.stderr, p.stdout + p.stderr
+
+
+def test_local_inputs_refuse_credential_stores(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    for name in (".claude", ".ssh", ".config/gh", ".omp/agent", ".codex-t3", "project"):
+        (home / name).mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    (home / ".gemini/antigravity-cli").mkdir(parents=True)
+    (home / ".local/state/council/run").mkdir(parents=True)
+    (home / "project/.git").mkdir(parents=True)
+    for name in (".claude", ".ssh", ".config/gh", ".omp/agent", ".codex-t3", ".gemini/antigravity-cli"):
+        with pytest.raises(ValueError, match="hidden directory under HOME"):
+            runner.local_input("local consult path", home / name)
+    for name in ("project", "project/.git", ".local/state/council/run"):
+        assert runner.local_input("local consult path", home / name)[1] == (home / name).resolve()
+    (home / ".local/state/gh").mkdir(parents=True)
+    for name in (".local/state", ".local/state/gh"):
+        with pytest.raises(ValueError, match="hidden directory under HOME"):
+            runner.local_input("local consult path", home / name)
+    # The resolved target decides: a link from outside into a credential store is refused ...
+    (tmp_path / "evidence").symlink_to(home / ".claude")
+    with pytest.raises(ValueError, match="hidden directory under HOME"):
+        runner.local_input("local consult path", tmp_path / "evidence")
+    # ... and a hidden spelling of an ordinary directory names the path to pass.
+    (home / ".local/share").mkdir(parents=True)
+    (home / ".local/share/chezmoi").symlink_to(home / "project")
+    with pytest.raises(ValueError, match=f"pass {home / 'project'}"):
+        runner.local_input("local consult path", home / ".local/share/chezmoi")
+
+
+def test_local_nested_inputs_under_one_alias_are_accepted(tmp_path, monkeypatch, mocked_bwrap_probe):
+    real = tmp_path / "srv" / "repos"
+    (real / "x" / "evidence").mkdir(parents=True)
+    link = tmp_path / "src"
+    link.symlink_to(real)
+    inputs = dict(runner.local_input("readable path", p) for p in (link / "x", link / "x" / "evidence"))
+    assert inputs[link / "x" / "evidence"] == real / "x" / "evidence"
+    # The mount plan aliases only the parent; the nested spelling reaches its tree through it.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(runner, "host_unix_sockets", lambda: set())
+    run = tmp_path / "run"
+    run.mkdir()
+    command = runner.local_sandbox(None, run, link / "x", [link / "x" / "evidence"])
+    links = [command[i + 1:i + 3] for i, arg in enumerate(command) if arg == "--symlink"]
+    assert [str(real / "x"), str(link / "x")] in links
+    assert not any(target == str(link / "x" / "evidence") for _, target in links)
+
+
+def test_local_runtime_containing_a_credential_store_is_refused(tmp_path, monkeypatch, mocked_bwrap_probe):
+    home = tmp_path / "home"
+    (home / ".local/share/keyrings").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(runner.sys, "base_prefix", str(home / ".local"))
+    monkeypatch.setattr(runner, "host_unix_sockets", lambda: set())
+    project = tmp_path / "project"
+    project.mkdir()
+    run = tmp_path / "run"
+    run.mkdir()
+    with pytest.raises(RuntimeError, match="credential store"):
+        runner.local_sandbox(None, run, project)
 
 
 def test_real_local_sandbox_symlinked_add_dir_outside_other_inputs(host_tmp, monkeypatch):
@@ -3369,12 +3392,12 @@ def test_real_local_sandbox_alias_goes_through_the_masked_mount(host_tmp, monkey
     home = host_tmp / "home"
     (home / ".omp/profiles/local/agent").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
-    target = host_tmp / "tree"
+    target = host_tmp / "t"
     (target / ".config").mkdir(parents=True)
     listener = socket.socket(socket.AF_UNIX)
-    listener.bind(str(target / ".config/service.sock"))
+    listener.bind(str(target / ".config/sock"))
     listener.listen(1)
-    alias = host_tmp / "alias-root" / "review"
+    alias = host_tmp / "a" / "r"
     alias.parent.mkdir()
     alias.symlink_to(target)
     export = host_tmp / "export"
@@ -3386,7 +3409,7 @@ def test_real_local_sandbox_alias_goes_through_the_masked_mount(host_tmp, monkey
         script = ("import os, socket\n"
                   f"print(os.path.islink({str(alias)!r}), os.path.realpath({str(alias)!r}))\n"
                   "s = socket.socket(socket.AF_UNIX)\n"
-                  f"try: s.connect({str(alias / '.config/service.sock')!r}); print('connected')\n"
+                  f"try: s.connect({str(alias / '.config/sock')!r}); print('connected')\n"
                   "except OSError: print('blocked')\n")
         child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     finally:
@@ -3395,7 +3418,7 @@ def test_real_local_sandbox_alias_goes_through_the_masked_mount(host_tmp, monkey
     assert child.stdout.split() == ["True", str(target), "blocked"]
 
 
-def test_local_worker_walks_the_worktree_root_as_given(repo, environment):
+def test_local_worker_refuses_a_worktree_root_given_under_a_private_root(repo, environment):
     env, brief = environment
     env["AGENT_RUN_WORKTREE_ROOT"] = "/proc/self/root" + str(Path(env["AGENT_RUN_WORKTREE_ROOT"]))
     p = invoke(environment, "local", "--repo", repo, "--brief", brief)
@@ -3411,7 +3434,7 @@ def test_local_refuses_run_state_under_a_private_root(repo, environment):
     assert not Path(env["AGENT_RUN_HOME"]).exists()
 
 
-def test_real_local_sandbox_nested_symlinked_inputs(host_tmp, monkeypatch):
+def test_real_local_consult_repo_through_a_symlinked_parent(host_tmp, monkeypatch):
     import shutil
     if not shutil.which("bwrap"):
         pytest.skip("bwrap unavailable")
@@ -3424,38 +3447,11 @@ def test_real_local_sandbox_nested_symlinked_inputs(host_tmp, monkeypatch):
     (home / "src").symlink_to(repos)
     run = host_tmp / "run"
     run.mkdir()
-    command = runner.local_sandbox(None, run, home / "src", [home / "src/project"])
+    command = runner.local_sandbox(None, run, home / "src/project")
     script = f"print(open({str(home / 'src/project/README.md')!r}).read().strip())\n"
     child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert child.returncode == 0, child.stderr
     assert child.stdout.strip() == "project"
-
-
-def test_real_local_worker_home_checkout_keeps_the_cache_private(host_tmp, monkeypatch):
-    import shutil
-    if not shutil.which("bwrap"):
-        pytest.skip("bwrap unavailable")
-    home = host_tmp / "home"
-    (home / ".omp/profiles/local/agent").mkdir(parents=True)
-    (home / ".cache").mkdir()
-    (home / ".cache/host-cache.txt").write_text("host cache\n")
-    git(home, "init", "-q")
-    git(home, "config", "user.email", "t@example.invalid")
-    git(home, "config", "user.name", "T")
-    (home / "keep.txt").write_text("x\n")
-    git(home, "add", "keep.txt")
-    git(home, "commit", "-qm", "x")
-    monkeypatch.setenv("HOME", str(home))
-    worktree = host_tmp / "worktrees" / "w"
-    worktree.parent.mkdir()
-    git(home, "worktree", "add", "-q", "--detach", str(worktree))
-    run = host_tmp / "run"
-    run.mkdir()
-    command = runner.local_sandbox(worktree, run, home)
-    script = f"import os\nprint(os.path.exists({str(home / '.cache/host-cache.txt')!r}))\n"
-    child = subprocess.run(command + [sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
-    assert child.returncode == 0, child.stderr
-    assert child.stdout.strip() == "False"
 
 
 def test_local_sandbox_refuses_a_runtime_under_a_private_root(tmp_path, monkeypatch):
@@ -3477,20 +3473,29 @@ def test_local_sandbox_refuses_a_runtime_under_a_private_root(tmp_path, monkeypa
         shutil.rmtree(folder)
 
 
-def test_local_sandbox_refuses_an_input_whose_link_chain_leaves_the_inputs(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: None if _[0] != "bwrap" else "/usr/bin/bwrap")
+def test_local_sandbox_refuses_an_alias_inside_another_input(tmp_path, monkeypatch, mocked_bwrap_probe):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     case = tmp_path / "case"
     (tmp_path / "srv-checkouts/project").mkdir(parents=True)
-    (tmp_path / "checkouts").symlink_to(tmp_path / "srv-checkouts")
     case.mkdir()
-    (case / "current").symlink_to(tmp_path / "checkouts/project")
+    target = tmp_path / "srv-checkouts/project"
+    (case / "current").symlink_to(target)
     (tmp_path / "run").mkdir()
-    with pytest.raises(ValueError, match="resolves through links outside the bound inputs"):
+    with pytest.raises(ValueError, match=rf"pass {re.escape(str(target))}"):
         runner.local_sandbox(None, tmp_path / "run", case / "current", [case])
 
 
-def test_real_local_sandbox_masks_only_sockets_it_shows_and_accepts_system_links(host_tmp, monkeypatch):
+def test_local_sandbox_refuses_a_system_alias(tmp_path, monkeypatch, mocked_bwrap_probe):
+    path = Path("/bin")
+    if path == path.resolve():
+        pytest.skip("/bin is a real directory")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "run").mkdir()
+    with pytest.raises(ValueError, match=rf"pass {re.escape(str(path.resolve()))}"):
+        runner.local_sandbox(None, tmp_path / "run", path)
+
+
+def test_real_local_sandbox_masks_only_sockets_it_shows(host_tmp, monkeypatch):
     import shutil
     if not shutil.which("bwrap"):
         pytest.skip("bwrap unavailable")
@@ -3500,15 +3505,15 @@ def test_real_local_sandbox_masks_only_sockets_it_shows_and_accepts_system_links
     other = host_tmp / "other"
     other.mkdir()
     listener = socket.socket(socket.AF_UNIX)
-    listener.bind(str(other / "service.sock"))
+    listener.bind(str(other / "sock"))
     listener.listen(1)
     run = host_tmp / "run"
     run.mkdir()
     try:
-        command = runner.local_sandbox(None, run, Path("/bin"))  # /bin is a system link to usr/bin
+        command = runner.local_sandbox(None, run, Path("/bin").resolve())
     finally:
         listener.close()
-    assert str(other / "service.sock") not in command
+    assert str(other / "sock") not in command
     child = subprocess.run(command + [sys.executable, "-c", "import os; print(os.path.isdir('/bin'))"],
                            capture_output=True, text=True, timeout=60)
     assert child.returncode == 0 and child.stdout.strip() == "True", child.stderr
@@ -3521,7 +3526,7 @@ def test_local_sandbox_refuses_an_input_inside_the_profile(tmp_path, monkeypatch
     monkeypatch.setenv("HOME", str(home))
     (tmp_path / "run").mkdir()
     (tmp_path / "export").mkdir()
-    with pytest.raises(ValueError, match="inside the Local profile"):
+    with pytest.raises(ValueError, match="overlaps the private Local path"):
         runner.local_sandbox(None, tmp_path / "run", tmp_path / "export", [home / ".omp/profiles/local/agent"])
 
 

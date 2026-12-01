@@ -222,7 +222,52 @@ def covers_private_root(path):
     return any(root.is_relative_to(path) or path.is_relative_to(root) for root in roots)
 
 
-LOCAL_ENDPOINT = []  # set by local_configuration() for the sandbox model relay
+LOCAL_PRIVATE_PATHS = (".cache", ".omp/profiles/local", ".omp/natives")
+# The ~/.local/state folders a Local input may come from (council runs and exports, model-eval, briefs).
+LOCAL_STATE_INPUTS = ("council", "model-eval", "briefs")
+# Credential stores under HOME that a Local runtime install must not contain.
+LOCAL_SECRET_PATHS = (".ssh", ".gnupg", ".claude", ".codex", ".codex-t3", ".codex-gui", ".omp/agent", ".config",
+                      ".aws", ".docker", ".kube", ".netrc", ".git-credentials", ".password-store",
+                      ".local/share/keyrings")
+
+
+def local_path(label, path, *, allow_private=False):
+    given = Path(str(path)).expanduser().absolute()
+    given = Path("/", *given.parts[1:])  # Linux treats a leading // as /
+    resolved = given.resolve()
+    if ".." in given.parts:
+        raise ValueError(f"{label} {given} contains '..', which may not resolve inside the sandbox; pass {resolved}")
+    if not allow_private and (covers_private_root(given) or covers_private_root(resolved)):
+        raise ValueError(f"{label} {given} is or reaches into the Local sandbox's private /tmp, /run, /proc or /dev")
+    return given, resolved
+
+
+def local_input(label, path):
+    given, resolved = local_path(label, path)
+    home = Path.home().resolve()
+    if home.is_relative_to(resolved):
+        raise ValueError(f"{label} {given} resolves to {resolved}, which contains or is HOME ({home}); pass a subdirectory")
+    for name in LOCAL_PRIVATE_PATHS:
+        private = home / name
+        if overlaps(resolved, private) or overlaps(resolved, private.resolve()):
+            raise ValueError(f"{label} {given} overlaps the private Local path {private}; pass a directory elsewhere")
+    # Hidden directories under HOME hold configuration and credentials (SSH, Claude, Codex,
+    # OMP, Antigravity, cloud CLIs, ~/.local/state/gh, ...). Allow-list instead of naming them:
+    # only council, model-eval and brief folders under ~/.local/state may be a Local input.
+    def hidden(spelling):
+        if not spelling.is_relative_to(home):
+            return False
+        parts = spelling.relative_to(home).parts
+        return parts[0].startswith(".") and not (parts[:2] == (".local", "state") and len(parts) > 2
+                                                 and parts[2] in LOCAL_STATE_INPUTS)
+    if hidden(resolved):
+        raise ValueError(f"{label} {given} is inside a hidden directory under HOME, which may hold credentials; "
+                         "only ~/.local/state/{" + ",".join(LOCAL_STATE_INPUTS) + "} is allowed there")
+    if hidden(given):
+        raise ValueError(f"{label} {given} is spelled through a hidden directory under HOME; pass {resolved}")
+    return given, resolved
+
+
 # Every OMP 18.16 capability provider. Disabled for Local launches so nothing in the
 # repository or home (custom tool modules, hooks, MCP or SSH host files) is discovered,
 # imported or started; the built-in read/grep/glob tools are not capabilities.
@@ -339,37 +384,6 @@ def model_relay(endpoint):
     return path
 
 
-def walk_path(path):
-    """Resolve path the way the kernel does, one component and one link hop at a time.
-    Returns (every path visited, the symlinks followed, the final path); None on a loop."""
-    pending = list(Path(path).expanduser().absolute().parts[1:])
-    current, visited, links = Path("/"), [], []
-    while pending:
-        part = pending.pop(0)
-        current = current.parent if part == ".." else current if part in {"", "."} else current / part
-        visited.append(current)
-        if current.is_symlink():
-            links.append(current)
-            if len(links) > 40:
-                return None
-            target = Path(os.readlink(current))
-            pending[:0] = list(target.parts[1:] if target.is_absolute() else target.parts)
-            current = Path("/") if target.is_absolute() else current.parent
-    return visited, links, current
-
-
-def reaches_private_root(path):
-    """True when resolving path visits a private root anywhere: itself, a prefix, or any
-    directory a symlink in the chain passes through (/var/run -> /run, links via /run/user)."""
-    walked = walk_path(path)
-    if walked is None:
-        return True  # a loop: refuse rather than guess
-    visited, _, final = walked
-    # Passing through "/" or "/home" is fine; entering a private root is not.
-    return any(p.is_relative_to(root) for p in visited for root in map(Path, ("/tmp", "/run", "/proc", "/dev"))) \
-        or covers_private_root(final)
-
-
 def host_unix_sockets():
     """Resolved paths of pathname Unix sockets bound in this network namespace, outside private roots."""
     found = set()
@@ -390,21 +404,13 @@ SYSTEM_DIRS = ("usr", "etc", "opt", "bin", "sbin", "lib", "lib32", "lib64", "lib
 RELAY_PORT = 8080  # unprivileged loopback port inside the sandbox's own network namespace
 
 
-def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
-    """Writable worker output and private profile overlays, never caller state.
-
-    worktree=None is the read-only consult: nothing but the run's child
-    directory and the private overlays is writable, and repo need not be Git.
-    readable directories (and a consult repo) are re-bound read-only after the
-    private /tmp and /run, and before the overlays so an ancestor cannot hide them.
-
-    OMP print mode writes SQLite/WAL files, custom-session-files, logs and
-    daemon metadata under its profile, and extracts native modules on first
-    use. Private overlays accommodate those writes without mutable host inputs.
-    """
+def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None):
+    """Mount worker output or read-only consult inputs, plus private OMP overlays."""
     # Only absolute PATH entries: a relative one would resolve against the director's cwd.
-    bwrap = shutil.which("bwrap", path=os.pathsep.join(
-        f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f)))
+    search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
+    # bwrap runs on the host before any isolation: only from system locations, never a PATH entry
+    # a reviewed checkout (or its virtualenv) could supply.
+    bwrap = shutil.which("bwrap", path="/usr/local/bin:/usr/bin:/bin")
     if not bwrap:
         raise RuntimeError("the nous model requires bwrap; refusing unsandboxed execution")
     # A minimal root: system directories, the OMP and Python installs, and (below) the
@@ -412,16 +418,28 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     # host socket, FIFO or file outside those trees can be reached. No host network either:
     # the only way out is the model relay below.
     command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net"]
-    for name in SYSTEM_DIRS:
-        path = Path("/") / name
+    shown = set()
+
+    def bind(label, source, target=None, *, flag="--ro-bind", allow_private=False):
+        given, resolved = local_path(label, source, allow_private=allow_private)
+        command.extend((flag, str(given), str(given if target is None else target)))
+        if target is None:
+            shown.add(resolved)
+
+    system = tuple(Path("/", name) for name in SYSTEM_DIRS)
+    system_binds = []
+    for path in system:
         if path.is_symlink():
             command += ["--symlink", os.readlink(path), str(path)]
         elif path.is_dir():
-            command += ["--ro-bind", str(path), str(path)]
+            bind("system directory", path)
+            system_binds.append(path.resolve())
     command += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--symlink", "../run", "/var/run"]
-    cache = (Path.home() / ".cache").resolve()
-    cache.mkdir(parents=True, exist_ok=True)  # the mount point must exist if an ancestor is bound read-only
-    search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
+    home = Path.home()
+    cache = (home / ".cache").resolve()
+    command += ["--tmpfs", str(cache)]
+    if cache != home / ".cache":  # a symlinked ~/.cache still reaches the private tmpfs
+        command += ["--symlink", str(cache), str(home / ".cache")]
     python = Path(os.path.realpath(sys.executable))  # the base interpreter, never a venv shim
     runtimes = {Path(sys.base_prefix).resolve(), python.parent}
     found = shutil.which("omp-local", path=search)
@@ -433,114 +451,73 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
                     None)
     if omp_home:
         runtimes.add(omp_home)
-    for path in runtimes:
-        if covers_private_root(path):
-            raise ValueError(f"runtime {path} is or reaches into the sandbox's private /tmp, /run, /proc or /dev")
-    runtime_binds = [arg for path in sorted(runtimes)
-                     if not any(path.is_relative_to(Path("/") / name) for name in ("usr", "etc", "opt"))
-                     for arg in ("--ro-bind", str(path), str(path))]
-    profile = Path.home() / ".omp" / "profiles" / "local"
-    overlays = []
-    for path in (profile, Path.home() / ".omp" / "natives"):
+    for path in sorted(runtimes):
+        home_dir = Path.home().resolve()
+        if home_dir.is_relative_to(path) or any(overlaps(path, home_dir / name) for name in LOCAL_SECRET_PATHS):
+            raise RuntimeError(f"Local runtime {path} contains HOME or a credential store under it; "
+                               "install OMP and Python elsewhere")
+        if any(path.is_relative_to(root) for root in system_binds):
+            local_path("runtime", path)
+        else:
+            bind("runtime", path)
+    # OMP writes database, session and native module state into private overlays.
+    profile = home / ".omp/profiles/local"
+    for overlay in (profile, home / ".omp/natives"):
+        _, path = local_path("local overlay source", overlay)
         path.mkdir(parents=True, exist_ok=True)
-        if covers_private_root(path.resolve()):
-            raise ValueError(f"local overlay source {path.resolve()} is or reaches into the sandbox's private "
-                             "/tmp, /run, /proc or /dev")
-        overlays.append(path.resolve())
-    # One mount plan for both lanes, in order. Any bind that contains the private cache or an
-    # overlay goes before them (so they stay private and writable); the rest go after.
-    plan = []
-    inputs = list(dict.fromkeys(Path(str(p)).expanduser().absolute() for p in
-                                ([*readable, repo] if worktree is None else readable)))
-    sources = [p.resolve() for p in inputs]
-    for given in inputs:
-        if ".." in given.parts:
-            raise ValueError(f"input {given} contains '..', which may not resolve inside the sandbox; pass "
-                             f"{given.resolve()}")
-    for path in dict.fromkeys(sources):
-        if any(path.is_relative_to(Path("/") / name) for name in ("usr", "etc", "opt")):
-            continue  # already shown read-only by the system root
-        if covers_private_root(path):
-            raise ValueError(f"readable path {path} is or reaches into the sandbox's private /tmp, /run, "
-                             "/proc or /dev; copy the evidence elsewhere (e.g. ~/.local/state)")
-        if any(path.is_relative_to(o) for o in overlays):
-            raise ValueError(f"readable path {path} is inside the Local profile, whose private overlay OMP writes; "
-                             "pass a copy")
-        plan.append(("--ro-bind", path, path))  # bound once, at its target
-    # A symlinked input name gets a symlink to its target where one can be placed (outside every
-    # bound input and every other input's name), so every access goes through the one masked
-    # mount. Elsewhere the original link chain must be visible inside: every link it follows
-    # must lie in a bound input or be another input's alias.
-    system = [Path("/") / name for name in SYSTEM_DIRS]  # present inside as on the host
-    placeable = [given for given, path in zip(inputs, sources) if given != path and ".." not in given.parts
-                 and not any(given.is_relative_to(o) for o in [*sources, *system])
-                 and not any(o != given and given.is_relative_to(o) for o in inputs)]
-    for given, path in zip(inputs, sources):
-        if given != path and given not in placeable:
-            walked = walk_path(given)
-            if walked is None or not all(any(link.is_relative_to(o) for o in [*sources, *system])
-                                         or link in placeable for link in walked[1]):
-                raise ValueError(f"input {given} resolves through links outside the bound inputs; pass {path}")
-    aliases = [("--symlink", str(given.resolve()), str(given)) for given in placeable]
-    # All paths are resolved: ~/src may be a symlink to /srv.
-    repo, run = Path(str(repo)).resolve(), Path(str(run)).resolve()
+        command += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
+        shown.add(path)
+    inputs = dict(local_input("readable path", p)
+                  for p in ([consult, *readable] if worktree is None else readable))
+    for path in sorted(set(inputs.values())):
+        if not any(path.is_relative_to(root) for root in system_binds):
+            bind("readable path", path)
+
+    _, run = local_path("local run", run)
     child = run / "child"
     child.mkdir(exist_ok=True)
+    bind("local run", run)
+    bind("local child directory", child, flag="--bind")
     if worktree is None:
-        plan += [("--ro-bind", run, run), ("--bind", child, child)]
-        worktree = repo
+        cwd = next(iter(inputs.values()))
     else:
-        worktree = Path(str(worktree)).resolve()
-        caller = Path(git(repo, "rev-parse", "--show-toplevel").decode().strip()).resolve()
-        for path in (caller, worktree, repo):
-            if covers_private_root(path):
-                raise ValueError(f"local worker path {path} is or reaches into the sandbox's private /tmp, /run, "
-                                 "/proc or /dev")
-        plan += [("--ro-bind", caller, caller), ("--bind", worktree, worktree),
-                 ("--ro-bind", run, run), ("--bind", child, child)]
-        # Protect both linked-worktree metadata and the common repository after
-        # writable mounts, including a --repo subdirectory under ~/.cache.
-        for tree in (repo, worktree):
-            for option in ("--git-common-dir", "--absolute-git-dir"):
-                path = Path(git(tree, "rev-parse", "--path-format=absolute", option).decode().strip()).resolve()
-                if covers_private_root(path):
-                    raise ValueError(f"local worker git directory {path} is or reaches into the sandbox's private "
-                                     "/tmp, /run, /proc or /dev")
-                plan.append(("--ro-bind", path, path))
-        plan.append(("--ro-bind", worktree / ".git", worktree / ".git"))
-    private = [*overlays, cache]
-    first = [step for step in plan if any(p.is_relative_to(step[2]) for p in private)]
-    command += [str(arg) for step in first for arg in step]
-    # A private, empty cache, then the runtimes (which may live under it), then the overlays.
-    command += ["--tmpfs", str(cache), *runtime_binds]
-    for path in overlays:
-        command += ["--overlay-src", str(path), "--tmp-overlay", str(path)]
-    command += [str(arg) for step in plan if step not in first for arg in step]
-    command += [arg for alias in aliases for arg in alias]
-    command += ["--chdir", str(worktree)]
+        _, cwd = local_path("local worktree", worktree)
+        bind("local worktree", cwd, flag="--bind")
+        # No git metadata: the worker cannot run processes, and the runner captures the patch on the host.
+        command += ["--ro-bind", "/dev/null", str(cwd / ".git")]
+    command += ["--chdir", str(cwd)]
     for name in LOCAL_PROFILE_INPUTS:
         path = profile / "agent" / name
         # Symlink targets can live under the writable cache. Pin them too;
         # replacing the symlink itself only changes the private overlay.
         if os.path.lexists(path):
-            path = path.resolve()
-            if covers_private_root(path):
-                raise ValueError(f"local profile input {path} is or reaches into the sandbox's private /tmp, /run, "
-                                 "/proc or /dev")
+            _, path = local_path("local profile input", path)
             if path.exists():
-                command += ["--ro-bind", str(path), str(path)]
+                bind("local profile input", path)
+    alias_roots = (*shown, *system, Path("/var/run"))
+    for given, path in inputs.items():
+        if given == path:
+            continue
+        # Nested under another input's spelling and resolving consistently: that input's alias covers it.
+        if any(given != other and given.is_relative_to(other) and inputs[other] / given.relative_to(other) == path
+               for other in inputs):
+            continue
+        if any(given.is_relative_to(other) for other in alias_roots) or any(
+                given != other and given.is_relative_to(other) for other in inputs):
+            raise ValueError(f"input {given} cannot be aliased inside another input or system directory; pass {path}")
+        command += ["--symlink", str(path), str(given)]
     if endpoint:
         # OMP reaches the model at 127.0.0.1:<port> inside; the profile files that name
         # the endpoint are replaced (in the sandbox only) with that loopback address.
         socket_path = model_relay(endpoint)
         loopback = urllib.parse.urlparse(endpoint)._replace(netloc=f"127.0.0.1:{RELAY_PORT}").geturl()
-        command += ["--ro-bind", str(socket_path), RELAY_INSIDE]
+        bind("model relay socket", socket_path, RELAY_INSIDE, allow_private=True)
         for name in ("models.yml", "config.yml"):
             path = profile / "agent" / name
             if path.is_file() and endpoint in (text := path.read_text()):
                 rewritten = run / f"profile-{name}"
                 atomic_bytes(rewritten, text.replace(endpoint, loopback).encode())
-                command += ["--ro-bind", str(rewritten), str(path.resolve())]
+                bind("rewritten profile", rewritten, path.resolve())
     # OMP starts SSH clients by PATH lookup for ssh:// reads. PATH inside keeps only
     # absolute entries, and every client found there is unexecutable, so no ControlPath
     # socket anywhere on the host can be reused.
@@ -548,20 +525,18 @@ def local_sandbox(worktree, run, repo, readable=(), endpoint=None):
     command += ["--setenv", "PATH", os.pathsep.join([*([str(omp_home)] if omp_home else []), *folders])]
     for client in sorted({(Path(f) / name).resolve() for f in folders for name in ("ssh", "scp", "sftp", "sshfs")
                           if (Path(f) / name).is_file()}):
-        command += ["--ro-bind", "/dev/null", str(client)]
+        bind("SSH client mask", "/dev/null", client, allow_private=True)
     # Every pathname Unix socket bound on the host (outside the private /tmp and /run) is
     # covered with /dev/null, so nothing in the sandbox can connect to a host service.
     # Abstract sockets belong to the network namespace, which is private.
     # Only sockets inside a tree the sandbox shows; masking others would recreate their paths.
-    shown = [*(step[2] for step in plan), *runtimes, *overlays, *(Path("/") / name for name in SYSTEM_DIRS)]
     for socket_path in sorted(host_unix_sockets()):
         if any(socket_path.is_relative_to(tree) for tree in shown):
-            command += ["--ro-bind", "/dev/null", str(socket_path)]
-    # SSH keys, config and control sockets stay invisible (mounted last, so no readable
-    # bind can re-expose them): an ssh:// read helper finds nothing to authenticate with.
-    ssh = (Path.home() / ".ssh").resolve()
-    if ssh.is_dir():
-        command += ["--tmpfs", str(ssh)]
+            bind("host socket mask", "/dev/null", socket_path, allow_private=True)
+    # The root bwrap builds is a writable tmpfs: make it read-only so a write outside the
+    # mounts fails instead of vanishing. /tmp, /run and ~/.cache stay writable private scratch
+    # (discarded at exit); only the worktree and run/child persist.
+    command += ["--remount-ro", "/"]
     if endpoint:
         command += [str(python), "-I", "-c", LAUNCHER, str(RELAY_PORT), RELAY_INSIDE]
     probe = subprocess.run(command + ["true"], env=child_env(), capture_output=True, text=True, cwd="/")
@@ -1700,10 +1675,6 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
 def local_configuration():
     """Read just vLLM's scalar settings without a YAML dependency."""
     folder = Path.home() / ".omp/profiles/local/agent"
-    for name in LOCAL_PROFILE_INPUTS:  # before any probe (dangling links too); local_sandbox checks again
-        if os.path.lexists(folder / name) and covers_private_root((folder / name).resolve()):
-            raise RuntimeError(f"local profile input {(folder / name).resolve()} is or reaches into the sandbox's "
-                               "private /tmp, /run, /proc or /dev")
     endpoint = model = None
     for name in ("models.yml", "config.yml"):
         path = folder / name
@@ -1744,8 +1715,7 @@ def local_configuration():
             raise RuntimeError("configured model not served")
     except Exception as exc:
         raise RuntimeError(f"local vLLM endpoint is not answering: {exc}") from exc
-    LOCAL_ENDPOINT[:] = [endpoint]
-    return model
+    return model, endpoint
 
 
 def print_result(run, meta, result, as_json=False):
@@ -1797,45 +1767,28 @@ def audit_candidate(repo, given, packet):
 
 
 def prepare(args, root):
-    repo = Path(args.repo or os.getcwd()).expanduser().resolve()
+    repo_given = args.repo or os.getcwd()
+    repo = Path(repo_given).expanduser().resolve()
     if args.lane == "audit":  # fail before queueing for a slot
         args.candidate = audit_candidate(repo, args.candidate, Path(args.packet).expanduser().read_bytes())
-    args.worktree_root = Path(os.environ.get("AGENT_RUN_WORKTREE_ROOT", "~/src/worktrees/agent")).expanduser().resolve()
+    worktree_root = os.environ.get("AGENT_RUN_WORKTREE_ROOT", "~/src/worktrees/agent")
+    local = args.lane == "local" or getattr(args, "model", None) == "local"
+    args.worktree_root = Path(worktree_root).expanduser().resolve()
     refuse_writable_state(root, args.worktree_root, args.run_id)
+    if local:
+        # A worker's checkout is never mounted (only its worktree and git dirs), so its spelling can be resolved.
+        _, repo = (local_input("local worker repo", Path(repo_given).expanduser().resolve()) if args.lane == "local"
+                   else local_input("local consult path", repo_given))
+        for path in getattr(args, "add_dir", []):
+            local_input("local consult path", path)
+        local_path("AGENT_RUN_HOME", os.environ.get("AGENT_RUN_HOME", "~/.local/state/agent-runs"))
+    if args.lane == "local":
+        local_path("AGENT_RUN_WORKTREE_ROOT", worktree_root)
     if args.lane in {"sol", "local"}:
         refuse_temporary_repo(repo)
         args.worker_path = refuse_overlapping_layout(repo, root, args.worktree_root, args.run_id)
-    if args.lane == "local" or (args.lane == "ask" and getattr(args, "model", None) == "local"):
-        state_given = os.environ.get("AGENT_RUN_HOME", "~/.local/state/agent-runs")
-        if reaches_private_root(state_given) or covers_private_root(root):
-            raise ValueError(f"agent-run state {state_given} is or reaches into the Local sandbox's private /tmp, "
-                             "/run, /proc or /dev; set AGENT_RUN_HOME elsewhere")
-    if args.lane == "ask" and getattr(args, "model", None) == "local":  # before a slot or run directory
-        # The seat reads by the given names: walking each, through every link hop, must never
-        # enter a private root. The brief is inlined; nothing beside it is bound.
-        for path in (args.repo or os.getcwd(), *getattr(args, "add_dir", [])):
-            if ".." in Path(path).parts:
-                raise ValueError(f"local consult path {path} contains '..', which may not resolve inside the "
-                                 "sandbox; pass the real path")
-            if reaches_private_root(path):
-                raise ValueError(f"local consult path {path} is or reaches into the sandbox's private /tmp, /run, "
-                                 "/proc or /dev; keep the repo and evidence elsewhere (e.g. ~/.local/state)")
-    if args.lane == "local":  # before any worktree exists; local_sandbox checks the same binds again
-        root_given = os.environ.get("AGENT_RUN_WORKTREE_ROOT", "~/src/worktrees/agent")
-        if reaches_private_root(root_given):
-            raise ValueError(f"local worktree root {root_given} is or reaches into the sandbox's private /tmp, /run, "
-                             "/proc or /dev; set AGENT_RUN_WORKTREE_ROOT elsewhere")
-        if reaches_private_root(args.repo or os.getcwd()):
-            raise ValueError(f"local worker repo {args.repo or os.getcwd()} is or reaches into the sandbox's private "
-                             "/tmp, /run, /proc or /dev")
-        for option in ("--show-toplevel", "--git-common-dir", "--absolute-git-dir"):
-            path = Path(git(repo, "rev-parse", "--path-format=absolute", option).decode().strip()).resolve()
-            if covers_private_root(path):
-                raise ValueError(f"local worker path {path} is or reaches into the sandbox's private /tmp, /run, "
-                                 "/proc or /dev")
-        if covers_private_root(args.worker_path):
-            raise ValueError(f"local worktree {args.worker_path} is or reaches into the sandbox's private /tmp, "
-                             "/run, /proc or /dev; set AGENT_RUN_WORKTREE_ROOT elsewhere")
+    if args.lane == "local":
+        local_path("local worktree", args.worker_path)
 
 
 def launch(args):
@@ -1975,7 +1928,7 @@ def launch_locked(args, root, slot, runs):
         prompt += "\nOutput schema:\n" + json.dumps(schema) + "\n"
         atomic_bytes(run / "prompt.md", prompt.encode())
         if omp:
-            meta["model"] = local_configuration()
+            meta["model"], endpoint = local_configuration()
             # Explicitly pin all auxiliary roles, disable external discovery and URL
             # reads, and expose only basic coding tools. No fallback, hooks or cloud selector.
             overlay = run / "local.yml"
@@ -1995,10 +1948,11 @@ def launch_locked(args, root, slot, runs):
                        "--tools", ",".join(LOCAL_ASK_TOOLS if lane == "ask" else LOCAL_TOOLS),
                        "--session-dir", str(child / "sessions"), "--max-time", str(args.timeout),
                        "@" + str(run / "prompt.md")]
-            readable = [] if lane == "local" else [*getattr(args, "add_dir", [])]
-            consult = Path(getattr(args, "repo", None) or os.getcwd()).expanduser().absolute()  # as given
-            command = local_sandbox(cwd if lane == "local" else None, run, repo if lane == "local" else consult,
-                                    [Path(d).expanduser() for d in readable], *LOCAL_ENDPOINT) + command
+            if lane == "local":
+                command = local_sandbox(cwd, run, endpoint=endpoint) + command
+            else:
+                consult = Path(args.repo or os.getcwd()).expanduser().absolute()
+                command = local_sandbox(None, run, consult, [Path(d).expanduser() for d in args.add_dir], endpoint) + command
             meta["sandbox_probe_ok"] = True
             meta["profile_snapshot_before"] = profile_snapshot()
         elif harness == "claude":

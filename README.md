@@ -69,9 +69,13 @@ Codex's `rollout`, Claude's `transcript`, or local
 `omp-session-worker-writable` evidence: local model/effort evidence is not an
 independent attestation. Local Qwen workers have only read, edit, write, grep
 and glob tools; the director runs acceptance checks. They run under `bwrap`
-(the runner attests it) with the caller repo, Git metadata and OMP launch
-inputs read-only, private IPC and masked `/run` and `/var/run` (only a regular
-resolver configuration file is restored for DNS). Codex Sol
+(the runner attests it) on a minimal root: system directories, the OMP and
+Python installs, the detached worktree (writable, without Git metadata) and the OMP
+launch inputs (read-only), and no host network except a relay to the model.
+The caller's checkout is not visible, so anything a worker needs must be
+committed or in the brief. `/tmp`, `/run` and `~/.cache` are private scratch
+discarded at exit. Local inputs may not be HOME, an ancestor of it, or inside a
+hidden directory directly under it other than `~/.local/state/{council,model-eval,briefs}`. Codex Sol
 workers exclude implicit `/tmp` and `$TMPDIR` writes; their only writable
 roots are the worktree and `RUN/child/tmp`, also their `TMPDIR`, `TMP` and
 `TEMP`; other lanes retain their temporary-directory environment, with local

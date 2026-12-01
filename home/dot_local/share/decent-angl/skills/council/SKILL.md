@@ -61,7 +61,7 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   5-hour limit; Neon uses the `agy gemini` pool in `agent-quota` output and is
   skipped when its 7d or 5h figure is over 90%; Local has no quota). Also skip a seat whose run ends other than
   `ok`, times out, or reports a verification issue (another model served).
-  Report each skip and never substitute; a skip other than Local's leaves the
+  Report each skip, with the pool's reset time from `agent-quota --json`, and never substitute; a skip other than Local's leaves the
   council incomplete.
   `claude no-snapshot` means the Claude pool is unknown: say so rather than
   treating it as measured; `agy unknown` likewise means Neon's pool is unknown

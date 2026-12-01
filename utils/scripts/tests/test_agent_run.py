@@ -635,6 +635,37 @@ def test_quota_missing_stale_and_reset(tmp_path):
     assert snapshot["seven_day"] == 12 and snapshot["stale"] is True
 
 
+def test_quota_reset_times_and_threshold_rounding(tmp_path, monkeypatch, capsys):
+    now = 2_000_000_000
+    assert quota.used(90.04) == 90.1 and quota.used(90) == 90 and quota.used(46) == 46
+    assert quota.used(100 - 0.993 * 100) == 0.7
+    assert quota.iso(now) == "2033-05-18T03:33:20Z" and quota.iso("2026-12-08T10:00:41Z") == "2026-12-08T10:00:41Z"
+    for bad in (10**400, float("inf"), float("nan"), True, "r1", None):
+        assert quota.iso(bad) is None and quota.timestamp(bad) is None
+    (tmp_path / "claude.json").write_text(json.dumps({"captured_at": now - 1, "rate_limits": {
+        "seven_day": {"used_percentage": 96, "resets_at": 10**400}}}))
+    snapshot = quota.claude_snapshot(tmp_path, now)
+    assert snapshot["seven_day"] == 96 and snapshot["seven_day_resets_at"] is None
+    sessions = tmp_path / "sessions/2026/11/07"
+    sessions.mkdir(parents=True)
+    (sessions / "rollout-a.jsonl").write_text(json.dumps({"type": "event_msg", "timestamp": now - 5, "payload": {
+        "type": "token_count", "rate_limits": {"secondary": {"window_minutes": 10080, "used_percent": 12,
+                                                             "resets_at": now + 3600}}}}) + "\n")
+    snapshot = quota.codex_snapshot(tmp_path, now)
+    assert snapshot["seven_day_resets_at"] == quota.iso(now + 3600) and snapshot["stale"] is False
+    # The clock is read after the slow agy lookup: a reset passing during it marks the receipt stale.
+    (tmp_path / "claude.json").write_text(json.dumps({"captured_at": now - 1, "rate_limits": {
+        "seven_day": {"used_percentage": 96, "resets_at": now + 1}}}))
+    clock = [now]
+    monkeypatch.setattr(quota.time, "time", lambda: clock[0])
+    monkeypatch.setattr(quota, "agy_snapshot", lambda: clock.__setitem__(0, now + 2) or {})
+    monkeypatch.setenv("AGENT_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "none"))
+    monkeypatch.delenv("AGENT_LOCAL_ONLY", raising=False)
+    assert quota.main([]) == 0
+    assert capsys.readouterr().out.startswith("claude 7d 96% stale |")
+
+
 def test_quota_scans_at_most_twenty_newest_files(tmp_path):
     sessions = tmp_path / "sessions/2026/11/07"
     sessions.mkdir(parents=True)

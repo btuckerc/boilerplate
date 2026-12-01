@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import heapq
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -16,16 +17,28 @@ AGY_BUCKETS = {"gemini-weekly": "seven_day", "gemini-5h": "five_hour"}  # counci
 
 def timestamp(value):
     try:
-        if isinstance(value, (int, float)):
-            return float(value)
-        return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except (ValueError, TypeError, AttributeError):
+        if isinstance(value, bool):
+            return None
+        seconds = (float(value) if isinstance(value, (int, float)) else
+                   dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+        return seconds if math.isfinite(seconds) else None
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def iso(value):
+    """UTC ISO 8601 for a Unix-seconds or ISO reset time; None when absent or unrepresentable."""
+    seconds = timestamp(value)
+    try:
+        return dt.datetime.fromtimestamp(seconds, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
 def used(value):
+    """Percent used, rounded up to 0.1 so a figure over a threshold never displays at or under it."""
     if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 100:
-        return round(value, 1)
+        return math.ceil(round(value * 10, 6)) / 10
     return None
 
 
@@ -37,13 +50,14 @@ def stale(captured_at, resets_at=None, now=None):
 
 
 def claude_snapshot(home, now):
-    out = {"seven_day": None, "stale": False, "captured_at": None}
+    out = {"seven_day": None, "seven_day_resets_at": None, "stale": False, "captured_at": None}
     try:
         data = json.loads((Path(home) / "claude.json").read_text())
         out["captured_at"] = data.get("captured_at")
         window = (data.get("rate_limits") or {}).get("seven_day") or {}
         out["seven_day"] = used(window.get("used_percentage"))
         if out["seven_day"] is not None:
+            out["seven_day_resets_at"] = iso(window.get("resets_at"))
             out["stale"] = stale(out["captured_at"], window.get("resets_at"), now)
     except (OSError, ValueError, TypeError, AttributeError):
         pass
@@ -51,7 +65,7 @@ def claude_snapshot(home, now):
 
 
 def codex_snapshot(home, now):
-    out = {"seven_day": None, "stale": False, "captured_at": None}
+    out = {"seven_day": None, "seven_day_resets_at": None, "stale": False, "captured_at": None}
     sessions = Path(home) / "sessions"
     # Retain at most twenty candidates in memory and read at most twenty files.
     def candidates():
@@ -85,7 +99,8 @@ def codex_snapshot(home, now):
             continue
     if best:
         captured, weekly = best
-        out.update(seven_day=used(weekly["used_percent"]), captured_at=captured,
+        out.update(seven_day=used(weekly["used_percent"]), seven_day_resets_at=iso(weekly.get("resets_at")),
+                   captured_at=captured,
                    stale=stale(captured, weekly.get("resets_at"), now))
     return out
 
@@ -107,7 +122,7 @@ def agy_snapshot(timeout=30):
                 fraction = bucket.get("remaining_fraction")
                 if (window and isinstance(fraction, (int, float)) and not isinstance(fraction, bool)
                         and 0 <= fraction <= 1):
-                    out[window] = round(100 - fraction * 100, 1)
+                    out[window] = used(100 - fraction * 100)
                     out[window + "_resets_at"] = bucket.get("reset_time")
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return {}
@@ -122,11 +137,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    now = time.time()
     quota_home = Path(os.environ.get("AGENT_QUOTA_HOME", "~/.local/state/agent-quota")).expanduser()
     codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
-    data = {"claude": claude_snapshot(quota_home, now), "codex": codex_snapshot(codex_home, now),
-            "agy": None if os.environ.get("AGENT_LOCAL_ONLY") == "1" else agy_snapshot()}
+    agy = None if os.environ.get("AGENT_LOCAL_ONLY") == "1" else agy_snapshot()
+    now = time.time()  # after the slow agy lookup, so a reset passing meanwhile still reads stale
+    data = {"claude": claude_snapshot(quota_home, now), "codex": codex_snapshot(codex_home, now), "agy": agy}
     if data["agy"]:
         data["agy"] = {"gemini": data["agy"]}
     if args.json:

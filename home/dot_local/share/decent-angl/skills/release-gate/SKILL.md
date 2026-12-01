@@ -14,9 +14,10 @@ neither audits nor tests grant commit or publish authority.
 
 - The repo's `mise run check` passes on the exact candidate.
 - One focused review of the concrete risk: a council round if Tucker asked for
-  one, otherwise one `agent-run ask --model sol` on a clean checkout of the
-  candidate (`git worktree add --detach DIR COMMIT`), briefed with
-  `agent-discover brief` and a contract opening with one `Threat-Model:` line
+  one, otherwise one `agent-run ask --model sol --repo DIR --schema FILE` on a
+  clean checkout of the candidate (`git worktree add --detach DIR COMMIT`), the
+  schema from `agent-discover schema`, briefed with `agent-discover brief` and a
+  contract opening with one `Threat-Model:` line
   (who is untrusted and which inputs they control; Tucker, the director and
   their arguments, config, paths and environment are trusted).
 - Fix every verified blocker and major in one batch with the smallest change,

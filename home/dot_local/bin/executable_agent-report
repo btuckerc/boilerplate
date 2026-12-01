@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import re
+import statistics
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -111,7 +112,7 @@ def read_receipt(run):
             raise ValueError("invalid audit result")
         verdict = result["verdict"] if result["accepted"] else "UNVERIFIED"
     extra = {"pool": meta.get("pool"), "queued": meta.get("queued_seconds"),
-             "check": (meta.get("accept") or {}).get("check") if isinstance(meta.get("accept"), dict) else None}
+             "check": meta["accept"].get("check") if isinstance(meta.get("accept"), dict) and meta["accept"].get("applied") else None}
     return repo, lane, ended, (ended - started).total_seconds() / 3600, verdict, extra
 
 
@@ -133,7 +134,7 @@ def report(root, home, days, now, tooling):
     skipped = 0
     unfinished = {"running": 0, "abandoned": 0}
     work = {"workers": 0.0, "review": 0.0}
-    queues, accepts = {}, {"pass": 0, "fail": 0, "none": 0, "skipped": 0}
+    queues, accepts = {}, {"pass": 0, "fail": 0, "timeout": 0, "none": 0, "error": 0, "skipped": 0}
     for run in receipts(root):
         try:
             if not run.is_dir() or run.name.startswith("."):  # .slots and other runner bookkeeping
@@ -171,7 +172,7 @@ def report(root, home, days, now, tooling):
     return {"days": days, "projects": dict(sorted(projects.items())), "totals": totals,
             "skipped_receipts": skipped, "running": unfinished["running"],
             "abandoned": unfinished["abandoned"], "hours_by_kind": work,
-            "queue_seconds": {pool: {"runs": len(v), "median": sorted(v)[len(v) // 2], "max": max(v)}
+            "queue_seconds": {pool: {"runs": len(v), "median": statistics.median(v), "max": max(v)}
                               for pool, v in sorted(queues.items())},
             "accept_checks": accepts, "tooling_vs_product": split}
 
@@ -194,8 +195,7 @@ def print_markdown(data):
     print(f"\nBuilding (sol, local workers): {work['workers']:.2f} h; reviewing (asks, audits): "
           f"{work['review']:.2f} h.")
     checks = data["accept_checks"]
-    print(f"\nAccepted worker patches: check pass {checks['pass']}, fail {checks['fail']}, none {checks['none']}, "
-          f"skipped {checks['skipped']}.")
+    print("\nAccepted worker patches: check " + ", ".join(f"{k} {v}" for k, v in checks.items()) + ".")
     if data["queue_seconds"]:
         print("Slot wait by pool (median/max s): " + "; ".join(
             f"{pool} {q['median']:.0f}/{q['max']:.0f} ({q['runs']} runs)" for pool, q in data["queue_seconds"].items()))

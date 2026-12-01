@@ -1,0 +1,3 @@
+[tasks.check]
+description = "Acceptance check: the boilerplate test suite"
+run = "python3 -m pytest -q utils/scripts"

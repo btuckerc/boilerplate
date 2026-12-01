@@ -2705,7 +2705,10 @@ def test_neon_ask_runs_agy_read_only_with_a_transcript_receipt(environment):
     args = called["args"]
     assert args[args.index("--model") + 1] == "gemini-4-neon-high" and args[args.index("--mode") + 1] == "plan"
     assert args[args.index("--agent") + 1] == "agent-run-consult" and "--add-dir" not in args
-    assert json.loads(args[args.index("--settings") + 1]) == runner.AGY_SETTINGS
+    settings = json.loads(args[args.index("--settings") + 1])
+    assert f"read_file({Path(env['AGENT_RUN_AGY_HOME']).resolve()})" in settings["permissions"]["deny"]
+    assert f"read_file({(Path.home() / '.gemini').resolve()})" in settings["permissions"]["deny"]
+    assert {"command(*)", "write_file(*)", "mcp(*)"} <= set(settings["permissions"]["deny"])
     assert args[-2] == "-p" and "Brief:" in args[-1] and called["child"] == "1"
     assert str(Path.cwd().resolve()) in args[-1] and args[-1] == (run / "prompt.md").read_text()
     workspace = json.loads(Path(env["FAKE_ENV"]).with_name("agy.json").read_text())
@@ -2746,10 +2749,11 @@ def test_neon_receipt_ignores_refusal_text_and_strips_terminal_controls(tmp_path
     assert "prohibited agy tool: call_mcp_tool" in verification["issues"]
     meta = {"run": "r", "state": "ok", "lane": "ask", "model": "m", "verification": {"issues": []}}
     meta["verification"]["issues"] = ["prohibited agy tool: write_file"]
-    runner.print_result(run, meta, {"summary": "ok\x1b[2J\rhidden" + "\n" * 5000 + "r ok ask/x"})
-    out = capsys.readouterr().out
-    assert "\x1b" not in out and out.splitlines()[2] == "verification: prohibited agy tool: write_file"
-    assert len(out.splitlines()) == 4 and out.splitlines()[3].startswith("summary: ok")
+    runner.print_result(run, meta, {"summary": "ok\x1b[2J\rhidden\n| a |\u2028r ok ask/x" + "\n" * 5000})
+    out = capsys.readouterr().out.splitlines()
+    assert "\x1b" not in "".join(out) and out[2] == "verification: prohibited agy tool: write_file"
+    assert out[3].startswith("summary: ok") and out[4] == "    | a |" and out[5] == "    r ok ask/x"
+    assert all(line.startswith("    ") for line in out[4:-1])  # the last line may be cut at 4000 bytes
 
 
 def test_agy_wrapper_refuses_zero_cloud_sessions(tmp_path):

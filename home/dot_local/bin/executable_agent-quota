@@ -135,7 +135,7 @@ def main(argv=None):
         claude = ("claude no-snapshot" if c["seven_day"] is None else
                   f"claude 7d {display(c['seven_day'])}"
                   f"{' stale' if c['stale'] else ''}")
-        pools = {"gemini": {}, **(data["agy"] or {})}  # Neon's pool is always shown, unknown when absent
+        pools = {"gemini": {}, "claude": {}, **(data["agy"] or {})}  # both pools always shown, unknown when absent
         agy = ("" if data["agy"] is None else " | agy unknown" if not data["agy"] else
                "".join(f" | agy {label} 7d {display(pool.get('seven_day'))} 5h {display(pool.get('five_hour'))}"
                        for label, pool in pools.items()))

@@ -112,8 +112,9 @@ AGY_AGENT = ("---\nname: agent-run-consult\ndescription: Read-only agent-run con
              "subagent: false\nhidden: true\ninheritMcp: false\nexcludeDefaultComponents: true\n"
              f"tools: [{', '.join(AGY_TOOLS)}]\n---\n# agent-run consult\n"
              "Read files and answer in the requested structured output; never change anything.\n")
-AGY_SETTINGS = {"permissions": {"allow": [], "deny": ["command(*)", "write_file(*)", "mcp(*)"]},
-                "toolPermission": "always-proceed", "allowNonWorkspaceAccess": True}
+# read_file is otherwise unconfined, so agy's own folders (its OAuth token among them) are denied by path:
+# agy resolves .., symlinks and /proc/self/root before matching, and a folder rule covers its contents.
+AGY_DENY = ["command(*)", "write_file(*)", "mcp(*)"]
 AGY_SPAWN_TOOLS = {"invoke_subagent", "manage_subagents", "send_message", "schedule"}
 MAX_AGY_PROMPT = 120 * 1024  # agy takes the prompt only as an argument; Linux caps one at 128 KiB
 DISABLE_FLAGS = ["--disable", "hooks", "--disable", "multi_agent", "--disable", "plugins",
@@ -1350,6 +1351,12 @@ def agy_home():
     return Path(os.environ.get("AGENT_RUN_AGY_HOME", "~/.gemini/antigravity-cli")).expanduser()
 
 
+def agy_settings():
+    private = dict.fromkeys(str(p.resolve()) for p in (Path.home() / ".gemini", agy_home()))
+    return {"permissions": {"allow": [], "deny": AGY_DENY + [f"read_file({p})" for p in private]},
+            "toolPermission": "always-proceed", "allowNonWorkspaceAccess": True}
+
+
 def verify_agy(run, meta):
     """agy's print result plus its own conversation transcript, which no allowed tool can write.
 
@@ -1825,8 +1832,9 @@ def print_result(run, meta, result, as_json=False):
     if as_json:
         print(json.dumps({"meta": meta, "result": result}, separators=(",", ":")))
         return
-    def worker(value):  # one labelled line with no control characters: worker text cannot forge receipt lines
-        return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value))
+    def worker(value):  # worker text never drives the terminal, and its continuation lines are indented
+        lines = re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x84\x86-\x9f]", " ", str(value))
+        return "\n    ".join(re.split(r"[\n\x85\u2028\u2029]", lines))
     lines = [f"{meta['run']} {meta['state']} {meta['lane']}/{meta['model']}", f"result: {run / 'result.json'}"]
     if meta.get("worktree"):
         lines.append(f"patch: {run / 'result.patch'}")
@@ -2092,7 +2100,7 @@ def launch_locked(args, root, slot, runs):
                 folder.mkdir()
             atomic_bytes(cwd / ".agents" / "agents" / "agent-run-consult.md", AGY_AGENT.encode())
             command = ["agy", "--agent", "agent-run-consult", "--model", model, "--mode", "plan",
-                       "--settings", json.dumps(AGY_SETTINGS), "--output-format", "json",
+                       "--settings", json.dumps(agy_settings()), "--output-format", "json",
                        "--json-schema", json.dumps(schema), "-p", prompt]
         else:
             command = ["codex", "exec", "--ignore-user-config", "--ignore-rules"]

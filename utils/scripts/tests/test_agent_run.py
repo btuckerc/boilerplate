@@ -2791,6 +2791,43 @@ def test_neon_refuses_evidence_in_agy_folders(environment):
     assert "agy's own folders" in meta["error"]
 
 
+def test_agy_folder_refusal_matches_identity_and_never_echoes_targets(tmp_path, monkeypatch):
+    private = tmp_path / "agy"
+    (private / "sub").mkdir(parents=True)
+    monkeypatch.setenv("AGENT_RUN_AGY_HOME", str(private))
+    alias = tmp_path / "alias"
+    alias.symlink_to(private / "sub")
+    target = private / "sub" / "evil\x1b[2J\nname"
+    (tmp_path / "brief").symlink_to(target)
+    with pytest.raises(ValueError) as error:
+        runner.refuse_agy_private(tmp_path / "brief")
+    assert "\x1b" not in str(error.value) and "evil" not in str(error.value)
+    monkeypatch.setattr(runner, "agy_private", lambda: [alias])  # another spelling of the same folder
+    with pytest.raises(ValueError):
+        runner.refuse_agy_private(private / "sub" / "token")
+    assert runner.refuse_agy_private(tmp_path) == tmp_path.resolve()
+
+
+def test_audit_packet_into_agy_folders_is_refused_before_reading(environment, repo, monkeypatch):
+    env, _ = environment
+    token = Path(env["AGENT_RUN_AGY_HOME"]) / "token"
+    token.parent.mkdir(parents=True)
+    token.write_text("synthetic-secret")
+    packet = repo.parent / "packet.md"
+    packet.symlink_to(token)
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo)
+    assert p.returncode != 0 and "agy's own folders" in p.stderr
+
+
+def test_schema_from_a_pipe_still_reads(environment, tmp_path):
+    env, brief = environment
+    schema = json.dumps(runner.RESULT_SCHEMA)
+    p = subprocess.run(["bash", "-c", f'"{sys.executable}" "{RUN}" ask --model luna --brief "{brief}" --schema /dev/stdin'],
+                       input=schema, env=env, capture_output=True, text=True, timeout=15)
+    assert p.returncode == 0, p.stdout + p.stderr
+
+
 @pytest.mark.parametrize("model", ["neon", "sol"])
 def test_no_lane_reads_a_brief_that_resolves_into_agy_folders(environment, tmp_path, model):
     env, _ = environment

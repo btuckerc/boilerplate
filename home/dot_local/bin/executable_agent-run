@@ -1359,9 +1359,18 @@ def refuse_agy_private(path):
     """Every lane: no director-named input that resolves into agy's folders (its OAuth token among them)
     is read by the runner or offered to a worker."""
     resolved = Path(path).expanduser().resolve()
-    if any(resolved.is_relative_to(p) for p in agy_private()):
-        raise ValueError(f"{path} resolves into agy's own folders ({resolved}), which agent-run never reads; "
-                         "copy the evidence elsewhere")
+    private = set()
+    for root in agy_private():
+        with contextlib.suppress(OSError):
+            info = root.stat()
+            private.add((info.st_dev, info.st_ino))
+    # Compare folder identity, not spelling: a case-insensitive filesystem has many spellings of one folder.
+    for folder in (resolved, *resolved.parents):
+        with contextlib.suppress(OSError):
+            info = folder.stat()
+            if (info.st_dev, info.st_ino) in private:
+                raise ValueError(f"{path} resolves into agy's own folders, which agent-run never reads; "
+                                 "copy the evidence elsewhere")
     return resolved
 
 
@@ -1896,7 +1905,7 @@ def prepare(args, root):
     repo_given = args.repo or os.getcwd()
     repo = Path(repo_given).expanduser().resolve()
     if args.lane == "audit":  # fail before queueing for a slot
-        args.candidate = audit_candidate(repo, args.candidate, Path(args.packet).expanduser().read_bytes())
+        args.candidate = audit_candidate(repo, args.candidate, refuse_agy_private(args.packet).read_bytes())
     worktree_root = os.environ.get("AGENT_RUN_WORKTREE_ROOT", "~/src/worktrees/agent")
     local = args.lane == "local" or getattr(args, "model", None) == "local"
     args.worktree_root = Path(worktree_root).expanduser().resolve()
@@ -1952,7 +1961,8 @@ def launch_locked(args, root, slot, runs):
     brief = brief_path.read_bytes()
     schema = AUDIT_SCHEMA if lane == "audit" else RESULT_SCHEMA
     if lane == "ask" and args.schema:
-        schema = json.loads(refuse_agy_private(args.schema).read_text())
+        refuse_agy_private(args.schema)
+        schema = json.loads(Path(args.schema).read_text())  # as given: /dev/stdin and <(...) stay readable
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
     omp = lane == "local" or (lane in {"ask", "audit"} and args.model == "local")

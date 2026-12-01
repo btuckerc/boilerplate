@@ -136,14 +136,22 @@ def display(value):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--pool", choices=("codex", "claude", "agy"),
+                        help="report only this pool (requires --json)")
     args = parser.parse_args(argv)
-    quota_home = Path(os.environ.get("AGENT_QUOTA_HOME", "~/.local/state/agent-quota")).expanduser()
-    codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
-    agy = None if os.environ.get("AGENT_LOCAL_ONLY") == "1" else agy_snapshot()
+    if args.pool and not args.json:
+        parser.error("--pool requires --json")
+    agy = agy_snapshot() if args.pool in (None, "agy") and os.environ.get("AGENT_LOCAL_ONLY") != "1" else None
     now = time.time()  # after the slow agy lookup, so a reset passing meanwhile still reads stale
-    data = {"claude": claude_snapshot(quota_home, now), "codex": codex_snapshot(codex_home, now), "agy": agy}
-    if data["agy"]:
-        data["agy"] = {"gemini": data["agy"]}
+    data = {}
+    if args.pool in (None, "claude"):
+        quota_home = Path(os.environ.get("AGENT_QUOTA_HOME", "~/.local/state/agent-quota")).expanduser()
+        data["claude"] = claude_snapshot(quota_home, now)
+    if args.pool in (None, "codex"):
+        codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
+        data["codex"] = codex_snapshot(codex_home, now)
+    if args.pool in (None, "agy"):
+        data["agy"] = {"gemini": agy} if agy else agy
     if args.json:
         print(json.dumps(data, separators=(",", ":")))
     else:

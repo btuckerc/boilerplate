@@ -280,9 +280,13 @@ def environment(tmp_path):
         path.chmod(0o755)
     quota_stub = fake / "agent-quota"
     quota_stub.write_text(r'''#!/bin/sh
-[ "$#" -eq 1 ] && [ "$1" = "--json" ] || exit 2
-printf 'called\n' >> "$FAKE_QUOTA_CALLED"
-printf '%s\n' "$FAKE_QUOTA_JSON"
+[ "$#" -eq 3 ] && [ "$1" = "--json" ] && [ "$2" = "--pool" ] || exit 2
+printf '%s\n' "$3" >> "$FAKE_QUOTA_CALLED"
+if [ -n "$FAKE_QUOTA_FILE" ]; then
+    cat "$FAKE_QUOTA_FILE"
+else
+    printf '%s\n' "$FAKE_QUOTA_JSON"
+fi
 exit "$FAKE_QUOTA_EXIT"
 ''')
     quota_stub.chmod(0o755)
@@ -292,7 +296,7 @@ exit "$FAKE_QUOTA_EXIT"
                CLAUDE_CONFIG_DIR=str(tmp_path / "claude"), AGENT_QUOTA_HOME=str(tmp_path / "quota"),
                AGENT_RUN_AGY_HOME=str(tmp_path / "agy"),
                FAKE_CALLED=str(tmp_path / "called.json"), FAKE_ENV=str(tmp_path / "env.json"),
-               FAKE_QUOTA_CALLED=str(tmp_path / "quota-called"), FAKE_QUOTA_EXIT="0",
+               FAKE_QUOTA_CALLED=str(tmp_path / "quota-called"), FAKE_QUOTA_EXIT="0", FAKE_QUOTA_FILE="",
                FAKE_QUOTA_JSON=json.dumps({"codex": {"seven_day": 0}, "claude": {"seven_day": 0},
                                            "agy": {"gemini": {"seven_day": 0, "five_hour": 0}}}),
                FAKE_INDEX=str(tmp_path / "index.snapshot"), HERDR_ENV="1", HERDR_PANE_ID="director",
@@ -826,19 +830,25 @@ def test_local_only_refuses_cloud_before_child_or_run(environment):
     assert invoke(environment, "list").returncode == 0
 
 
-@pytest.mark.parametrize("model, snapshot, pool, percent", [
-    ("luna", {"codex": {"seven_day": 94}}, "codex", "94"),
-    ("opus", {"claude": {"seven_day": 93.5}}, "claude", "93.5"),
-    ("neon", {"agy": {"gemini": {"seven_day": 92, "five_hour": 3}}}, "agy", "92"),
-    ("neon", {"agy": {"gemini": {"seven_day": 3, "five_hour": 91}}}, "agy", "91"),
+@pytest.mark.parametrize("model, pool, window, percent", [
+    ("luna", "codex", "seven_day", 94),
+    ("opus", "claude", "seven_day", 93.5),
+    ("neon", "agy", "seven_day", 92),
+    ("neon", "agy", "five_hour", 91),
 ])
-def test_quota_refuses_relevant_pool_before_queueing(environment, model, snapshot, pool, percent):
+def test_quota_refuses_relevant_pool_before_queueing(environment, model, pool, window, percent):
     env, brief = environment
-    env["FAKE_QUOTA_JSON"] = json.dumps(snapshot)
+    reset = quota.iso(time.time() + 3600)
+    usage = {window: percent, window + "_resets_at": reset}
+    if pool == "agy":
+        usage.setdefault("seven_day", 3)
+        usage.setdefault("five_hour", 3)
+        usage = {"gemini": usage}
+    env["FAKE_QUOTA_JSON"] = json.dumps({pool: usage})
     p = invoke(environment, "ask", "--model", model, "--brief", brief, "--wait", "0")
     assert p.returncode == 77, p.stdout + p.stderr
-    assert f"{pool} quota is {percent}% used" in p.stderr
-    assert Path(env["FAKE_QUOTA_CALLED"]).read_text().splitlines() == ["called"]
+    assert f"{pool} quota is {percent:g}% used (90% limit, reset {reset}); use --ignore-quota" in p.stderr
+    assert Path(env["FAKE_QUOTA_CALLED"]).read_text().splitlines() == [pool]
     assert not Path(env["AGENT_RUN_HOME"]).exists()
     assert not Path(env["FAKE_CALLED"]).exists()
 
@@ -852,17 +862,33 @@ def test_unknown_quota_proceeds_with_one_diagnostic(environment, output, exit_co
     assert p.stderr.splitlines() == ["agent-run: quota is unknown for codex"]
 
 
+@pytest.mark.parametrize("freshness", ["stale", "past-iso", "past-epoch"])
+def test_stale_or_expired_quota_proceeds_with_one_diagnostic(environment, freshness):
+    env, brief = environment
+    now = int(time.time())
+    usage = {
+        "seven_day": 99,
+        "stale": freshness == "stale",
+        "seven_day_resets_at": {"stale": now + 3600, "past-iso": quota.iso(now - 1), "past-epoch": now - 1}[freshness],
+    }
+    env["FAKE_QUOTA_JSON"] = json.dumps({"codex": usage})
+    p = invoke(environment, "ask", "--model", "luna", "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stderr.splitlines() == ["agent-run: quota is unknown for codex"]
+
+
 @pytest.mark.parametrize("error", [FileNotFoundError(), subprocess.TimeoutExpired("agent-quota", 10)])
-def test_quota_unavailable_or_timed_out_proceeds(monkeypatch, capsys, error):
+@pytest.mark.parametrize("pool, timeout", [("codex", 10), ("claude", 10), ("agy", 40)])
+def test_quota_unavailable_or_timed_out_proceeds(monkeypatch, capsys, error, pool, timeout):
     def fail(command, **kwargs):
-        assert command == ["agent-quota", "--json"]
-        assert kwargs["timeout"] == 10
+        assert command == ["agent-quota", "--json", "--pool", pool]
+        assert kwargs["timeout"] == timeout
         assert kwargs["cwd"] == Path.home()
         raise error
 
     monkeypatch.setattr(runner.subprocess, "run", fail)
-    assert runner.quota_admitted("codex")
-    assert capsys.readouterr().err.splitlines() == ["agent-run: quota is unknown for codex"]
+    assert runner.quota_admitted(pool) is None
+    assert capsys.readouterr().err.splitlines() == [f"agent-run: quota is unknown for {pool}"]
 
 
 def test_quota_at_threshold_allows_launch(environment):
@@ -879,6 +905,24 @@ def test_ignore_quota_skips_snapshot(environment):
     p = invoke(environment, "ask", "--model", "luna", "--brief", brief, "--ignore-quota")
     assert p.returncode == 0, p.stdout + p.stderr
     assert not Path(env["FAKE_QUOTA_CALLED"]).exists()
+
+
+@pytest.mark.parametrize("lane, timeout", [("sol", 1800), ("ask", 1800), ("audit", 3600), ("local", 1800)])
+def test_launch_timeout_defaults_and_help(monkeypatch, capsys, lane, timeout):
+    with pytest.raises(SystemExit, match="^0$"):
+        runner.main([lane, "--help"])
+    help_text = capsys.readouterr().out
+    assert f"--timeout TIMEOUT worker time limit in seconds (default: {timeout})" in " ".join(help_text.split())
+    assert ("--ignore-quota" in help_text) == (lane != "local")
+
+    captured = []
+    monkeypatch.setattr(runner, "launch", lambda args: captured.append(args.timeout))
+    args = [lane, "--repo", "."]
+    args += ["--packet", "packet.md", "--candidate", "abc1234"] if lane == "audit" else ["--brief", "brief.md"]
+    if lane == "ask":
+        args += ["--model", "local"]
+    runner.main(args)
+    assert captured == [timeout]
 
 
 @pytest.mark.parametrize("model", ["opus", "fable"])
@@ -917,7 +961,7 @@ def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
     assert not (run / "packet.md").stat().st_mode & 0o222
 
 
-def test_audit_cap_refuses_two_non_pass_receipts_until_override_or_pass(repo, environment):
+def test_audit_cap_counts_only_accepted_blocks_until_override_or_pass(repo, environment):
     env, packet = environment
     root = Path(env["AGENT_RUN_HOME"])
     candidate = git(repo, "rev-parse", "HEAD").decode().strip()
@@ -927,16 +971,27 @@ def test_audit_cap_refuses_two_non_pass_receipts_until_override_or_pass(repo, en
         env["FAKE_MODE"] = mode
         p = invoke(environment, *audit)
         assert p.returncode == 1, p.stdout + p.stderr
-    earlier = {json.loads(path.read_text())["verdict"]: path.parent.name for path in root.glob("*/result.json")}
-    assert earlier.keys() == {"BLOCK", "UNVERIFIED"}
+    original = [json.loads(path.read_text()) for path in root.glob("*/result.json")]
+    assert {receipt["verdict"]: receipt["accepted"] for receipt in original} == {"BLOCK": True, "UNVERIFIED": False}
 
-    for run_id, receipt_repo, state, verdict in (("cancelled-audit", repo, "cancelled", "UNVERIFIED"),
-                                                ("other-repo-pass", repo.with_name("other"), "ok", "PASS")):
+    for run_id, receipt_repo, state, verdict, accepted in (
+        ("cancelled-audit", repo, "cancelled", "BLOCK", True),
+        ("failed-audit", repo, "failed", "BLOCK", True),
+        ("unaccepted-block", repo, "blockers", "BLOCK", False),
+        ("other-repo-pass", repo.with_name("other"), "ok", "PASS", True),
+    ):
         run = root / run_id
         run.mkdir()
         runner.atomic_json(run / "meta.json", {"lane": "audit", "repo": str(receipt_repo), "state": state,
                                                "ended_at": runner.now()})
-        runner.atomic_json(run / "result.json", {"verdict": verdict})
+        runner.atomic_json(run / "result.json", {"verdict": verdict, "accepted": accepted})
+        (run / "packet.md").write_bytes(packet.read_bytes())
+
+    env["FAKE_MODE"] = "audit-block"
+    second = invoke(environment, *audit, "--json")
+    assert second.returncode == 1, second.stdout + second.stderr
+    receipt = json.loads(second.stdout)["result"]
+    assert receipt["verdict"] == "BLOCK" and receipt["accepted"] is True
 
     env["FAKE_MODE"] = "ok"
     alias = repo.with_name("repo-alias")
@@ -946,9 +1001,11 @@ def test_audit_cap_refuses_two_non_pass_receipts_until_override_or_pass(repo, en
             locks.enter_context(runner.acquire_slot(root, "codex"))
         refused = invoke(environment, *audit, "--repo", alias)
     assert refused.returncode == 76, refused.stdout + refused.stderr
-    assert "take it to Tucker" in refused.stderr and "cancelled-audit" not in refused.stderr
-    assert all(run_id in refused.stderr for run_id in earlier.values())
-    assert Path(env["FAKE_QUOTA_CALLED"]).read_text().splitlines() == ["called", "called"]
+    assert "take it to Tucker" in refused.stderr
+    assert receipt["run"] in refused.stderr
+    for prior in original:
+        assert (prior["run"] in refused.stderr) == prior["accepted"]
+    assert Path(env["FAKE_QUOTA_CALLED"]).read_text().splitlines() == ["codex"] * 3
 
     p = invoke(environment, *audit, "--override", "Tucker approved another audit")
     assert p.returncode == 0, p.stdout + p.stderr
@@ -956,6 +1013,40 @@ def test_audit_cap_refuses_two_non_pass_receipts_until_override_or_pass(repo, en
     assert [meta["audit_override"] for meta in metadata if "audit_override" in meta] == ["Tucker approved another audit"]
     p = invoke(environment, *audit)
     assert p.returncode == 0, p.stdout + p.stderr
+
+
+def test_audit_cap_shares_git_common_dir_and_uses_the_packet_base(repo, environment):
+    env, packet = environment
+    base = git(repo, "rev-parse", "HEAD").decode().strip()
+    git(repo, "commit", "--allow-empty", "-qm", "second candidate")
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    linked = repo.with_name("linked")
+    git(repo, "worktree", "add", "--detach", str(linked), candidate)
+    subdir = repo / "nested"
+    subdir.mkdir()
+
+    def audit(caller, packet_base, revision):
+        packet.write_text(f"Audited-Range: {packet_base}..{revision}\nThreat-Model: synthetic audit\n")
+        return invoke(environment, "audit", "--packet", packet, "--candidate", revision, "--repo", caller,
+                      "--wait", "0", "--json")
+
+    env["FAKE_MODE"] = "audit-block"
+    for caller, revision in ((linked, base), (subdir, candidate)):
+        p = audit(caller, base, revision)
+        assert p.returncode == 1, p.stdout + p.stderr
+        receipt = json.loads(p.stdout)["result"]
+        assert receipt["accepted"] is True, p.stdout + p.stderr
+        tree = Path(env["AGENT_RUN_HOME"]) / receipt["run"] / "tree"
+        assert (tree / "keep.txt").read_text() == "original\n"
+    for caller in (repo, subdir, linked):
+        p = audit(caller, base, candidate)
+        assert p.returncode == 76, p.stdout + p.stderr
+
+    env["FAKE_MODE"] = "ok"
+    p = audit(linked, candidate, candidate)
+    assert p.returncode == 0, p.stdout + p.stderr
+    p = audit(linked, base, candidate)
+    assert p.returncode == 76, p.stdout + p.stderr
 
 
 def test_audit_cancel_at_finalization_invalidates_the_receipt(repo, environment, monkeypatch):
@@ -1487,6 +1578,20 @@ def test_quota_explicit_no_snapshot(environment):
     assert p.stdout.startswith("claude no-snapshot |")
 
 
+@pytest.mark.parametrize("pool", ["codex", "claude"])
+def test_agent_quota_pool_does_not_probe_agy(environment, pool):
+    env, brief = environment
+    agy = Path(env["PATH"].split(os.pathsep)[0]) / "agy"
+    called = brief.with_name("agy-called")
+    env["AGY_MARKER"] = str(called)
+    agy.write_text('#!/bin/sh\ntouch "$AGY_MARKER"\nexit 1\n')
+    p = subprocess.run([sys.executable, str(QUOTA), "--json", "--pool", pool], env=env,
+                       capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert json.loads(p.stdout).keys() == {pool}
+    assert not called.exists()
+
+
 def test_real_local_bwrap_isolation(repo, environment, tmp_path, monkeypatch):
     import shutil
     if not shutil.which("bwrap"):
@@ -2014,6 +2119,45 @@ def test_busy_pool_queues_until_a_slot_frees(environment):
         if proc and proc.poll() is None:
             proc.kill()
             proc.wait()
+        for lock in locks:
+            lock.close()
+
+
+@pytest.mark.parametrize("cross_limit", [True, False])
+def test_quota_rechecked_once_after_waiting_for_a_slot(environment, cross_limit):
+    env, brief = environment
+    root = Path(env["AGENT_RUN_HOME"])
+    snapshot = brief.with_name("quota.json")
+    reset = quota.iso(time.time() + 3600)
+    env["FAKE_QUOTA_FILE"] = str(snapshot)
+    usage = {"seven_day": 90, "seven_day_resets_at": reset} if cross_limit else {"seven_day": 99, "stale": True}
+    snapshot.write_text(json.dumps({"claude": usage}))
+    locks = [runner.acquire_slot(root, "claude") for _ in range(2)]
+    command = [sys.executable, str(RUN), "ask", "--model", "opus", "--wait", "10", "--brief", str(brief)]
+    proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        line = proc.stderr.readline()
+        if not cross_limit:
+            assert line == "agent-run: quota is unknown for claude\n"
+            line = proc.stderr.readline()
+        assert "queued for a claude slot" in line
+        if cross_limit:
+            usage["seven_day"] = 91
+            snapshot.write_text(json.dumps({"claude": usage}))
+        locks.pop().close()
+        out, err = proc.communicate(timeout=20)
+        if cross_limit:
+            assert proc.returncode == 77, out + err
+            assert f"claude quota is 91% used (90% limit, reset {reset}); use --ignore-quota" in err
+            assert not Path(env["FAKE_CALLED"]).exists()
+        else:
+            assert proc.returncode == 0, out + err
+            assert err == ""
+        assert Path(env["FAKE_QUOTA_CALLED"]).read_text().splitlines() == ["claude", "claude"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
         for lock in locks:
             lock.close()
 
@@ -2593,7 +2737,7 @@ def test_local_worker_mounts_and_director_acceptance(repo, environment, monkeypa
                        for _, src, _ in mounts)
         assert ("--bind", str(cwd), str(cwd)) in mounts
         assert ("--ro-bind", "/dev/null", str(cwd / ".git")) in mounts  # no git metadata inside
-        assert command[command.index("--max-time") + 1] == "900"
+        assert command[command.index("--max-time") + 1] == "1800"
         assert not any(Path(src).is_relative_to(repo / ".git") for _, src, _ in mounts)
         assert set(command[command.index("--tools") + 1].split(",")) == {"read", "edit", "write", "grep", "glob"}
         assert set(runner.LOCAL_TOOLS) == {"read", "edit", "write", "grep", "glob"}
@@ -3448,7 +3592,10 @@ def test_agy_quota_reports_only_gemini_used(monkeypatch, capsys):
     monkeypatch.setattr(quota.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(usage), ""))
     monkeypatch.delenv("AGENT_LOCAL_ONLY", raising=False)
     assert quota.main(["--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["agy"] == {"gemini": {"seven_day": 75, "seven_day_resets_at": "r1"}}
+    agy = {"gemini": {"seven_day": 75, "seven_day_resets_at": "r1"}}
+    assert json.loads(capsys.readouterr().out)["agy"] == agy
+    assert quota.main(["--json", "--pool", "agy"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"agy": agy}
     assert quota.main([]) == 0
     line = capsys.readouterr().out
     assert "agy gemini 7d 75% 5h unknown" in line and "agy claude" not in line and line.rstrip().endswith("used")
@@ -3505,7 +3652,7 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
         assert all(source != str(brief.parent) for _, source, _ in mounts)
         assert cwd == export and command[command.index("--chdir") + 1] == str(export)
         assert command[command.index("--tools") + 1] == "read,grep,glob"
-        assert command[command.index("--max-time") + 1] == "900"
+        assert command[command.index("--max-time") + 1] == "1800"
         assert meta["lane"] == "ask" and meta["sandbox"] == "bwrap" and meta["child"]["harness"] == "omp"
         assert meta["model"] == "test-local" and meta["worktree"] is None
         prompt = runner.read_bytes(run / "prompt.md").decode()

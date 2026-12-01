@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Subscription remaining quota from local receipts only; never calls a provider."""
+"""Subscription remaining quota. Claude and Codex come from local receipts only; Antigravity
+reports its own pools through agy's print-mode /usage command (never with its token directly),
+which is skipped under AGENT_LOCAL_ONLY=1."""
 import argparse
 import datetime as dt
 import heapq
 import json
 import os
 from pathlib import Path
+import subprocess
 import time
+
+AGY_GROUPS = {"gemini": "gemini", "3p": "claude"}  # bucket id prefix -> label (3p: Claude and GPT models)
+AGY_WINDOWS = {"weekly": "seven_day", "5h": "five_hour"}
 
 
 def timestamp(value):
@@ -85,6 +91,27 @@ def codex_snapshot(home, now):
     return out
 
 
+def agy_snapshot(timeout=30):
+    """Remaining percent per agy pool and window, from `agy -p /usage`; {} when unknown."""
+    out = {}
+    try:
+        proc = subprocess.run(["agy", "--output-format", "json", "-p", "/usage"], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout)
+        groups = json.loads(proc.stdout)["command"]["data"]["groups"]
+        for group in groups:
+            for bucket in group.get("buckets") or []:
+                label = AGY_GROUPS.get(str(bucket.get("id", "")).split("-", 1)[0])
+                window = AGY_WINDOWS.get(bucket.get("window"))
+                fraction = bucket.get("remaining_fraction")
+                if (label and window and isinstance(fraction, (int, float)) and not isinstance(fraction, bool)
+                        and 0 <= fraction <= 1):
+                    out.setdefault(label, {})[window] = round(fraction * 100, 1)
+                    out[label][window + "_resets_at"] = bucket.get("reset_time")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+    return out
+
+
 def display(value):
     return "unknown" if value is None else f"{value:g}%"
 
@@ -96,7 +123,8 @@ def main(argv=None):
     now = time.time()
     quota_home = Path(os.environ.get("AGENT_QUOTA_HOME", "~/.local/state/agent-quota")).expanduser()
     codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
-    data = {"claude": claude_snapshot(quota_home, now), "codex": codex_snapshot(codex_home, now)}
+    data = {"claude": claude_snapshot(quota_home, now), "codex": codex_snapshot(codex_home, now),
+            "agy": None if os.environ.get("AGENT_LOCAL_ONLY") == "1" else agy_snapshot()}
     if args.json:
         print(json.dumps(data, separators=(",", ":")))
     else:
@@ -104,8 +132,11 @@ def main(argv=None):
         claude = ("claude no-snapshot" if c["seven_day"] is None else
                   f"claude 7d {display(c['seven_day'])}"
                   f"{' stale' if c['stale'] else ''}")
+        agy = ("" if data["agy"] is None else " | agy unknown" if not data["agy"] else
+               "".join(f" | agy {label} 7d {display(pool.get('seven_day'))} 5h {display(pool.get('five_hour'))}"
+                       for label, pool in sorted(data["agy"].items(), key=lambda item: item[0] != "gemini")))
         print(f"{claude} | codex 7d {display(x['seven_day'])}"
-              f"{' stale' if x['stale'] else ''} remaining")
+              f"{' stale' if x['stale'] else ''}{agy} remaining")
     return 0
 
 

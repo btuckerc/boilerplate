@@ -137,6 +137,35 @@ if pathlib.Path(sys.argv[0]).name == "claude":
     result = {"paths": [], "checks_run": [], "summary": "fake Claude consult", "blockers": []}
     print(json.dumps({"is_error": False, "session_id": session, "structured_output": result, "modelUsage": {model: {"inputTokens": 1}}}))
     sys.exit(0)
+if pathlib.Path(sys.argv[0]).name == "agy" and args[-2:] == ["-p", "/usage"]:
+    bucket = lambda group, window, fraction: {"id": f"{group}-{window}", "window": window, "remaining_fraction": fraction,
+                                              "reset_time": "2026-12-08T10:00:00Z"}
+    print(json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [bucket("gemini", "weekly", 0.42), bucket("gemini", "5h", 1)]},
+        {"name": "Claude and GPT models", "buckets": [bucket("3p", "weekly", 0.5), bucket("3p", "5h", 1)]}]}}}))
+    sys.exit(0)
+if pathlib.Path(sys.argv[0]).name == "agy":
+    conversation = "5106b5e4-d476-45c4-82fc-4ed1523ba1c8"
+    logs = pathlib.Path(os.environ["AGENT_RUN_AGY_HOME"]) / "brain" / conversation / ".system_generated/logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    model = "gemini-4-neon-low" if mode == "agy-wrong-model" else args[args.index("--model") + 1]
+    calls = [{"name": "read_file", "args": {}}, {"name": "run_command", "args": {}}]
+    outcomes = [{"status": "DONE"}, {"status": "ERROR", "error": "permission check failed: Permission denied for unsandboxed(rg x)"}]
+    if mode == "agy-write-ran":
+        calls.append({"name": "write_file", "args": {}})
+        outcomes.append({"status": "DONE"})
+    records = [{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE"},
+               {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": model, "tool_calls": calls}]
+    records += [{"source": "MODEL", "type": "GENERIC", **outcome} for outcome in outcomes]
+    records += [{"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "model": model,
+                 "tool_calls": [{"name": "finish", "args": {}}]}, {"source": "MODEL", "type": "GENERIC", "status": "DONE"}]
+    (logs / "transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    result = {"paths": [], "checks_run": [], "summary": "fake Neon consult", "blockers": []}
+    out = {"conversation_id": conversation, "status": "SUCCESS", "structured_output": result, "usage": {"total_tokens": 3}}
+    if mode == "agy-error":
+        out = {"conversation_id": conversation, "status": "ERROR", "error": "quota exhausted"}
+    print(json.dumps(out))
+    sys.exit(3 if mode == "agy-error" else 0)
 if pathlib.Path(sys.argv[0]).name == "omp-local":
     pathlib.Path("keep.txt").write_text("local worker edit\n")
     session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -237,7 +266,7 @@ if mode == "sparse-result":
 def environment(tmp_path):
     fake = tmp_path / "bin"
     fake.mkdir()
-    for name in ("codex", "claude", "omp-local"):
+    for name in ("codex", "claude", "omp-local", "agy"):
         path = fake / name
         path.write_text(FAKE_CLI)
         path.chmod(0o755)
@@ -245,6 +274,7 @@ def environment(tmp_path):
     env.update(PATH=str(fake) + os.pathsep + env["PATH"], AGENT_RUN_HOME=str(tmp_path / "runs"),
                AGENT_RUN_WORKTREE_ROOT=str(tmp_path / "worktrees"), CODEX_HOME=str(tmp_path / "codex"),
                CLAUDE_CONFIG_DIR=str(tmp_path / "claude"), AGENT_QUOTA_HOME=str(tmp_path / "quota"),
+               AGENT_RUN_AGY_HOME=str(tmp_path / "agy"),
                FAKE_CALLED=str(tmp_path / "called.json"), FAKE_ENV=str(tmp_path / "env.json"),
                FAKE_INDEX=str(tmp_path / "index.snapshot"), HERDR_ENV="1", HERDR_PANE_ID="director",
                HERDR_SOCKET_PATH="/tmp/fake-herdr", ANTHROPIC_API_KEY="test-not-a-key", CLAUDECODE="1",
@@ -627,7 +657,12 @@ def test_statusline_snapshot_omission_and_bad_input(environment):
         assert path.read_bytes() == previous
     p = subprocess.run([sys.executable, str(QUOTA)], env=env, capture_output=True, text=True)
     assert p.returncode == 0
+    assert p.stdout.strip() == ("claude 7d 60% | codex 7d unknown | agy gemini 7d 42% 5h 100% "
+                                "| agy claude 7d 50% 5h 100% remaining")
+    p = subprocess.run([sys.executable, str(QUOTA)], env=dict(env, AGENT_LOCAL_ONLY="1"), capture_output=True, text=True)
     assert p.stdout.strip() == "claude 7d 60% | codex 7d unknown remaining"
+    p = subprocess.run([sys.executable, str(QUOTA)], env=dict(env, PATH="/usr/bin:/bin"), capture_output=True, text=True)
+    assert p.stdout.strip() == "claude 7d 60% | codex 7d unknown | agy unknown remaining"
 
 
 def test_statusline_shows_fleet_markers(environment, tmp_path, monkeypatch):
@@ -2654,10 +2689,41 @@ def test_r9_gc_tmp_error_includes_macos_manual_recovery(tmp_path, monkeypatch):
     assert "chmod -RN" in saved and "chflags -R nouchg" in saved
 
 
-def test_neon_is_not_an_agent_run_ask_model(environment):
-    _, brief = environment
+def test_neon_ask_runs_agy_read_only_with_a_transcript_receipt(environment):
+    env, brief = environment
     p = invoke(environment, "ask", "--model", "neon", "--brief", brief)
-    assert p.returncode == 2 and "invalid choice" in p.stderr
+    assert p.returncode == 0, p.stdout + p.stderr
+    run, meta = last_run(environment)
+    assert meta["state"] == "ok" and meta["model"] == "gemini-4-neon-high" and meta["child"]["harness"] == "agy"
+    assert meta["verification"]["model_ok"] and meta["verification"]["sandbox_ok"]
+    assert meta["verification"]["attestation_evidence"] == "transcript"
+    assert json.loads((run / "result.json").read_text())["summary"] == "fake Neon consult"
+    called = json.loads(Path(env["FAKE_CALLED"]).read_text())
+    args = called["args"]
+    assert args[args.index("--model") + 1] == "gemini-4-neon-high" and args[args.index("--mode") + 1] == "plan"
+    assert json.loads(args[args.index("--settings") + 1]) == runner.AGY_SETTINGS
+    assert args[-2] == "-p" and "Brief:" in args[-1] and called["child"] == "1"
+    assert not any(json.loads(Path(env["FAKE_ENV"]).read_text()).values())
+
+
+@pytest.mark.parametrize("mode, issue", [("agy-write-ran", "prohibited agy tool ran: write_file"),
+                                         ("agy-wrong-model", "agy planner model mismatch"),
+                                         ("agy-error", "agy reported failure: quota exhausted")])
+def test_neon_receipt_fails_closed(environment, mode, issue):
+    env, brief = environment
+    env["FAKE_MODE"] = mode
+    p = invoke(environment, "ask", "--model", "neon", "--brief", brief)
+    assert p.returncode == 1
+    _, meta = last_run(environment)
+    assert meta["state"] == "unverified" and any(i.startswith(issue) for i in meta["verification"]["issues"])
+
+
+def test_neon_needs_an_object_schema(environment, tmp_path):
+    env, brief = environment
+    schema = tmp_path / "schema.json"
+    schema.write_text("true")
+    p = invoke(environment, "ask", "--model", "neon", "--schema", schema, "--brief", brief)
+    assert p.returncode == 1 and not Path(env["FAKE_CALLED"]).exists()
 
 
 def test_agy_director_is_recorded_and_its_markers_stay_out_of_workers(environment):

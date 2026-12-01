@@ -19,7 +19,7 @@ skill produces the decision and its evidence.
 | Escalation consult | `agent-run ask --model sol` | Codex | GPT-6.2 Sol xhigh |
 | Release audit | `agent-run audit` | Codex | GPT-6.2 Sol xhigh |
 | Extraction | `agent-run ask --model luna` | Codex | Luna low |
-| Council seats | `agent-run ask --model sol/fable/astra/opus/local`; Neon via `agy` `research` subagent | per seat | Sol xhigh, Fable high, Astra high, Opus high, Local medium (trial), Gemini 4 Neon (`agy` only, inherit) |
+| Council seats | `agent-run ask --model sol/fable/astra/opus/local/neon` | per seat | Sol xhigh, Fable high, Astra high, Opus high, Local medium (trial), Gemini 4 Neon high (`agy`, Google AI Gemini pool) |
 | Local worker | `agent-run local`, `ask --model local`, `omp-local` | nous GPU, no quota | DaisyRose-27B (Qwen3.8 RL) |
 | Legacy OMP roles | `config.yml` roles | Codex | Sol high default, Luna `task`/`vision` |
 
@@ -31,7 +31,7 @@ escalation, because it spreads load.
 
 1. **Discover.** `agent-run` Codex lanes and council seats use the pinned Codex
    CLI's catalog (`~/.codex/models_cache.json`, refreshed by any `codex exec`).
-   An inherited `agy` seat (Neon) is discovered with the `agy` Director lane.
+   The Neon seat uses `agy models` (slugs such as `gemini-4-neon-high`).
    OMP roles use `omp models` after `omp-baseline check-upstream`. The Codex
    backend hides new models from older `client_version`s, and OMP sends a
    hardcoded one, so OMP can lag the Codex CLI by a release or more; an OMP
@@ -79,15 +79,12 @@ escalation, because it spreads load.
    incumbents with `council-yield summary` (from
    `~/.local/state/council/yield.tsv`): a seat with no verified blocker or
    should alone in its last 5 scored runs on its current model is a drop
-   candidate; put it to the user with its cost. For an inherited `agy` seat
-   (Neon), evaluate the seeded/clean packet pair through fresh `research`
-   subagents with the `agy` Director lane and record its model as inherited
-   (not independently attested); because local Neon rows in `yield.tsv` all
-   record `gemini-4-neon:inherit`, apply the 5-run current-model drop rule
-   only across runs whose `ledger.md` records the same `agy` director model.
+   candidate; put it to the user with its cost. Neon rows recorded before
+   2026-12-01 read `gemini-4-neon:inherit` (the retired `research`-subagent
+   seat) and do not count toward the current model's runs.
 6. **Decide.** Write a one-line verdict per lane (adopt / trial / reject) with
    the deciding number. Then adopt: an `agent-run` lane is its model map
-   (`CODEX_MODELS` and the Claude ids in `executable_agent-run`) plus the
+   (`CODEX_MODELS`, `AGY_MODELS` and the Claude ids in `executable_agent-run`) plus the
    lane text in `director-rules.md` (rendered to `~/.claude/CLAUDE.md` and
    `~/.gemini/GEMINI.md`) and the council seat table; confirm with
    one `agent-run ask` whose receipt shows no verification issue. The Local

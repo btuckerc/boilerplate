@@ -25,13 +25,15 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
 | Astra | `astra` (GPT-6.2 Astra high) | Lifecycle: walk real use end to end across modules and over time—handoffs, saved state, upgrades, relaunch and failure recovery |
 | Opus | `opus` (fresh Opus 5.5 high) | Skeptic: packet assumptions, evidence gaps, scope drift and complexity the change adds without need |
 | Local | `local` (nous vLLM model, medium; trial) | Fact-check: compare what the change says (docs, help text, comments, test names, acceptance criteria) with what its code does; trust tool output in the packet (counts, hashes, test runs) unless the files contradict it |
-| Neon | `agy` built-in `research` subagent (`Model: "inherit"`) | Prose & clarity: first-time reader or user view—copy, typography and visual/information hierarchy, docs/CLI clarity and blind spots |
+| Neon | `neon` (Gemini 4 Neon high in `agy`) | Prose & clarity: first-time reader or user view—copy, typography and visual/information hierarchy, docs/CLI clarity and blind spots |
 
 - `council` and `full council` both seat every seat the current director can
   run. "Sol high council" seats Sol alone; named seats replace the set.
 - Seats are read-only: Codex seats run in a read-only sandbox, Claude seats
   with Read/Grep/Glob/WebSearch/WebFetch only and no MCP, Local in bwrap with
-  read/grep/glob only on a local slot. `agent-run` fixes model and effort; no
+  read/grep/glob only on a local slot, Neon in `agy` plan mode with shell, file
+  writes and MCP refused (read_file and search_web only: it cannot list
+  directories or search files, so its brief names every file; see Rounds). `agent-run` fixes model and effort; no
   seat takes a temperature: diversity is model family, effort and emphasis.
 - Availability: Local needs Linux bwrap and the nous endpoint (on a GPU lease
   the endpoint answers 503 and the seat is skipped). It runs with
@@ -40,28 +42,29 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   budget it finished 4 of 6 inputs of 1,300-2,500 lines in 6-10 minutes; the
   failures were its 16,384-token output cap and whole-file design reads, so
   give it a diff and keep its findings few. Expect high precision, low recall. A Local skip, for any reason here or below, is reported under seat
-  availability but does not by itself make the council incomplete. Neon sits only when `agy`
-  directs, via Antigravity's built-in `research` subagent (`Model: "inherit"`,
-  read-only sandbox, no network, fresh conversation per round); never launch or
-  drive `agy` from another director or the shell. Under any other director an
-  unnamed Neon is outside the roster: note it under seat availability; it does
-  not make the council incomplete. Any other seat that is unavailable (Neon
-  included when named), is reported under seat availability, never substituted,
-  and the council continues incomplete.
+  availability but does not by itself make the council incomplete. Neon sits
+  under any director (Google's Antigravity terms allow calling `agy` from
+  another harness since 2026-12-01) and needs `agy` installed and signed in.
+  Every seat other than Local, Neon included, that is unavailable is reported
+  under seat availability, never substituted, and the council continues
+  incomplete.
 - A usable `agent-run` receipt has `model_ok`, `effort_ok` and `sandbox_ok` all
   true: Codex uses rollout evidence; Claude uses API-request effort/model and
   prompt-snapshot tool evidence; Local uses session changes plus runner-attested
-  bwrap (worker-writable, not independent attestation). Missing evidence is
-  unverified, not assumed. Neon has no receipt (model and effort inherited);
-  validate its JSON against the round schema before accepting it.
+  bwrap (worker-writable, not independent attestation); Neon uses its `agy`
+  conversation transcript (the model slug carries the effort, and every tool
+  beyond reading and search must show a permission refusal). Missing evidence
+  is unverified, not assumed.
 - Run `agent-quota` before each round and skip a seat whose pool is under 10%
   (Fable and Opus share the Claude 7-day pool with Claude Code; Claude has no
-  5-hour limit; Local has no quota). Also skip a seat whose run ends other than
+  5-hour limit; Neon uses the `agy gemini` pool in `agent-quota` output and is
+  skipped when its 7d or 5h figure is under 10%; Local has no quota). Also skip a seat whose run ends other than
   `ok`, times out, or reports a verification issue (another model served).
   Report each skip and never substitute; a skip other than Local's leaves the
   council incomplete.
   `claude no-snapshot` means the Claude pool is unknown: say so rather than
-  treating it as measured. Neon's Google AI pool is unmeasured: say so.
+  treating it as measured; `agy unknown` likewise means Neon's pool is unknown
+  (Neon still sits; say so).
 - Local is on trial: after five scored councils on the current local model,
   put its `council-yield summary` row (verified findings it alone found,
   declined rate) to Tucker for keep or drop, with the councils that skipped
@@ -102,8 +105,7 @@ tree cannot leak into a round.
 - Round 0 is an optional design question before any code exists: the packet
   holds the question, constraints and options. Give each seat its emphasis from
   the table above (no score schema); name `agent-run` runs
-  `<run>-<seat>-design` (outside the scored `-rN` pattern) and save Neon's
-  reply to `<run>/neon-r0.json`. Seats answer with their best approach,
+  `<run>-<seat>-design` (outside the scored `-rN` pattern). Seats answer with their best approach,
   strongest objection, and what—if anything—to simplify or cut while preserving
   requested capabilities (`"none"` if nothing should be cut), using
   `{"type":"object","additionalProperties":false,"required":["approach","objection","cut"],"properties":{"approach":{"type":"string"},"objection":{"type":"string"},"cut":{"type":"string"}}}`.
@@ -131,19 +133,17 @@ brief with: `Budget: answer within 12 tool calls. Read the diff first and open
 other files only to confirm a specific suspicion; a partial review with
 concrete findings beats no answer.`
 
+End every Neon brief, in every round and bounce, with `Files:` and the
+expanded absolute paths (no `~`) of everything it should open: `packet.md`,
+that round's diff or delta, each changed file in the tree export, check
+output files, context files `packet.md` points to, and any captures or prior
+result named in the brief (in round 0, the packet and the files the question
+names).
+
 For round 0 (design question), use `--name <run>-<seat>-design` and
 `--schema <run>/schema-r0.json` (containing the round-0 schema above), passing
 `--repo <run>/tree-r0` only when the question reviews an existing repo export
 (otherwise omit `--repo` and keep `--add-dir <run>`).
-
-When `agy` directs and Neon sits, invoke
-`invoke_subagent(TypeName="research", Model="inherit", Role="Council Neon rN")`
-in the same turn with the same brief (passing absolute paths to `<run>/packet.md`,
-`<run>/schema.json` or the inline round-0 schema, and any
-tree/diff/captures/prior-result files) plus:
-`Return ONLY a single JSON object matching the round schema (no markdown fences, no prose).`
-Validate the reply against the schema and save it to `<run>/neon-rN.json` (or
-`<run>/neon-rN-bounce.json` on a bounce, using a fresh subagent).
 
 Each run is fresh and keeps nothing between rounds, so a seat's later brief
 carries its own previous result. The run prints its id and result path; read
@@ -183,8 +183,7 @@ seats is not proof.
 - Nit: fix it if cheap; otherwise decline it in one line and list it as
   follow-up. Out of scope: decline it the same way.
 
-Keep one ledger in `<run>/ledger.md`: id, seat, severity, disposition, evidence
-(when Neon sits, record the `agy` director model, or `unknown` if unavailable).
+Keep one ledger in `<run>/ledger.md`: id, seat, severity, disposition, evidence.
 
 **Next round.** Hold one while a seat has an open blocker or should or a fix
 to confirm, or while it is below a target and its raise names a change you
@@ -195,7 +194,8 @@ appearance changed since `packet.md`, carry the newest applicable capture paths
 (tree id, viewport, state) and refreshed layout/style checks into every
 later-round brief—including for returning seats when the current round itself
 is non-visual. Each brief carries only the following (a Local brief, in every
-round and bounce, also ends with the budget line from Rounds):
+round and bounce, also ends with the budget line from Rounds, and a Neon brief
+with its `Files:` line):
 
 ```
 Council seat, round N. Review only. Packet: ~/.local/state/council/<run>/packet.md.
@@ -265,7 +265,7 @@ Report rounds, seat availability, fixed and declined findings with reasons,
 dissent, open items, the diff size before and after, and the fixes made
 after the last round, with the checks rerun on the final tree. Remove the
 run's `tree-r*` exports. Then, when at least one seat has a verified scored
-round (Neon: a saved `neon-rN.json`) or a bare run exists, run
+round or a bare run exists, run
 
 ```
 council-yield add <run> <lines> <seat>=<alone>/<shared>/<declined> ... [<name> ...]
@@ -273,13 +273,10 @@ council-yield add <run> <lines> <seat>=<alone>/<shared>/<declined> ... [<name> .
 
 where `<run>` is the run directory name, with one counted entry per seat that
 sat a scored round and bare run names (`<run>-tiebreak-1`,
-`<run>-<seat>-design` for `agent-run` round-0 runs; report Neon's local
-`neon-r0.json` separately since `council-yield` resolves bare names only from
-`agent-run` receipts) for the rest. lines is insertions plus deletions from
+`<run>-<seat>-design` for round-0 runs) for the rest. lines is insertions plus deletions from
 `git diff --shortstat <base> <tree>` for round 1; alone and shared count the
 seat's verified blockers and shoulds; declined counts its findings you rejected or downgraded. It reads model,
-rounds, time and cost from the `agent-run` receipts (falling back to
-`<run>/neon-rN.json` for `agy`'s `research` subagent), appends to the
+rounds, time and cost from the `agent-run` receipts, appends to the
 machine-local `~/.local/state/council/yield.tsv`, and prints the per-round
 table (score, duration, cost). Put that table under `## Council review` with a `Rounds: N`
 line: in the PR description (never a comment) only when the user asked to
@@ -290,7 +287,6 @@ ship or update the PR, otherwise in the final reply.
 Seats are added, dropped or upgraded only through the council lane in
 `model-eval`, and the user decides. Each `agent-run` seat is one
 `agent-run ask --model` choice: changing its model or effort is a change to
-`agent-run`'s model map and this table. Neon inherits `agy`'s director model;
-Local is whatever nous serves (the local OMP profile, promoted through
-`nous-eval`), so a new local model reruns the admission pair and restarts the
+`agent-run`'s model map and this table (Neon: `AGY_MODELS`). Local is
+whatever nous serves (the local OMP profile, promoted through `nous-eval`), so a new local model reruns the admission pair and restarts the
 trial.

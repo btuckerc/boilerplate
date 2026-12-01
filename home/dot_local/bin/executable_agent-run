@@ -3,6 +3,7 @@
 import argparse
 import atexit
 import contextlib
+import collections
 import contextvars
 import datetime as dt
 import fcntl
@@ -99,6 +100,17 @@ Make no edits and spawn nothing. Return only the schema JSON.
 """
 CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high"),
                 "luna": ("gpt-6-luna", "low")}
+# Neon runs the unmodified Antigravity CLI in print mode on Tucker's sign-in, which Google's terms
+# (clause 6, 2026-12-01) allow as a subagent of another harness. The slug carries the effort.
+AGY_MODELS = {"neon": ("gemini-4-neon-high", "high")}
+# Session-only settings: the saved allow list is replaced, and shell, file writes (edit_file included)
+# and MCP are refused. agy's own terminal sandbox needs unprivileged user namespaces, which nous's
+# AppArmor withholds, so the shell is denied outright rather than sandboxed.
+AGY_SETTINGS = {"permissions": {"allow": [], "deny": ["command(*)", "write_file(*)", "mcp(*)"]},
+                "toolPermission": "always-proceed"}
+AGY_READ_TOOLS = {"read_file", "search_web", "update_steps", "finish"}
+AGY_SPAWN_TOOLS = {"invoke_subagent", "manage_subagents", "send_message"}
+MAX_AGY_PROMPT = 120 * 1024  # agy takes the prompt only as an argument; Linux caps one at 128 KiB
 DISABLE_FLAGS = ["--disable", "hooks", "--disable", "multi_agent", "--disable", "plugins",
                  "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
 CLAUDE_TOOLS = {"Read", "Grep", "Glob", "WebSearch", "WebFetch", "StructuredOutput"}
@@ -1329,6 +1341,83 @@ def verify_claude(run, meta, cwd):
     return verification
 
 
+def agy_home():
+    return Path(os.environ.get("AGENT_RUN_AGY_HOME", "~/.gemini/antigravity-cli")).expanduser()
+
+
+def verify_agy(run, meta):
+    """agy's print result plus its own conversation transcript, which the denied tools cannot write.
+
+    Every planner response must name the pinned model slug (which carries the effort). Each tool call
+    is matched in order with the step that records its outcome: anything outside AGY_READ_TOOLS
+    must have been refused by a deny rule.
+    """
+    verification = blank_verification()
+    verification.update(tools_ok=False, sandbox_evidence="deny-rules+transcript-tools",
+                        attestation_evidence="transcript", effort_evidence="model-slug")
+    issues = verification["issues"]
+    try:
+        data = json.loads(read_bytes(run / "events.jsonl"))
+    except (OSError, ValueError) as exc:
+        issues.append("agy printed no JSON result: " + str(exc))
+        return verification
+    if not isinstance(data, dict):
+        issues.append("agy result is not an object")
+        return verification
+    if data.get("status") != "SUCCESS" or data.get("finished_reason"):
+        meta["error"] = str(data.get("error") or data.get("finished_reason") or data.get("status"))
+        issues.append("agy reported failure: " + meta["error"])
+    if "structured_output" not in data:
+        issues.append("agy structured_output absent")
+    else:
+        atomic_json(run / "result.json", data["structured_output"])
+    meta["tokens"] = data.get("usage")
+    conversation = data.get("conversation_id")
+    meta["child"]["session_id"] = conversation
+    if not isinstance(conversation, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", conversation):
+        issues.append("agy conversation id absent/invalid")
+        return verification
+    transcript = agy_home() / "brain" / conversation / ".system_generated/logs/transcript.jsonl"
+    if not transcript.is_file():
+        issues.append("agy transcript not found by conversation id")
+        return verification
+    meta["child"]["transcript_path"] = str(transcript.resolve())
+    models, pending, tools_ok = [], collections.deque(), True
+    for record in jsonl(transcript, issues):
+        if record.get("type") == "PLANNER_RESPONSE":
+            models.append(record.get("model"))
+            calls = record.get("tool_calls") or []
+            if not isinstance(calls, list):
+                tools_ok = False
+                issues.append("unreadable agy tool calls")
+                continue
+            for call in calls:
+                name = call.get("name") if isinstance(call, dict) else None
+                verification["spawned_subagents"] += int(name in AGY_SPAWN_TOOLS)
+                verification["mcp_calls"] += int(isinstance(name, str) and name.startswith("mcp"))
+                pending.append(name)
+        elif record.get("source") == "MODEL" and pending:
+            name = pending.popleft()
+            refused = record.get("status") == "ERROR" and "Permission denied for " in str(record.get("error"))
+            if name not in AGY_READ_TOOLS and not refused:
+                tools_ok = False
+                issues.append(f"prohibited agy tool ran: {name}")
+    for name in pending:
+        if name not in AGY_READ_TOOLS:
+            tools_ok = False
+            issues.append(f"prohibited agy tool has no recorded outcome: {name}")
+    verification["model_ok"] = bool(models) and all(m == meta["model"] for m in models)
+    if not verification["model_ok"]:
+        issues.append("agy planner model mismatch or no planner response")
+    verification["effort_ok"] = verification["model_ok"]
+    verification["tools_ok"] = verification["sandbox_ok"] = tools_ok
+    if verification["spawned_subagents"]:
+        issues.append("worker spawned subagents")
+    if verification["mcp_calls"]:
+        issues.append("worker called MCP tools")
+    return verification
+
+
 def _no_constant(name):
     raise ValueError(f"non-JSON constant {name}")
 
@@ -1854,6 +1943,11 @@ def launch_locked(args, root, slot, runs):
     if lane == "ask":
         if args.model in CODEX_MODELS:
             model, effort = CODEX_MODELS[args.model]
+        elif args.model in AGY_MODELS:
+            model, effort = AGY_MODELS[args.model]
+            harness, sandbox = "agy", "agy-deny-rules"
+            if not (isinstance(schema, dict) and schema.get("type") == "object"):
+                raise ValueError("neon needs a schema whose root is a JSON object")
         elif not omp:
             model = "claude-opus-5-5" if args.model == "opus" else "fable"
             effort, harness, sandbox = "high", "claude", "tool-allowlist"
@@ -1874,7 +1968,7 @@ def launch_locked(args, root, slot, runs):
     atomic_bytes(run / "events.jsonl", b"")
     atomic_bytes(run / "stderr.log", b"")
     atomic_json(run / "schema.json", schema)
-    network = bool(getattr(args, "net", False))
+    network = bool(getattr(args, "net", False)) or harness == "agy"  # search_web; the model is remote
     meta = {"schema_version": 1, "run": run_id, "lane": lane, "model": model, "effort": effort,
             "sandbox": sandbox, "network": network, "repo": str(repo), "base": None, "worktree": None,
             "brief_sha256": hashlib.sha256(brief).hexdigest(), "host": socket.gethostname(),
@@ -1885,7 +1979,7 @@ def launch_locked(args, root, slot, runs):
             "state": "running", "exit_code": None, "tokens": None, "verification": blank_verification()}
     meta["worker_bytes_read"] = 0
     meta["verification"]["attestation_evidence"] = (
-        "omp-session-worker-writable" if omp else "transcript" if harness == "claude" else "rollout")
+        "omp-session-worker-writable" if omp else "transcript" if harness in {"claude", "agy"} else "rollout")
     atomic_json(run / "meta.json", meta)
     append_index(root, meta)
     interrupted = [False]
@@ -1900,11 +1994,14 @@ def launch_locked(args, root, slot, runs):
     read_token = None
     try:
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
+                        "search_web granted; shell, file writes and MCP are refused" if harness == "agy" else
                         "granted to local vLLM" if omp else
                         "granted" if network else "not granted; Codex sandbox policy applies")
         acceptance = ("The director runs the acceptance check; you cannot execute processes. "
                       "In checks_run list the checks you could not run." if lane == "local" else
                       "You cannot execute processes; never claim a check you did not run." if omp else
+                      "You cannot execute processes and read_file cannot list directories: open the paths "
+                      "the brief names; never claim a check you did not run." if harness == "agy" else
                       "Run the brief's acceptance check yourself.")
         prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {args.timeout:g} seconds. Network: {network_note}.\n"
         cwd = repo
@@ -1981,6 +2078,15 @@ def launch_locked(args, root, slot, runs):
                        "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", json.dumps(schema)]
             for directory in dict.fromkeys([str(brief_path.parent), *getattr(args, "add_dir", [])]):
                 command += ["--add-dir", str(Path(directory).expanduser().resolve())]
+        elif harness == "agy":
+            if len(prompt.encode()) > MAX_AGY_PROMPT:
+                raise ValueError(f"neon prompt is over {MAX_AGY_PROMPT} bytes (agy takes it as one argument); "
+                                 "put long evidence in files the brief names")
+            command = ["agy", "--model", model, "--mode", "plan", "--settings", json.dumps(AGY_SETTINGS),
+                       "--output-format", "json", "--json-schema", json.dumps(schema)]
+            for directory in dict.fromkeys([str(brief_path.parent), *getattr(args, "add_dir", [])]):
+                command += ["--add-dir", str(Path(directory).expanduser().resolve())]
+            command += ["-p", prompt]
         else:
             command = ["codex", "exec", "--ignore-user-config", "--ignore-rules"]
             for directory in getattr(args, "add_dir", []):
@@ -2024,6 +2130,8 @@ def launch_locked(args, root, slot, runs):
                         meta["verification"]["issues"].append("unreadable worker result: " + str(exc))
             elif harness == "claude":
                 meta["verification"] = verify_claude(run, meta, cwd)
+            elif harness == "agy":
+                meta["verification"] = verify_agy(run, meta)
             else:
                 meta["verification"] = verify_local(run, meta)
             for field in ("model_ok", "effort_ok", "sandbox_ok"):
@@ -2403,7 +2511,7 @@ def main(argv=None):
         if lane in {"sol", "local", "ask"}:
             sub.add_argument("--name")
         if lane == "ask":
-            sub.add_argument("--model", required=True, choices=[*CODEX_MODELS, "opus", "fable", "local"])
+            sub.add_argument("--model", required=True, choices=[*CODEX_MODELS, *AGY_MODELS, "opus", "fable", "local"])
             sub.add_argument("--schema")
             sub.add_argument("--add-dir", action="append", default=[], metavar="DIR")
     for lane in ("list", "show", "cancel", "gc"):

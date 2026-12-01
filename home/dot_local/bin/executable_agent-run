@@ -1924,24 +1924,38 @@ def audit_candidate(repo, given, packet):
     threats = [line[len("Threat-Model:"):].strip() for line in lines if line.startswith("Threat-Model:")]
     if len(threats) != 1 or not threats[0]:
         raise ValueError("packet must contain exactly one non-empty line starting Threat-Model: <who is untrusted and which inputs they control>")
-    return candidate, commit_range[0]
-
-
-def audit_repository(repo):
-    if not repo.exists():
-        return repo
+    base = commit_range[0]
     try:
-        common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    except (OSError, RuntimeError):
-        return repo.resolve()
+        base_type = git(repo, "cat-file", "-t", base).strip()
+    except RuntimeError as exc:
+        raise ValueError(f"audit packet base {base} must name a commit object: {exc}") from None
+    if base_type != b"commit":
+        raise ValueError(f"audit packet base {base} must name a commit object")
+    try:
+        git(repo, "merge-base", "--is-ancestor", base, candidate)
+    except RuntimeError:
+        raise ValueError(f"audit packet base {base} must be an ancestor of candidate {candidate}") from None
+    return candidate, base
+
+
+def git_common_dir(repo):
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     return Path(os.fsdecode(common.removesuffix(b"\n"))).resolve()
 
 
-def audit_admitted(root, repo, base, override):
+def legacy_audit_repository(repo):
+    if not repo.exists():
+        return repo
+    try:
+        return git_common_dir(repo)
+    except (OSError, RuntimeError):
+        return repo.resolve()
+
+
+def audit_admitted(root, repo_identity, base, override):
     if override is not None:
         return True
-    repository = audit_repository(repo)
-    repositories = {repo: repository}
+    legacy_repositories = {}
     finished = []
     try:
         with pin_directory(root) as directory:
@@ -1951,7 +1965,6 @@ def audit_admitted(root, repo, base, override):
                         meta = strict_json.decode(read_bytes(run / "meta.json").decode())
                         if (not isinstance(meta, dict) or meta.get("lane") != "audit"
                                 or meta.get("state") not in ("ok", "blockers")
-                                or not isinstance(meta.get("repo"), str)
                                 or not isinstance(meta.get("ended_at"), str)):
                             continue
                         ended_at = dt.datetime.fromisoformat(meta["ended_at"]).timestamp()
@@ -1959,10 +1972,16 @@ def audit_admitted(root, repo, base, override):
                         if (not isinstance(receipt, dict) or receipt.get("accepted") is not True
                                 or receipt.get("verdict") not in ("PASS", "BLOCK")):
                             continue
-                        recorded_repo = Path(meta["repo"])
-                        if recorded_repo not in repositories:
-                            repositories[recorded_repo] = audit_repository(recorded_repo)
-                        if repositories[recorded_repo] != repository:
+                        if "repo_identity" in meta:
+                            recorded_identity = meta["repo_identity"]
+                        elif isinstance(meta.get("repo"), str):
+                            recorded_repo = Path(meta["repo"])
+                            if recorded_repo not in legacy_repositories:
+                                legacy_repositories[recorded_repo] = str(legacy_audit_repository(recorded_repo))
+                            recorded_identity = legacy_repositories[recorded_repo]
+                        else:
+                            continue
+                        if recorded_identity != repo_identity:
                             continue
                         commit_range = audited_range(read_bytes(run / "packet.md").decode().splitlines())
                         if commit_range is not None and commit_range[0] == base:
@@ -2029,6 +2048,7 @@ def prepare(args, root, pool):
     if args.lane == "audit":  # fail before queueing for a slot
         args.audit_packet = refuse_agy_private(args.packet).read_bytes()
         args.candidate, args.audit_base = audit_candidate(repo, args.candidate, args.audit_packet)
+        args.repo_identity = str(git_common_dir(repo))
     worktree_root = os.environ.get("AGENT_RUN_WORKTREE_ROOT", "~/src/worktrees/agent")
     args.worktree_root = Path(worktree_root).expanduser().resolve()
     refuse_writable_state(root, args.worktree_root, args.run_id)
@@ -2057,7 +2077,7 @@ def launch(args):
         raise ValueError("name must be 1-128 letters, digits, underscores or hyphens")
     args.run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S") + f"-{args.lane}-{args.name}"
     repo = prepare(args, root, pool)
-    if args.lane == "audit" and not audit_admitted(root, repo, args.audit_base, args.override):
+    if args.lane == "audit" and not audit_admitted(root, args.repo_identity, args.audit_base, args.override):
         return 76
     check_quota = pool != "local" and not args.ignore_quota
     quota = quota_admitted(pool) if check_quota else True
@@ -2081,7 +2101,7 @@ def launch(args):
     with slot:
         if waited:  # recheck the repository as it is now
             repo = prepare(args, root, pool)
-            if args.lane == "audit" and not audit_admitted(root, repo, args.audit_base, args.override):
+            if args.lane == "audit" and not audit_admitted(root, args.repo_identity, args.audit_base, args.override):
                 return 76
             if check_quota and quota_admitted(pool, note_unknown=quota is not None) is False:
                 return 77
@@ -2148,8 +2168,10 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             "pid": None, "pgid": None, "runner_pid": os.getpid(), "runner_start": process_start(os.getpid()),
             "started_at": now(), "ended_at": None,
             "state": "running", "exit_code": None, "tokens": None, "verification": blank_verification()}
-    if lane == "audit" and args.override is not None:
-        meta["audit_override"] = args.override
+    if lane == "audit":
+        meta["repo_identity"] = args.repo_identity
+        if args.override is not None:
+            meta["audit_override"] = args.override
     meta["worker_bytes_read"] = 0
     meta["verification"]["attestation_evidence"] = (
         "omp-session-worker-writable" if omp else "transcript" if harness in {"claude", "agy"} else "rollout")
@@ -2608,7 +2630,7 @@ def accept(args, root):
             interrupted = True
 
         with contextlib.ExitStack() as check:
-            for sig in (signal.SIGTERM, signal.SIGINT):
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 check.callback(signal.signal, sig, signal.signal(sig, interrupt))
             log_path = run / "accept-check.log"
             atomic_bytes(log_path, b"")
@@ -2697,8 +2719,7 @@ def accept(args, root):
         target = Path(os.fsdecode(top)).resolve()
         if not args.keep and meta.get("worktree") and target == Path(meta["worktree"]).resolve():
             raise ValueError("accept target is the worker worktree. Use --keep to retain it.")
-        target_key = hashlib.sha256(os.fsencode(target)).hexdigest()
-        lock = files.enter_context(open_lock(root / f".accept-{target_key}.lock"))
+        lock = files.enter_context(open_lock(git_common_dir(target) / "agent-run-accept.lock"))
         fcntl.flock(lock, fcntl.LOCK_EX)
         head = git(target, "rev-parse", "--verify", "HEAD").decode().strip()
         base_matched = head == meta["base"]
@@ -2774,9 +2795,23 @@ def accept(args, root):
                             change += "\n" + recovery(restorable)
                 raise RuntimeError(f"git apply failed: {diagnostic(exc)}\n{change}") from exc
 
-        meta["accept"] = receipt
         receipt.update(phase="applied", applied=True, at=now())
-        atomic_json(run / "meta.json", meta)
+        if not resumed:
+            atomic_json(run / "meta.json", meta)
+        if not args.no_check:
+            pathspecs = [f":(literal){path}" for path in sorted(paths)]
+            changed = git(target, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none",
+                          "--", *pathspecs)
+            # A deleted path can reappear as an untracked file that diff omits.
+            untracked = git(target, "ls-files", "--others", "-z", "--", *pathspecs)
+            mismatches = set((changed + untracked).split(b"\0")) - {b""}
+            if mismatches:
+                names = ", ".join(repr(os.fsdecode(path)) for path in sorted(mismatches))
+                raise ValueError(f"patch paths differ from the index: {names}; stage or restore them, then rerun accept")
+        if resumed:
+            # Preserve the earlier check record until the retry clears preflight.
+            meta["accept"] = receipt
+            atomic_json(run / "meta.json", meta)
         verdict = "skipped"
         failure = None
         if not args.no_check:
@@ -2790,6 +2825,11 @@ def accept(args, root):
                 failure = {"fail": "repo-check failed", "timeout": "repo-check timed out",
                            "error": "repo-check reported an error",
                            "interrupted": "acceptance check interrupted"}.get(verdict)
+                if verdict == "none" and any(
+                    str(path) in {"mise.toml", ".mise.toml"}
+                    or str(path).startswith((".mise/", "mise/", ".config/mise/")) for path in paths
+                ):
+                    failure = "patch changed or removed the check definition; review it"
             receipt["check_seconds"] = time.monotonic() - started
         receipt.update(check=verdict, at=now())
         atomic_json(run / "meta.json", meta)

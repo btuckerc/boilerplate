@@ -39,6 +39,12 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
 
 
+@pytest.fixture(autouse=True)
+def director_environment(monkeypatch):
+    for key in ("AGENT_RUN_CHILD", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"):
+        monkeypatch.delenv(key, raising=False)
+
+
 REAL_TMP_TESTS = {"test_r2_refuses_real_tmp_repo_before_dispatch", "test_a3_state_temp_overlap_refused_without_state"}
 
 
@@ -216,6 +222,10 @@ if mode == "edit":
     (cwd / "new.bin").write_bytes(b"\x00new\xff")
     (cwd / "worker.ignored").write_text("ignored worker output")
     (cwd / "blob.bin").write_bytes(b"\x00changed\xff")
+    if extra := os.environ.get("FAKE_EDIT_PATH"):
+        path = cwd / extra
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("new file\n")
     index = pathlib.Path(subprocess_output := __import__('subprocess').check_output(["git", "-C", str(cwd), "rev-parse", "--git-path", "index"]).decode().strip())
     if not index.is_absolute(): index = cwd / index
     pathlib.Path(os.environ["FAKE_INDEX"]).write_bytes(index.read_bytes())
@@ -354,9 +364,11 @@ def test_patch_has_untracked_deleted_binary_and_preserves_both_indexes(repo, env
 
 
 @pytest.fixture
-def accept_worker(repo, environment):
+def accept_worker(repo, environment, request):
     env, brief = environment
     env["FAKE_MODE"] = "edit"
+    if path := getattr(request, "param", None):
+        env["FAKE_EDIT_PATH"] = path
     result = invoke(environment, "sol", "--repo", repo, "--brief", brief)
     assert result.returncode == 0, result.stdout + result.stderr
     check = Path(env["PATH"].split(os.pathsep)[0]) / "repo-check"
@@ -373,6 +385,8 @@ assert os.environ["HOME"] == os.environ["FAKE_CHECK_HOME"]
 assert os.environ["MISE_AUTO_INSTALL"] == "0"
 assert (target / "untracked.txt").is_file()
 verdict = os.environ.get("FAKE_CHECK_RESULT", "PASS")
+if path := os.environ.get("FAKE_CHECK_FIXED_FILE"):
+    verdict = "PASS" if (target / path).read_text() == "fixed\n" else "FAIL"
 if verdict != "NONE":
     print("check stdout", flush=True)
     print("check stderr", file=sys.stderr, flush=True)
@@ -471,6 +485,20 @@ def test_accept_no_check_task_marks_unchecked_and_gcs(environment, accept_worker
     assert not Path(meta["worktree"]).exists()
 
 
+@pytest.mark.parametrize("accept_worker", ["mise.toml", ".mise.toml", ".mise/tasks/check", "mise/tasks/check",
+                                           ".config/mise/conf.d/check.toml"], indirect=True)
+def test_accept_none_after_check_definition_change_keeps_run(environment, accept_worker):
+    run, meta = accept_worker
+    env, _ = environment
+    env["FAKE_CHECK_RESULT"] = "NONE"
+    result = invoke(environment, "accept", meta["run"])
+    assert result.returncode == 1
+    assert "patch changed or removed the check definition; review it" in result.stderr
+    receipt = json.loads((run / "meta.json").read_text())
+    assert receipt["accept"]["applied"] is True and receipt["accept"]["check"] == "none"
+    assert not receipt.get("gc_at") and Path(meta["worktree"]).is_dir()
+
+
 def second_accept_run(repo, environment, run):
     _, brief = environment
     result = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "second")
@@ -490,20 +518,28 @@ def wait_for_accept_output(path, expected=None):
     pytest.fail(f"{path} did not receive {expected or 'output'}")
 
 
-def test_accept_same_target_serializes_different_runs_through_the_check(repo, environment, accept_worker, tmp_path):
+def test_accept_same_target_serializes_across_receipt_roots(repo, environment, accept_worker, tmp_path):
     run, meta = accept_worker
-    env, _ = environment
-    other_id = second_accept_run(repo, environment, run)
+    env, brief = environment
+    other_env = dict(env, AGENT_RUN_HOME=str(tmp_path / "other-runs"))
+    other_environment = other_env, brief
+    result = invoke(other_environment, "sol", "--repo", repo, "--brief", brief, "--name", "second")
+    assert result.returncode == 0, result.stdout + result.stderr
+    _, other_meta = last_run(other_environment)
+    target = tmp_path / "target"
+    git(repo, "worktree", "add", "--detach", str(target), meta["base"])
     gate = tmp_path / "release-check"
     alias = tmp_path / "target-alias"
-    alias.symlink_to(repo, target_is_directory=True)
+    alias.symlink_to(target, target_is_directory=True)
     env["FAKE_CHECK_GATE"] = str(gate)
     command = [sys.executable, str(RUN), "accept"]
-    output = {"env": env, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
-    with subprocess.Popen([*command, meta["run"]], **output) as first:
+    output = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    with subprocess.Popen([*command, meta["run"], "--into", str(target)], env=env, **output) as first:
         try:
             wait_for_accept_output(run / "accept-check.log", "check stdout")
-            with subprocess.Popen([*command, other_id, "--into", str(alias), "--no-check"], **output) as second:
+            assert (repo / ".git/agent-run-accept.lock").is_file()
+            with subprocess.Popen([*command, other_meta["run"], "--into", str(alias), "--no-check"],
+                                  env=other_env, **output) as second:
                 try:
                     with pytest.raises(subprocess.TimeoutExpired):
                         second.communicate(timeout=0.5)
@@ -569,7 +605,7 @@ def test_accept_gc_waits_for_the_same_run_only(repo, environment, accept_worker,
     assert receipt["accept"]["check"] == "pass" and receipt["gc_at"]
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
 def test_accept_interrupts_the_check_group_and_retries(repo, environment, accept_worker, tmp_path, sig):
     run, meta = accept_worker
     env, _ = environment
@@ -604,6 +640,38 @@ def test_accept_interrupts_the_check_group_and_retries(repo, environment, accept
     assert (repo / ".git/index").read_bytes() == index
     receipt = json.loads((run / "meta.json").read_text())
     assert receipt["accept"]["check"] == "pass" and receipt["gc_at"]
+
+
+@pytest.mark.parametrize("accept_worker", ["broken[1].txt"], indirect=True)
+def test_accept_refuses_retry_with_worktree_only_fix(repo, environment, accept_worker, tmp_path):
+    run, meta = accept_worker
+    env, _ = environment
+    name = env["FAKE_EDIT_PATH"]
+    marker = tmp_path / "check-child"
+    env.update(FAKE_CHECK_CHILD=str(marker), FAKE_CHECK_FIXED_FILE=name)
+    with subprocess.Popen([sys.executable, str(RUN), "accept", meta["run"]], env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as accept:
+        try:
+            wait_for_accept_output(marker)
+        finally:
+            accept.send_signal(signal.SIGTERM)
+        _, stderr = accept.communicate(timeout=5)
+        assert accept.returncode == 1 and "acceptance check interrupted" in stderr
+    prior_receipt = json.loads((run / "meta.json").read_text())["accept"]
+    prior_log = (run / "accept-check.log").read_bytes()
+
+    env.pop("FAKE_CHECK_CHILD")
+    (repo / name).write_text("fixed\n")
+    (repo / "delete.txt").write_text("restored only in the worktree\n")
+    assert git(repo, "show", f":{name}") == b"new file\n"
+    result = invoke(environment, "accept", meta["run"])
+    assert result.returncode == 1
+    assert name in result.stderr and "delete.txt" in result.stderr
+    assert "stage or restore them, then rerun accept" in result.stderr
+    assert not result.stdout and (run / "accept-check.log").read_bytes() == prior_log
+    receipt = json.loads((run / "meta.json").read_text())
+    assert receipt["accept"] == prior_receipt and prior_receipt["check"] == "interrupted"
+    assert not receipt.get("gc_at") and Path(meta["worktree"]).is_dir()
 
 
 @pytest.mark.parametrize("staged", [False, True])
@@ -1036,8 +1104,12 @@ def test_audit_cap_shares_git_common_dir_and_uses_the_packet_base(repo, environm
         assert p.returncode == 1, p.stdout + p.stderr
         receipt = json.loads(p.stdout)["result"]
         assert receipt["accepted"] is True, p.stdout + p.stderr
-        tree = Path(env["AGENT_RUN_HOME"]) / receipt["run"] / "tree"
-        assert (tree / "keep.txt").read_text() == "original\n"
+        run = Path(env["AGENT_RUN_HOME"]) / receipt["run"]
+        assert (run / "tree/keep.txt").read_text() == "original\n"
+        if caller == linked:  # Exercise the path fallback for older receipts.
+            meta = json.loads((run / "meta.json").read_text())
+            del meta["repo_identity"]
+            runner.atomic_json(run / "meta.json", meta)
     for caller in (repo, subdir, linked):
         p = audit(caller, base, candidate)
         assert p.returncode == 76, p.stdout + p.stderr
@@ -1047,6 +1119,54 @@ def test_audit_cap_shares_git_common_dir_and_uses_the_packet_base(repo, environm
     assert p.returncode == 0, p.stdout + p.stderr
     p = audit(linked, base, candidate)
     assert p.returncode == 76, p.stdout + p.stderr
+
+
+def test_audit_cap_keeps_identity_when_linked_worktree_is_removed(repo, environment):
+    env, packet = environment
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
+    linked = repo.with_name("linked")
+    git(repo, "worktree", "add", "--detach", str(linked), candidate)
+    audit = ("audit", "--packet", packet, "--candidate", candidate, "--wait", "0", "--json")
+    env["FAKE_MODE"] = "audit-block"
+    blocked_runs = []
+    for _ in range(2):
+        p = invoke(environment, *audit, "--repo", linked)
+        assert p.returncode == 1, p.stdout + p.stderr
+        receipt = json.loads(p.stdout)["result"]
+        assert receipt["accepted"] is True and receipt["verdict"] == "BLOCK"
+        blocked_runs.append(receipt["run"])
+        meta = json.loads((Path(env["AGENT_RUN_HOME"]) / receipt["run"] / "meta.json").read_text())
+        assert meta["repo"] == str(linked) and meta["repo_identity"] == str(repo / ".git")
+    git(repo, "worktree", "remove", str(linked))
+    assert not linked.exists()
+
+    env["FAKE_MODE"] = "ok"
+    p = invoke(environment, *audit, "--repo", repo)
+    assert p.returncode == 76 and "take it to Tucker" in p.stderr
+    assert all(run_id in p.stderr for run_id in blocked_runs)
+    assert Path(env["FAKE_QUOTA_CALLED"]).read_text().splitlines() == ["codex"] * 2
+
+
+@pytest.mark.parametrize("base_kind", ["missing", "blob", "descendant"])
+def test_audit_refuses_invalid_packet_base_before_queueing(repo, environment, base_kind):
+    env, packet = environment
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    if base_kind == "descendant":
+        git(repo, "commit", "--allow-empty", "-qm", "later commit")
+        base = git(repo, "rev-parse", "HEAD").decode().strip()
+    elif base_kind == "blob":
+        base = git(repo, "rev-parse", "HEAD:keep.txt").decode().strip()
+    else:
+        base = "1" * 40
+    packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+
+    p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo)
+    assert p.returncode == 1 and f"audit packet base {base}" in p.stderr
+    expected = f"must be an ancestor of candidate {candidate}" if base_kind == "descendant" else "must name a commit object"
+    assert expected in p.stderr
+    assert not Path(env["AGENT_RUN_HOME"]).exists()
+    assert not Path(env["FAKE_QUOTA_CALLED"]).exists() and not Path(env["FAKE_CALLED"]).exists()
 
 
 def test_audit_cancel_at_finalization_invalidates_the_receipt(repo, environment, monkeypatch):

@@ -36,46 +36,30 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   (it cannot list directories or search files, so its brief names every file;
   see Rounds). `agent-run` fixes model and effort; no
   seat takes a temperature: diversity is model family, effort and emphasis.
-- Availability: Local needs Linux bwrap and the nous endpoint (on a GPU lease
-  the endpoint answers 503 and the seat is skipped). It runs with
-  `--timeout 900 --wait 0` (trial settings) so it never holds a round: exit 75
-  (local slots busy) or a timeout is a skip. With the brief's 12-tool-call
-  budget it finished 4 of 6 inputs of 1,300-2,500 lines in 6-10 minutes; the
-  failures were its 16,384-token output cap and whole-file design reads, so
-  give it a diff and keep its findings few. Expect high precision, low recall. A Local skip, for any reason here or below, is reported under seat
-  availability but does not by itself make the council incomplete. Neon sits
-  under any director (Google's Antigravity terms allow calling `agy` from
-  another harness since 2026-12-01) and needs `agy` installed and signed in.
-  Every seat other than Local, Neon included, that is unavailable is reported
-  under seat availability, never substituted, and the council continues
-  incomplete.
-- A usable `agent-run` receipt has `model_ok`, `effort_ok` and `sandbox_ok` all
-  true: Codex uses rollout evidence; Claude uses API-request effort/model and
-  prompt-snapshot tool evidence; Local uses session changes plus runner-attested
-  bwrap (worker-writable, not independent attestation); Neon uses its `agy`
-  conversation transcript (the model slug carries the effort, and any tool call
-  outside its three tools fails the receipt). Missing evidence is unverified,
-  not assumed.
-- Run `agent-quota` (percent used) before each round and skip a seat whose pool is over 90% used
-  (Fable and Opus share the Claude 7-day pool with Claude Code; Claude has no
-  5-hour limit; Neon uses the `agy gemini` pool in `agent-quota` output and is
-  skipped when its 7d or 5h figure is over 90%; Local has no quota). Also skip a seat whose run ends other than
-  `ok`, times out, or reports a verification issue (another model served).
-  Report each skip, with the pool's reset time from `agent-quota --json`, and never substitute; a skip other than Local's leaves the
-  council incomplete.
-  `claude no-snapshot` means the Claude pool is unknown: say so rather than
-  treating it as measured; `agy unknown` likewise means Neon's pool is unknown
-  (Neon still sits; say so).
-- Local is on trial: after five scored councils on the current local model,
-  put its `council-yield summary` row (verified findings it alone found,
-  declined rate) to Tucker for keep or drop, with the councils that skipped
-  it and why (`agent-run list` shows each `-local-` run's state).
+- Availability: Local needs Linux bwrap and the nous endpoint (a GPU lease
+  makes it answer 503). It runs with `--timeout 900 --wait 0` so it never holds
+  a round: exit 75 or a timeout is a skip. Give it a diff, not whole files, and
+  expect few, precise findings; its trial and measurements are in
+  [references/local-seat.md](references/local-seat.md). A Local skip is
+  reported but does not make the council incomplete. Neon needs `agy`
+  installed and signed in. Any other unavailable seat is reported, never
+  substituted, and the council continues incomplete.
+- A usable receipt has `model_ok`, `effort_ok` and `sandbox_ok` all true;
+  missing evidence is unverified, not assumed.
+- Run `agent-quota` before each round and skip a seat whose pool is over 90%
+  used (Fable and Opus share the Claude pool with Claude Code; Neon uses the
+  `agy gemini` pool, 7d or 5h; Local has no quota). `no-snapshot` or `unknown`
+  means unmeasured: say so, and the seat still sits. Also skip a seat whose
+  run ends other than `ok`, times out, or reports a verification issue.
+  Report each skip with the pool's reset time from `agent-quota --json`; a
+  skip other than Local's leaves the council incomplete.
 
 ## Packet
 
 Before round 1, fix known issues and run the checks: seats review the current
 work, never known-broken code. Seats read from the run directory
-`~/.local/state/council/<YYYY-MM-DD>-<slug>/` and, for context, a tree export:
+`~/.local/state/council/<YYYY-MM-DD>-<slug>/` (`<run-path>` in briefs: its
+expanded absolute path, never `~`) and, for context, a tree export:
 `mkdir <run>/tree-rN && git archive <tree> | tar -x -C <run>/tree-rN`. Seats
 start in that export (`--repo <run>/tree-rN`), so later edits to your working
 tree cannot leak into a round.
@@ -152,7 +136,7 @@ the result JSON from there. Round-1 brief, with a distinct id letter per seat:
 
 ```
 Council seat, round 1. Review only.
-Packet: ~/.local/state/council/<run>/packet.md and diff-r1.patch.
+Packet: <run-path>/packet.md and <run-path>/diff-r1.patch.
 Emphasis: <emphasis>. Still cover correctness, scope and user outcome.
 Judge from the code and evidence, not from other reviewers' findings.
 In top_risk, name the single most likely way this ships broken or fails the
@@ -199,12 +183,12 @@ round and bounce, also ends with the budget line from Rounds, and a Neon brief
 with its `Files:` line):
 
 ```
-Council seat, round N. Review only. Packet: ~/.local/state/council/<run>/packet.md.
+Council seat, round N. Review only. Packet: <run-path>/packet.md.
 Emphasis: <emphasis>. Still cover correctness, scope and user outcome.
-Tree <id> in <run>/tree-rN; delta: <run>/delta-rN.patch (a seat returning
+Tree <id> in <run-path>/tree-rN; delta: <run-path>/delta-rN.patch (a seat returning
 from sitting out gets `git diff <tree it last reviewed> <tree>` instead).
 Checks: <raw output or path>; captures: <latest applicable paths + layout checks, if appearance changed since packet.md>.
-Your last result: <run>/<that seat's previous result.json, copied>.
+Your last result: <run-path>/<that seat's previous result.json, copied>.
 Your rows: <id, disposition, evidence>.
 Mark each of your ids resolved or open, raise new findings on changed code or
 any blocker or should you missed in scope, and re-score, listing in basis

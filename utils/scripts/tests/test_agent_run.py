@@ -355,45 +355,58 @@ def accept_worker(repo, environment):
     env["FAKE_MODE"] = "edit"
     result = invoke(environment, "sol", "--repo", repo, "--brief", brief)
     assert result.returncode == 0, result.stdout + result.stderr
-    mise = Path(env["PATH"].split(os.pathsep)[0]) / "mise"
-    mise.write_text("""#!/usr/bin/env python3
-import os, sys, time
+    check = Path(env["PATH"].split(os.pathsep)[0]) / "repo-check"
+    check.write_text(r'''#!/usr/bin/env python3
+import os, signal, subprocess, sys, time
 from pathlib import Path
 
-if sys.argv[1:] == ["tasks", "ls", "--json"]:
-    print(os.environ.get("FAKE_MISE_TASKS", "[]"))
-elif sys.argv[1:] == ["run", "check"]:
-    assert Path.cwd() == Path(os.environ["FAKE_MISE_TARGET"])
-    assert os.environ["OPENAI_API_KEY"] == "test-not-a-key"
-    assert Path("untracked.txt").is_file()
+target = Path.cwd()
+assert sys.argv[1:] == ["run", str(target), "--timeout", os.environ.get("FAKE_CHECK_TIMEOUT", "900")]
+assert all(key not in os.environ for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDECODE",
+                                             "CODEX_THREAD_ID", "PI_SESSION_FILE", "AGENT_RUN_CHILD"))
+assert os.environ["PATH"] == os.environ["FAKE_CHECK_PATH"]
+assert os.environ["HOME"] == os.environ["FAKE_CHECK_HOME"]
+assert os.environ["MISE_AUTO_INSTALL"] == "0"
+assert (target / "untracked.txt").is_file()
+verdict = os.environ.get("FAKE_CHECK_RESULT", "PASS")
+if verdict != "NONE":
     print("check stdout", flush=True)
     print("check stderr", file=sys.stderr, flush=True)
-    if gate := os.environ.get("FAKE_MISE_GATE"):
-        while not Path(gate).exists():
-            time.sleep(0.02)
-    if os.environ.get("FAKE_MISE_SLEEP"):
-        time.sleep(60)
-    sys.exit(int(os.environ.get("FAKE_MISE_EXIT", "0")))
-else:
-    sys.exit(99)
-""")
-    mise.chmod(0o755)
-    env["FAKE_MISE_TARGET"] = str(repo)
+if marker := os.environ.get("FAKE_CHECK_CHILD"):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    child = """import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(60)
+"""
+    subprocess.Popen([sys.executable, "-c", child, marker])
+    time.sleep(60)
+if gate := os.environ.get("FAKE_CHECK_GATE"):
+    while not Path(gate).exists():
+        time.sleep(0.02)
+print(f"check: {verdict} (stub)")
+code = {"PASS": 0, "FAIL": 1, "TIMEOUT": 124, "NONE": 0, "ERROR": 2}[verdict]
+sys.exit(int(os.environ.get("FAKE_CHECK_EXIT", code)))
+''')
+    check.chmod(0o755)
+    env.update(FAKE_CHECK_PATH=env["PATH"], FAKE_CHECK_HOME=env["HOME"], MISE_AUTO_INSTALL="1")
     return last_run(environment)
 
 
 def test_accept_applies_checks_with_director_environment_and_gcs(repo, environment, accept_worker):
     run, meta = accept_worker
     env, _ = environment
-    env.update(FAKE_MISE_TASKS='[{"name": "check"}]', AGENT_LOCAL_ONLY="1")
+    env["AGENT_LOCAL_ONLY"] = "1"
     result = invoke(environment, "accept", meta["run"])
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "check stdout\ncheck stderr\n" in result.stdout
-    assert (run / "accept-check.log").read_text() == "check stdout\ncheck stderr\n"
+    output = "check stdout\ncheck stderr\ncheck: PASS (stub)\n"
+    assert result.stdout == output + f"accepted {meta['run']} into {repo}: check pass; staged, not committed\n"
+    assert (run / "accept-check.log").read_text() == output
     receipt = json.loads((run / "meta.json").read_text())
     accepted = receipt["accept"]
     assert accepted["target"] == str(repo) and accepted["base_matched"] is True
-    assert accepted["applied"] is True and accepted["check"] == "pass"
+    assert accepted["phase"] == "applied" and accepted["applied"] is True and accepted["check"] == "pass"
     assert accepted["check_seconds"] > 0 and accepted["at"]
     assert receipt["gc_at"] and not Path(meta["worktree"]).exists()
     assert (run / "result.patch").is_file()
@@ -402,69 +415,91 @@ def test_accept_applies_checks_with_director_environment_and_gcs(repo, environme
     assert not git(repo, "diff")
 
 
-def test_accept_failed_check_keeps_patch_and_prints_path_limited_revert(repo, environment, accept_worker):
+@pytest.mark.parametrize("exit_code", ["1", "7"])
+def test_accept_failed_check_keeps_patch_and_prints_path_limited_revert(repo, environment, accept_worker, exit_code):
     run, meta = accept_worker
     env, _ = environment
-    # The TOML fallback must work without a discoverable task from mise.
-    (repo / ".mise.toml").write_text('[tasks.check]\nrun = "echo check"\n')
-    env["FAKE_MISE_EXIT"] = "7"
+    env.update(FAKE_CHECK_RESULT="FAIL", FAKE_CHECK_EXIT=exit_code)
     (repo / "director.txt").write_text("unrelated staged change\n")
     git(repo, "add", "director.txt")
     result = invoke(environment, "accept", meta["run"])
     assert result.returncode == 1
-    assert "mise run check exited 7" in result.stderr
-    assert "restore --source=HEAD --staged --worktree" in result.stderr
+    assert "repo-check failed" in result.stderr
+    assert "restore --staged --worktree --source=HEAD --" in result.stderr
+    assert "director.txt" not in result.stderr and "reset" not in result.stderr
     receipt = json.loads((run / "meta.json").read_text())
     assert receipt["accept"]["applied"] is True and receipt["accept"]["check"] == "fail"
     assert not receipt.get("gc_at") and Path(meta["worktree"]).is_dir()
     assert (repo / "untracked.txt").is_file()
     assert "check stderr" in (run / "accept-check.log").read_text()
     subprocess.run(result.stderr.splitlines()[-1].strip(), shell=True, executable="/bin/bash", check=True)
-    assert git(repo, "status", "--porcelain") == b"A  director.txt\n?? .mise.toml\n"
+    assert git(repo, "status", "--porcelain") == b"A  director.txt\n"
 
 
-def test_accept_check_timeout_logs_output_and_records_failure(environment, accept_worker):
+@pytest.mark.parametrize(("verdict", "exit_code", "check", "message"), [
+    ("TIMEOUT", "124", "timeout", "timed out"),
+    ("FAIL", "124", "timeout", "timed out"),
+    ("ERROR", "2", "error", "reported an error"),
+])
+def test_accept_check_unsuccessful_result(environment, accept_worker, verdict, exit_code, check, message):
     run, meta = accept_worker
     env, _ = environment
-    env.update(FAKE_MISE_TASKS='[{"name": "check"}]', FAKE_MISE_SLEEP="1")
+    env.update(FAKE_CHECK_RESULT=verdict, FAKE_CHECK_EXIT=exit_code, FAKE_CHECK_TIMEOUT="1.0")
     result = invoke(environment, "accept", meta["run"], "--check-timeout", 1)
     assert result.returncode == 1
-    assert "timed out" in result.stderr
+    assert message in result.stderr
     assert "check stdout" in (run / "accept-check.log").read_text()
     receipt = json.loads((run / "meta.json").read_text())
-    assert receipt["accept"]["check"] == "fail" and receipt["accept"]["applied"] is True
+    assert receipt["accept"]["check"] == check and receipt["accept"]["applied"] is True
     assert Path(meta["worktree"]).is_dir()
 
 
 def test_accept_no_check_task_marks_unchecked_and_gcs(environment, accept_worker):
     run, meta = accept_worker
+    env, _ = environment
+    env["FAKE_CHECK_RESULT"] = "NONE"
     result = invoke(environment, "accept", meta["run"])
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "no check task: unchecked" in result.stdout
+    assert "check none; staged, not committed" in result.stdout
     receipt = json.loads((run / "meta.json").read_text())
-    assert receipt["accept"]["check"] == "none" and receipt["accept"]["check_seconds"] == 0
-    assert not (run / "accept-check.log").exists() and not Path(meta["worktree"]).exists()
+    assert receipt["accept"]["check"] == "none" and receipt["accept"]["check_seconds"] > 0
+    assert (run / "accept-check.log").read_text() == "check: NONE (stub)\n"
+    assert not Path(meta["worktree"]).exists()
 
 
-def test_accept_serializes_different_runs_through_the_check(repo, environment, accept_worker, tmp_path):
-    run, meta = accept_worker
-    env, brief = environment
+def second_accept_run(repo, environment, run):
+    _, brief = environment
     result = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "second")
     assert result.returncode == 0, result.stdout + result.stderr
     other = next(path for path in run.parent.glob("*/meta.json") if path.parent != run)
-    other_id = json.loads(other.read_text())["run"]
+    return json.loads(other.read_text())["run"]
+
+
+def wait_for_accept_output(path, expected=None):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with contextlib.suppress(FileNotFoundError):
+            output = path.read_text()
+            if output and (expected is None or expected in output):
+                return output
+        time.sleep(0.02)
+    pytest.fail(f"{path} did not receive {expected or 'output'}")
+
+
+def test_accept_same_target_serializes_different_runs_through_the_check(repo, environment, accept_worker, tmp_path):
+    run, meta = accept_worker
+    env, _ = environment
+    other_id = second_accept_run(repo, environment, run)
     gate = tmp_path / "release-check"
-    env.update(FAKE_MISE_TASKS='[{"name": "check"}]', FAKE_MISE_GATE=str(gate))
+    alias = tmp_path / "target-alias"
+    alias.symlink_to(repo, target_is_directory=True)
+    env["FAKE_CHECK_GATE"] = str(gate)
     command = [sys.executable, str(RUN), "accept"]
     output = {"env": env, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
-    with subprocess.Popen([*command, meta["run"], "--check-timeout", "10"], **output) as first:
+    with subprocess.Popen([*command, meta["run"]], **output) as first:
         try:
-            log = run / "accept-check.log"
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and not (log.exists() and "check stdout" in log.read_text()):
-                time.sleep(0.02)
-            assert log.exists() and "check stdout" in log.read_text()
-            with subprocess.Popen([*command, other_id, "--no-check"], **output) as second:
+            wait_for_accept_output(run / "accept-check.log", "check stdout")
+            with subprocess.Popen([*command, other_id, "--into", str(alias), "--no-check"], **output) as second:
                 try:
                     with pytest.raises(subprocess.TimeoutExpired):
                         second.communicate(timeout=0.5)
@@ -476,6 +511,95 @@ def test_accept_serializes_different_runs_through_the_check(repo, environment, a
             gate.touch()
         stdout, stderr = first.communicate(timeout=5)
         assert first.returncode == 0, stdout + stderr
+
+
+def test_accept_different_targets_check_concurrently(repo, environment, accept_worker, tmp_path):
+    run, meta = accept_worker
+    env, _ = environment
+    other_id = second_accept_run(repo, environment, run)
+    target = tmp_path / "other checkout"
+    git(repo, "clone", "-q", str(repo), str(target))
+    gate = tmp_path / "release-check"
+    env["FAKE_CHECK_GATE"] = str(gate)
+    command = [sys.executable, str(RUN), "accept"]
+    output = {"env": env, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    with subprocess.Popen([*command, meta["run"]], **output) as first, \
+            subprocess.Popen([*command, other_id, "--into", str(target)], **output) as second:
+        try:
+            wait_for_accept_output(run / "accept-check.log", "check stdout")
+            wait_for_accept_output(run.parent / other_id / "accept-check.log", "check stdout")
+            assert first.poll() is None and second.poll() is None
+        finally:
+            gate.touch()
+        for proc in (first, second):
+            stdout, stderr = proc.communicate(timeout=5)
+            assert proc.returncode == 0, stdout + stderr
+
+
+def test_accept_gc_waits_for_the_same_run_only(repo, environment, accept_worker, tmp_path):
+    run, meta = accept_worker
+    env, _ = environment
+    other_id = second_accept_run(repo, environment, run)
+    gate = tmp_path / "release-check"
+    env["FAKE_CHECK_GATE"] = str(gate)
+    command = [sys.executable, str(RUN)]
+    output = {"env": env, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    with subprocess.Popen([*command, "accept", meta["run"], "--keep"], **output) as accept:
+        try:
+            wait_for_accept_output(run / "accept-check.log", "check stdout")
+            with subprocess.Popen([*command, "gc", meta["run"]], **output) as gc:
+                try:
+                    with pytest.raises(subprocess.TimeoutExpired):
+                        gc.communicate(timeout=0.5)
+                    result = invoke(environment, "gc", other_id, timeout=5)
+                    assert result.returncode == 0, result.stdout + result.stderr
+                finally:
+                    gate.touch()
+                stdout, stderr = gc.communicate(timeout=5)
+                assert gc.returncode == 0, stdout + stderr
+        finally:
+            gate.touch()
+        stdout, stderr = accept.communicate(timeout=5)
+        assert accept.returncode == 0, stdout + stderr
+    receipt = json.loads((run / "meta.json").read_text())
+    assert receipt["accept"]["check"] == "pass" and receipt["gc_at"]
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_accept_interrupts_the_check_group_and_retries(repo, environment, accept_worker, tmp_path, sig):
+    run, meta = accept_worker
+    env, _ = environment
+    marker = tmp_path / "check-child"
+    env["FAKE_CHECK_CHILD"] = str(marker)
+    with subprocess.Popen([sys.executable, str(RUN), "accept", meta["run"]], env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as accept:
+        try:
+            child = int(wait_for_accept_output(marker))
+            applied = json.loads((run / "meta.json").read_text())["accept"]
+            assert applied["phase"] == "applied" and applied["applied"] is True and applied["check"] is None
+            assert applied["target"] == str(repo) and applied["base_matched"] is True
+        finally:
+            accept.send_signal(sig)
+        _, stderr = accept.communicate(timeout=5)
+        assert accept.returncode == 1 and "acceptance check interrupted" in stderr
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        status = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True).stdout.strip()
+        if not status or status.startswith(b"Z"):
+            break
+        time.sleep(0.02)
+    else:
+        os.kill(child, signal.SIGKILL)
+        pytest.fail("the check's child survived interruption")
+    receipt = json.loads((run / "meta.json").read_text())
+    assert receipt["accept"]["check"] == "interrupted" and not receipt.get("gc_at")
+    index = (repo / ".git/index").read_bytes()
+    env.pop("FAKE_CHECK_CHILD")
+    result = invoke(environment, "accept", meta["run"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (repo / ".git/index").read_bytes() == index
+    receipt = json.loads((run / "meta.json").read_text())
+    assert receipt["accept"]["check"] == "pass" and receipt["gc_at"]
 
 
 @pytest.mark.parametrize("staged", [False, True])
@@ -491,6 +615,94 @@ def test_accept_refuses_dirty_overlapping_target(repo, environment, accept_worke
     assert git(repo, "status", "--porcelain") == before
     assert (repo / "delete.txt").read_text() == "director edit\n"
     assert Path(meta["worktree"]).is_dir() and not (run / "accept-check.log").exists()
+
+
+def test_accept_allows_ignored_file_overlapping_gitlink(repo, environment, accept_worker):
+    run, meta = accept_worker
+    patch = run / "result.patch"
+    with patch.open("ab") as out:
+        base = meta["base"]
+        out.write(f"""diff --git a/ignored b/ignored
+new file mode 160000
+index {'0' * len(base)}..{base}
+--- /dev/null
++++ b/ignored
+@@ -0,0 +1 @@
++Subproject commit {base}
+""".encode())
+    (repo / ".git/info/exclude").write_text("/ignored/\n")
+    (repo / "ignored").mkdir()
+    local = repo / "ignored/local.txt"
+    local.write_text("local file\n")
+    assert git(repo, "status", "--porcelain", "--untracked-files=all", "--ignored") == b"!! ignored/local.txt\n"
+    result = invoke(environment, "accept", meta["run"], "--no-check")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert local.read_text() == "local file\n"
+    assert git(repo, "ls-files", "--stage", "--", "ignored") == f"160000 {base} 0\tignored\n".encode()
+
+
+def test_accept_failed_apply_records_null_check_and_unchanged_target(repo, environment, accept_worker):
+    run, meta = accept_worker
+    (repo / ".git/info/exclude").write_text("/untracked.txt\n")
+    collision = repo / "untracked.txt"
+    collision.write_text("local file\n")
+    index = (repo / ".git/index").read_bytes()
+    result = invoke(environment, "accept", meta["run"])
+    assert result.returncode == 1
+    assert "git apply failed" in result.stderr and "Target index and worktree were unchanged" in result.stderr
+    assert "restore" not in result.stderr and "reset" not in result.stderr
+    assert collision.read_text() == "local file\n" and (repo / ".git/index").read_bytes() == index
+    receipt = json.loads((run / "meta.json").read_text())["accept"]
+    assert receipt["applied"] is False and receipt["check"] is None
+    assert not (run / "accept-check.log").exists()
+
+
+def test_accept_partial_apply_failure_limits_restore(repo, environment, accept_worker, monkeypatch, capsys):
+    run, meta = accept_worker
+    env, _ = environment
+    monkeypatch.setenv("AGENT_RUN_HOME", env["AGENT_RUN_HOME"])
+    (repo / "director.txt").write_text("unrelated staged change\n")
+    git(repo, "add", "director.txt")
+    original_git = runner.git
+
+    def partial_apply(target, *args, **kwargs):
+        if args[:3] == ("apply", "--index", "--3way"):
+            (repo / "blob.bin").write_bytes(b"\0partial\xff")
+            git(repo, "add", "blob.bin")
+            raise RuntimeError("simulated failure after writing one patch path")
+        return original_git(target, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "git", partial_apply)
+    assert runner.main(["accept", meta["run"], "--no-check"]) == 1
+    stderr = capsys.readouterr().err
+    assert "Target index or worktree changed" in stderr and "reset" not in stderr
+    command = stderr.splitlines()[-1].strip()
+    assert command.endswith("restore --staged --worktree --source=HEAD -- blob.bin")
+    subprocess.run(["/bin/bash", "-c", command], check=True)
+    assert git(repo, "status", "--porcelain") == b"A  director.txt\n"
+    receipt = json.loads((run / "meta.json").read_text())["accept"]
+    assert receipt["applied"] is False and receipt["check"] is None
+
+
+def test_accept_prefers_sibling_repo_check(environment, accept_worker, tmp_path):
+    _, meta = accept_worker
+    env, _ = environment
+    installed = tmp_path / "installed"
+    installed.mkdir()
+    script = shutil.copy2(RUN, installed / "agent-run")
+    check = Path(env["PATH"].split(os.pathsep)[0]) / "repo-check"
+    shutil.copy2(check, installed / "repo-check")
+    check.write_text("#!/bin/sh\nexit 2\n")
+    result = subprocess.run([sys.executable, script, "accept", meta["run"]], env=env,
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "check: PASS (stub)" in result.stdout
+
+
+def test_accept_help_says_it_stages_without_committing(environment):
+    result = invoke(environment, "accept", "--help")
+    assert result.returncode == 0
+    assert "Stage a reviewed worker patch" in result.stdout and "never commits" in result.stdout
 
 
 def test_accept_into_moved_base_when_patch_applies(repo, environment, accept_worker, tmp_path):
@@ -511,14 +723,17 @@ def test_accept_into_moved_base_when_patch_applies(repo, environment, accept_wor
 
 
 def test_accept_refuses_conflicts_when_base_moved(repo, environment, accept_worker):
-    _, meta = accept_worker
+    run, meta = accept_worker
     (repo / "blob.bin").write_bytes(b"\x00director\xff")
     git(repo, "commit", "-qam", "move base")
     result = invoke(environment, "accept", meta["run"], "--no-check")
     assert result.returncode == 1
     assert "differs from base" in result.stderr and "does not apply cleanly" in result.stderr
+    assert "Target index and worktree were unchanged" in result.stderr
     assert not git(repo, "status", "--porcelain")
     assert Path(meta["worktree"]).is_dir()
+    receipt = json.loads((run / "meta.json").read_text())["accept"]
+    assert receipt["applied"] is False and receipt["check"] is None
 
 
 @pytest.mark.parametrize("lane", ["audit", "ask"])

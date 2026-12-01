@@ -28,7 +28,6 @@ import tarfile
 import tempfile
 import threading
 import time
-import tomllib
 import urllib.parse
 import urllib.request
 
@@ -2387,10 +2386,14 @@ def _settle_abandoned(run, meta, *, persist=True):
 
 
 @contextlib.contextmanager
-def get_run(root, run_id, *, persist=True):
+def get_run(root, run_id, *, persist=True, lock_accept=False):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
         raise ValueError("invalid run id")
-    with pin_directory(root) as directory, directory.open_dir(run_id) as run:
+    with pin_directory(root) as directory, directory.open_dir(run_id) as run, contextlib.ExitStack() as locks:
+        if lock_accept:
+            # Accept and gc both update this receipt. Read it after acquiring the lock.
+            lock = locks.enter_context(open_lock(run / "accept.lock"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield run, settle_abandoned(run, json.loads(read_bytes(run / "meta.json")), persist=persist)
 
 
@@ -2527,68 +2530,75 @@ def gc_run(run, meta):
 
 
 def accept(args, root):
-    def has_check_task():
-        for name in ("mise.toml", ".mise.toml"):
-            try:
-                with open_read(target / name) as config:
-                    tasks = tomllib.load(config).get("tasks")
-            except (OSError, ValueError):
-                continue
-            if isinstance(tasks, dict) and isinstance(tasks.get("check"), dict):
-                return True
-        try:
-            listed = subprocess.run(["mise", "tasks", "ls", "--json"], cwd=target, env=dict(os.environ, MISE_AUTO_INSTALL="0"),
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    timeout=args.check_timeout)
-        except FileNotFoundError:
-            return False
-        if listed.returncode:
-            detail = listed.stderr.decode(errors="replace").strip()
-            raise RuntimeError(f"mise tasks ls failed: {detail or listed.returncode}")
-        tasks = json.loads(listed.stdout)
-        if not isinstance(tasks, list) or any(not isinstance(task, dict) for task in tasks):
-            raise ValueError("expected a task list from mise tasks ls")
-        for task in tasks:
-            if task.get("name") != "check" or task.get("global"):
-                continue
-            source = Path(task["source"]) if isinstance(task.get("source"), str) else Path(".")
-            if not source.is_absolute() or source.is_relative_to(target):
-                return True
-        return False
-
     def run_check():
-        with atomic_stream(run / "accept-check.log") as log:
-            log.seek(0)
-            log.truncate()
-            deadline = time.monotonic() + args.check_timeout
-            # The director's environment, minus mise auto-install (it would install every global tool first).
-            with subprocess.Popen(["mise", "run", "check"], cwd=target, stdout=subprocess.PIPE,
-                                  env=dict(os.environ, MISE_AUTO_INSTALL="0"),
-                                  stderr=subprocess.STDOUT, start_new_session=True) as proc, \
-                    selectors.DefaultSelector() as ready:
-                def remaining():
-                    seconds = deadline - time.monotonic()
-                    if seconds <= 0:
-                        raise subprocess.TimeoutExpired(proc.args, args.check_timeout)
-                    return seconds
+        env = dict(child_env(setup=True), MISE_AUTO_INSTALL="0")
+        sibling = Path(__file__).absolute().with_name("repo-check")
+        executable = sibling if sibling.is_file() and os.access(sibling, os.X_OK) else shutil.which(
+            "repo-check", path=env.get("PATH", os.defpath))
+        if executable is None:
+            raise RuntimeError("repo-check executable not found")
+        command = [str(Path(executable).absolute()), "run", str(target), "--timeout", str(args.check_timeout)]
+        interrupted = False
 
+        def interrupt(signum, frame):
+            nonlocal interrupted
+            interrupted = True
+
+        with contextlib.ExitStack() as check:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                check.callback(signal.signal, sig, signal.signal(sig, interrupt))
+            log_path = run / "accept-check.log"
+            atomic_bytes(log_path, b"")
+            log = check.enter_context(atomic_stream(log_path))
+            ready = check.enter_context(selectors.DefaultSelector())
+            with subprocess.Popen(command, cwd=target, stdout=subprocess.PIPE, env=env,
+                                  stderr=subprocess.STDOUT, start_new_session=True) as proc:
                 try:
                     ready.register(proc.stdout, selectors.EVENT_READ)
-                    while ready.select(remaining()):
+                    # Keep just the prefixes needed to identify repo-check's final line.
+                    current_line = last_line = b""
+                    while not interrupted:
+                        if not ready.select(0.1):
+                            continue
                         chunk = os.read(proc.stdout.fileno(), 65536)
                         if not chunk:
-                            return proc.wait(timeout=remaining())
+                            break
                         log.write(chunk)
                         log.flush()
                         sys.stdout.buffer.write(chunk)
                         sys.stdout.buffer.flush()
-                    raise subprocess.TimeoutExpired(proc.args, args.check_timeout)
-                except BaseException:
-                    # The group leader is our unreaped child, so its group ID
-                    # cannot have been recycled while the pipe was open.
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    raise
+                        complete, newline, tail = chunk.rpartition(b"\n")
+                        if newline:
+                            _, earlier, final = complete.rpartition(b"\n")
+                            last_line = final[:32] if earlier else (current_line + final[:32])[:32]
+                            current_line = tail[:32]
+                        else:
+                            current_line = (current_line + chunk[:32])[:32]
+                    while not interrupted:
+                        try:
+                            code = proc.wait(timeout=0.1)
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if interrupted:
+                        return "interrupted"
+                finally:
+                    if proc.returncode is None:
+                        # The unreaped leader pins the group ID. SIGINT also lets
+                        # repo-check clean up mise, which may have its own group.
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGINT)
+                        time.sleep(0.25)
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+            match = re.match(rb"check: (PASS|FAIL|TIMEOUT|NONE|ERROR)(?:\s|$)", current_line or last_line, re.I)
+            verdict = match[1].decode().lower() if match else None
+            # Older repo-check versions print FAIL and forward the task's exit code.
+            if verdict == "fail" and code > 0:
+                return "timeout" if code == 124 else "fail"
+            if {"pass": 0, "timeout": 124, "none": 0, "error": 2}.get(verdict) != code:
+                raise RuntimeError(f"repo-check returned an invalid result (exit {code})")
+            return verdict
 
     def shell_path(path):
         path = os.fspath(path)
@@ -2599,95 +2609,133 @@ def accept(args, root):
     def diagnostic(exc):
         return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "?", str(exc))
 
-    with get_run(root, args.run, persist=False) as (run, meta):
+    def target_status():
+        status = git(target, "status", "--porcelain=v1", "-z", "--no-renames",
+                     "--ignore-submodules=none", "--untracked-files=all", "--ignored=traditional")
+        return {Path(os.fsdecode(row[3:].rstrip(b"/"))): row[:2] for row in status.split(b"\0") if row}
+
+    def recovery(paths):
+        touched = " ".join(shell_path(path) for path in sorted(paths))
+        return (f"To revert the patch paths, run\n  cd -- {shell_path(target)} && "
+                f"git --literal-pathspecs restore --staged --worktree --source=HEAD -- {touched}")
+
+    with get_run(root, args.run, persist=False, lock_accept=True) as (run, meta), contextlib.ExitStack() as files:
         if meta.get("lane") not in {"sol", "local"} or meta.get("state") not in {"ok", "blockers"}:
             raise ValueError(f"accept requires a finished sol or local run in state ok or blockers "
                              f"(got {meta.get('lane')}/{meta.get('state')})")
-        with contextlib.ExitStack() as files:
+        try:
+            file = files.enter_context(open_read(run / "result.patch"))
+        except FileNotFoundError as exc:
+            raise ValueError("run has no result.patch") from exc
+        if not os.fstat(file.fileno()).st_size:
+            raise ValueError("result.patch is empty")
+        into = Path(meta["repo"] if args.into is None else args.into).expanduser().resolve()
+        top = git(into, "rev-parse", "--show-toplevel").removesuffix(b"\n")
+        target = Path(os.fsdecode(top)).resolve()
+        if not args.keep and meta.get("worktree") and target == Path(meta["worktree"]).resolve():
+            raise ValueError("accept target is the worker worktree. Use --keep to retain it.")
+        target_key = hashlib.sha256(os.fsencode(target)).hexdigest()
+        lock = files.enter_context(open_lock(root / f".accept-{target_key}.lock"))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        head = git(target, "rev-parse", "--verify", "HEAD").decode().strip()
+        base_matched = head == meta["base"]
+        git_env = dict(child_env(), LC_ALL="C")
+
+        def apply_git(*options, with_stderr=False):
+            file.seek(0)
+            fd = file.fileno()
+            return git(target, "apply", *options, "--", f"/dev/fd/{fd}",
+                       env=git_env, pass_fds=(fd,), with_stderr=with_stderr)
+
+        # Numstat reports the destination for a rename. Reverse it to include
+        # the source, preserving arbitrary Git path bytes.
+        paths = {Path(os.fsdecode(row.split(b"\t", 2)[2]))
+                 for options in ((), ("-R",))
+                 for row in apply_git("--numstat", "-z", *options).split(b"\0") if row}
+        if not paths:
+            raise ValueError("result.patch contains no changes")
+        if any(path.is_absolute() or not path.parts or ".." in path.parts for path in paths):
+            raise ValueError("result.patch contains an unsafe path")
+
+        previous = meta.get("accept") or {}
+        resumed = False
+        if previous.get("target") == str(target):
+            # Reject other runs' staged changes even when their patches match.
             try:
-                file = files.enter_context(open_read(run / "result.patch"))
-            except FileNotFoundError as exc:
-                raise ValueError("run has no result.patch") from exc
-            if not os.fstat(file.fileno()).st_size:
-                raise ValueError("result.patch is empty")
-            into = Path(meta["repo"] if args.into is None else args.into).expanduser().resolve()
-            top = git(into, "rev-parse", "--show-toplevel").removesuffix(b"\n")
-            target = Path(os.fsdecode(top)).resolve()
-            if not args.keep and meta.get("worktree") and target == Path(meta["worktree"]).resolve():
-                raise ValueError("accept target is the worker worktree. Use --keep to retain it.")
-            head = git(target, "rev-parse", "--verify", "HEAD").decode().strip()
-            base_matched = head == meta["base"]
-            git_env = dict(child_env(), LC_ALL="C")
-
-            def apply_git(*options, with_stderr=False):
-                file.seek(0)
-                fd = file.fileno()
-                return git(target, "apply", *options, "--", f"/dev/fd/{fd}",
-                           env=git_env, pass_fds=(fd,), with_stderr=with_stderr)
-
-            # Numstat reports the destination for a rename. Reverse it
-            # to include the source, preserving arbitrary Git path bytes.
-            paths = {Path(os.fsdecode(row.split(b"\t", 2)[2]))
-                     for options in ((), ("-R",))
-                     for row in apply_git("--numstat", "-z", *options).split(b"\0") if row}
-            if not paths:
-                raise ValueError("result.patch contains no changes")
-            status = git(target, "status", "--porcelain=v1", "-z", "--no-renames",
-                         "--ignore-submodules=none", "--untracked-files=all", "--ignored=traditional")
-            dirty = {Path(os.fsdecode(row[3:].rstrip(b"/"))) for row in status.split(b"\0") if row}
+                apply_git("--check", "--reverse", "--cached")
+            except RuntimeError:
+                pass
+            else:
+                resumed = True
+        receipt = {"phase": "applying", "target": str(target), "base_matched": base_matched,
+                   "applied": False, "check": None, "check_seconds": 0, "at": now()}
+        if not resumed:
+            before = target_status()
             parents = {parent for path in paths for parent in path.parents}
-            overlaps_patch = sorted(path for path in dirty if path in paths or path in parents
-                                    or not paths.isdisjoint(path.parents))
+            overlaps_patch = sorted(path for path, status in before.items() if status != b"!!"
+                                    and (path in paths or path in parents or not paths.isdisjoint(path.parents)))
             if overlaps_patch:
                 names = ", ".join(repr(str(path)) for path in overlaps_patch)
                 raise ValueError(f"target has uncommitted changes overlapping the patch: {names}")
-            if not base_matched:
-                try:
+            meta["accept"] = receipt
+            atomic_json(run / "meta.json", meta)
+            applying = False
+            try:
+                if not base_matched:
                     _, stderr = apply_git("--index", "--check", "--3way", with_stderr=True)
                     # Some Git versions exit 0 from the dry run even when
                     # their merge reports conflicts.
                     if any(line.endswith(b"' with conflicts.") for line in stderr.splitlines()):
                         raise RuntimeError(stderr.decode(errors="replace").strip())
-                except RuntimeError as exc:
-                    raise RuntimeError(f"target HEAD {head} differs from base {meta['base']} "
-                                       f"and the patch does not apply cleanly: {diagnostic(exc)}") from exc
-            receipt = meta["accept"] = {"target": str(target), "base_matched": base_matched,
-                                        "applied": False, "check": "skipped", "check_seconds": 0, "at": now()}
-            in_target = f"cd -- {shell_path(target)} && git"
-            try:
+                applying = True
                 apply_git("--index", "--3way")
             except (OSError, RuntimeError) as exc:
+                receipt.update(phase="failed", at=now())
                 atomic_json(run / "meta.json", meta)
-                raise RuntimeError(f"git apply failed: {diagnostic(exc)}\n"
-                                   f"To undo an interrupted or conflicted apply, run {in_target} reset --merge") from exc
-        receipt["applied"] = True
+                if not applying:
+                    raise RuntimeError(f"target HEAD {head} differs from base {meta['base']} "
+                                       f"and the patch does not apply cleanly: {diagnostic(exc)}\n"
+                                       "Target index and worktree were unchanged.") from exc
+                try:
+                    after = target_status()
+                except (OSError, RuntimeError) as status_error:
+                    change = f"Could not determine whether the target changed: {diagnostic(status_error)}"
+                else:
+                    if before == after:
+                        change = "Target index and worktree were unchanged."
+                    else:
+                        change = "Target index or worktree changed."
+                        restorable = {path for path in paths if before.get(path) != after.get(path)
+                                      and after.get(path) not in {b"??", b"!!"}}
+                        if restorable:
+                            change += "\n" + recovery(restorable)
+                raise RuntimeError(f"git apply failed: {diagnostic(exc)}\n{change}") from exc
+
+        meta["accept"] = receipt
+        receipt.update(phase="applied", applied=True, at=now())
+        atomic_json(run / "meta.json", meta)
+        verdict = "skipped"
         failure = None
         if not args.no_check:
             started = time.monotonic()
             try:
-                if has_check_task():
-                    started = time.monotonic()
-                    code = run_check()
-                    if code:
-                        raise RuntimeError(f"mise run check exited {code}")
-                    receipt.update(check="pass", check_seconds=time.monotonic() - started)
-                else:
-                    receipt["check"] = "none"
-                    print("no check task: unchecked")
-            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-                failure = "acceptance check interrupted" if isinstance(exc, KeyboardInterrupt) else diagnostic(exc)
-                receipt.update(check="fail", check_seconds=time.monotonic() - started)
-        receipt["at"] = now()
+                verdict = run_check()
+            except (OSError, ValueError, RuntimeError) as exc:
+                verdict = "error"
+                failure = diagnostic(exc)
+            else:
+                failure = {"fail": "repo-check failed", "timeout": "repo-check timed out",
+                           "error": "repo-check reported an error",
+                           "interrupted": "acceptance check interrupted"}.get(verdict)
+            receipt["check_seconds"] = time.monotonic() - started
+        receipt.update(check=verdict, at=now())
         atomic_json(run / "meta.json", meta)
         if failure is not None:
-            touched = " ".join(shell_path(path) for path in sorted(paths))
-            print(f"agent-run: {failure}\nPatch is still applied. To revert, run\n"
-                  f"  {in_target} --literal-pathspecs restore --source=HEAD --staged --worktree -- {touched}",
-                  file=sys.stderr)
+            print(f"agent-run: {failure}\nPatch is still applied. {recovery(paths)}", file=sys.stderr)
             return 1
         if not args.keep:
             gc_run(run, meta)
-            print(f"gc {meta['run']}")
+        print(f"accepted {meta['run']} into {target}: check {verdict}; staged, not committed")
     return 0
 
 
@@ -2696,12 +2744,7 @@ def management(args):
     if args.lane == "list" and not path.exists():
         print("[]" if args.json else "", end="\n" if args.json else "")
         return 0
-    with pin_directory(path) as root, contextlib.ExitStack() as locks:
-        if args.lane in {"accept", "gc"}:
-            # Hold the lock through the check and cleanup so neither another
-            # apply nor a gc can race the acceptance receipt.
-            lock = locks.enter_context(open_lock(root / ".accept.lock"))
-            fcntl.flock(lock, fcntl.LOCK_EX)
+    with pin_directory(path) as root:
         if args.lane == "accept":
             return accept(args, root)
         if args.lane == "list":
@@ -2729,7 +2772,7 @@ def management(args):
                 if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
                     continue
                 try:
-                    with get_run(root, name) as (run, meta):
+                    with get_run(root, name, lock_accept=True) as (run, meta):
                         stamp = meta["started_at"] if meta["state"] == "abandoned" else meta.get("ended_at")
                         if meta["state"] != "running" and stamp and dt.datetime.fromisoformat(stamp).timestamp() < cutoff:
                             gc_run(run, meta)
@@ -2740,7 +2783,7 @@ def management(args):
             return 1 if failed else 0
         if not args.run:
             raise ValueError("RUN is required")
-        with get_run(root, args.run, persist=args.lane != "show") as (run, meta):
+        with get_run(root, args.run, persist=args.lane != "show", lock_accept=args.lane == "gc") as (run, meta):
             if args.lane == "show":
                 result = None
                 if (run / "result.json").exists():
@@ -2795,14 +2838,14 @@ LANE_HELP = {
     "audit": "release audit of one exact commit (strict PASS/BLOCK/UNVERIFIED); result.json is the publish receipt",
     "list": "recent runs and their states", "show": "one run's receipt and result path",
     "cancel": "stop a run", "gc": "remove a finished run's worktree and temporary files (receipts stay)",
-    "accept": "apply a reviewed worker patch, run the director's check, and gc on success",
+    "accept": "stage a reviewed worker patch without committing, run repo-check, and gc on success",
 }
 HELP_EPILOG = f"""Launch one worker per background tool call. Background Bash stops at 7200 s.
 The default --timeout is 1800 s (audit 3600 s, local lane and model 900 s). The default --wait is 1200 s.
 Shared slots by provider ({", ".join(f"{pool} {size}" for pool, size in SLOT_POOLS.items())}).
 Exit 75 means no slot within --wait, 76 means the audit cap, and 77 means quota exceeded.
-After a worker run, review result.patch, then `agent-run accept ID` applies it, runs the repo's `mise run check`
-and cleans up. Receipts live in $AGENT_RUN_HOME (default ~/.local/state/agent-runs); `agent-report` summarizes them."""
+After a worker run, review result.patch, then `agent-run accept ID` stages it, runs `repo-check` and cleans up.
+Receipts live in $AGENT_RUN_HOME (default ~/.local/state/agent-runs); `agent-report` summarizes them."""
 
 
 def main(argv=None):
@@ -2856,13 +2899,12 @@ def main(argv=None):
         else:
             sub.add_argument("run")
     sub = subs.add_parser("accept", help=LANE_HELP["accept"],
-                          description="Apply a reviewed worker patch and run the repository's mise check "
-                                      "with the director's environment and permissions.")
+                          description="Stage a reviewed worker patch and run repo-check. Accept never commits.")
     sub.add_argument("run", metavar="ID")
     sub.add_argument("--into", metavar="DIR", help="target Git worktree (default: the recorded repository)")
-    sub.add_argument("--no-check", action="store_true", help="skip mise task discovery and execution")
+    sub.add_argument("--no-check", action="store_true", help="skip repo-check")
     sub.add_argument("--check-timeout", type=positive, default=900, metavar="SECONDS",
-                     help="time limit for mise run check (default: 900 seconds)")
+                     help="time limit passed to repo-check (default: 900 seconds)")
     sub.add_argument("--keep", action="store_true", help="keep the worker worktree after success")
     args = parser.parse_args(argv)
     management_lanes = {"list", "show", "gc", "cancel", "accept"}

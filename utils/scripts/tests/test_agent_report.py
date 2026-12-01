@@ -1,0 +1,165 @@
+import json
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+
+SCRIPT = Path(__file__).resolve().parents[3] / "home/dot_local/bin/executable_agent-report"
+
+
+@pytest.fixture
+def report_env(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    state = tmp_path / "state"
+    root = state / "agent-runs"
+    root.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("AGENT_RUN_HOME", str(root))
+    monkeypatch.delenv("AGENT_REPORT_TOOLING", raising=False)
+    return home, root
+
+
+def receipt(root, run, repo, lane, hours, *, age=0.5, result=None, **overrides):
+    directory = root / run
+    directory.mkdir(parents=True)
+    ended = datetime.now(timezone.utc) - timedelta(days=age)
+    started = ended - timedelta(hours=hours)
+    meta = {
+        "run": run, "lane": lane, "model": "test-model", "repo": str(repo),
+        "started_at": started.isoformat(), "ended_at": ended.isoformat(), "state": "ok",
+        **overrides,
+    }
+    (directory / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    if result is not None:
+        (directory / "result.json").write_text(json.dumps(result), encoding="utf-8")
+
+
+def invoke(*args):
+    process = subprocess.run([str(SCRIPT), *args], capture_output=True, text=True, check=True)
+    assert process.stderr == ""
+    return process.stdout
+
+
+def test_grouping_verdicts_and_tooling_split(report_env, monkeypatch):
+    home, root = report_env
+    monkeypatch.setenv("AGENT_REPORT_TOOLING", " external-support, , internal-tools ")
+    receipt(root, "ask", home / "src/boilerplate", "ask", 1.5)
+    receipt(root, "sol", home / "src/boilerplate-wt/task", "sol", 1.5)
+    receipt(root, "pass", "/srv/workspaces/repos/boilerplate", "audit", 0.5,
+            result={"verdict": "PASS", "accepted": True})
+    receipt(root, "block", "/srv/workspaces/repos/worktrees/agent/boilerplate-20261130T160000-sol-task",
+            "audit", 0.5, state="blockers", result={"verdict": "BLOCK", "accepted": True})
+    receipt(root, "unaccepted", home / ".local/state/council/session/input", "audit", 2,
+            state="unverified", result={"verdict": "PASS", "accepted": False})
+    receipt(root, "unverified", home / ".local/state/council/another-session", "audit", 1,
+            state="unverified", result={"verdict": "UNVERIFIED", "accepted": False})
+    receipt(root, "product", "/srv/workspaces/repos/worktrees/agent/flight-plan-20261130T180000-local-task",
+            "local", 6)
+    receipt(root, "support", "/other/projects/external-support", "sol", 1)
+    receipt(root, "scratch", "/tmp/tree2", "ask", 2)
+    (home / "src/flight-plan").mkdir(parents=True)
+
+    formatted = invoke()
+    assert "| boilerplate | 1/2/1/0 | 4.00 | 1/1/0 |" in formatted
+    assert "| council | 0/2/0/0 | 3.00 | 0/0/2 |" in formatted
+    assert "| flight-plan | 0/0/0/1 | 6.00 | 0/0/0 |" in formatted
+    assert "| **Total** | 2/4/2/1 | 16.00 | 1/1/2 |" in formatted
+    assert "Last 7 days. Running now: 0; abandoned: 0; unreadable receipts: 0." in formatted
+    assert "Building (sol, local workers): 8.50 h; reviewing (asks, audits): 7.50 h." in formatted
+    assert ("Product: 6.00 h (1 runs); tooling: 8.00 h (7 runs); unattributed: 2.00 h (1 runs). "
+            "Product share: 37.5% of wall hours.") in formatted
+
+    data = json.loads(invoke("--json"))
+    assert set(data["projects"]) == {"boilerplate", "council", "other:external-support", "flight-plan", "other:tree2"}
+    assert data["totals"] == {
+        "runs_by_lane": {"ask": 2, "audit": 4, "sol": 2, "local": 1},
+        "wall_hours": 16.0,
+        "audits": {"PASS": 1, "BLOCK": 1, "UNVERIFIED": 2},
+    }
+    assert data["tooling_vs_product"] == {
+        "tooling": {"runs": 7, "wall_hours": 8.0},
+        "product": {"runs": 1, "wall_hours": 6.0},
+        "unattributed": {"runs": 1, "wall_hours": 2.0},
+        "product_share_percent": pytest.approx(100 * 6 / 16),
+    }
+
+
+def test_day_window_and_skipped_receipts(report_env):
+    home, root = report_env
+    receipt(root, "recent", home / "src/recent", "ask", 24, age=1.5)
+    receipt(root, "this-week", home / "src/this-week", "sol", 2, age=5)
+    receipt(root, "old", home / "src/old", "sol", 3, age=8)
+    receipt(root, "future", home / "src/future", "ask", 1, age=-1)
+    receipt(root, "running", home / "src/recent", "local", 1, state="running", ended_at=None)
+    receipt(root, "stale", home / "src/recent", "local", 1, state="running", ended_at=None)
+    import fcntl
+    held = open(root / "running" / "runner.lock", "w")
+    fcntl.flock(held, fcntl.LOCK_EX)
+    receipt(root, "no-verdict", home / "src/recent", "audit", 1)
+    receipt(root, "non-boolean", home / "src/recent", "audit", 1,
+            result={"verdict": "PASS", "accepted": 1})
+    corrupt = root / "corrupt"
+    corrupt.mkdir()
+    (corrupt / "meta.json").write_text("{broken", encoding="utf-8")
+    (root / "index.jsonl").touch()
+    (root / ".slots").mkdir()
+
+    weekly = json.loads(invoke("--json"))
+    assert weekly["days"] == 7
+    assert set(weekly["projects"]) == {"recent", "this-week"}
+    assert weekly["totals"]["wall_hours"] == 26.0
+    assert weekly["skipped_receipts"] == 3
+    assert weekly["running"] == 1 and weekly["abandoned"] == 1
+
+    two_days = json.loads(invoke("--days", "2", "--json"))
+    assert two_days["days"] == 2
+    assert set(two_days["projects"]) == {"recent"}
+    assert two_days["totals"]["wall_hours"] == 24.0
+    assert two_days["skipped_receipts"] == 3
+
+
+def test_default_state_path_and_empty_report(report_env, monkeypatch):
+    home, _ = report_env
+    monkeypatch.delenv("AGENT_RUN_HOME")
+
+    data = json.loads(invoke("--json"))
+    assert data["projects"] == {}
+    assert data["totals"]["wall_hours"] == 0.0
+    assert data["tooling_vs_product"]["product_share_percent"] == 0.0
+    assert data["skipped_receipts"] == 0
+
+    receipt(home / ".local/state/agent-runs", "local", home / "src/hearth", "local", 1)
+    data = json.loads(invoke("--json"))
+    assert data["tooling_vs_product"]["tooling"] == {"runs": 1, "wall_hours": 1.0}
+
+
+def test_councils_credit_their_source_project_and_worktrees_their_repo(report_env):
+    home, root = report_env
+    (home / "src/herdwick").mkdir(parents=True)
+    (home / "src/herd").mkdir(parents=True)
+    (home / "src/trivrdy").mkdir(parents=True)
+    receipt(root, "seat", home / ".local/state/council/2026-12-01-herdwick-thread-calm/tree-r1", "ask", 1)
+    receipt(root, "other", home / ".local/state/council/2026-12-01-setup-review", "ask", 1)
+    receipt(root, "wt", "/srv/workspaces/repos/trivrdy-wt/scalability-hillclimb", "audit", 1,
+            result={"verdict": "BLOCK", "accepted": True})
+    receipt(root, "scratch", "/tmp/runner-fixtures/herdwick", "ask", 1)
+    receipt(root, "unlisted", "/srv/workspaces/repos/flight-plan", "sol", 1)
+    receipt(root, "container", home / "src", "ask", 1)
+    (home / "src/herdwick/.git").mkdir()
+    (home / "src/herdwick/docs").mkdir()
+    receipt(root, "nested", home / "src/herdwick/docs", "ask", 1)
+    data = json.loads(invoke("--json"))
+    names = set(data["projects"])
+    assert {"herdwick", "council", "trivrdy", "other:herdwick"} <= names and "docs" not in names, data
+    assert data["projects"]["herdwick"]["runs_by_lane"]["ask"] == 2
+    assert data["tooling_vs_product"]["unattributed"]["runs"] == 2  # the scratch export and ~/src itself
+    assert "flight-plan" in data["projects"] and data["tooling_vs_product"]["product"]["runs"] == 4
+
+
+def test_markdown_never_prints_control_bytes_from_paths(report_env):
+    _, root = report_env
+    receipt(root, "escape", "/tmp/x/\x1b[2Jcleared", "ask", 1)
+    formatted = invoke()
+    assert "\x1b" not in formatted and "?[2Jcleared" in formatted

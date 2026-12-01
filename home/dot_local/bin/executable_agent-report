@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Summarize completed agent-run receipts by project.
+
+Receipts are read from $AGENT_RUN_HOME (default ~/.local/state/agent-runs), as agent-run writes them.
+A project counts as tooling when it is boilerplate, hearth, council or named in AGENT_REPORT_TOOLING
+(comma-separated); as product when it is another checkout under ~/src or /srv/workspaces/repos (or a
+council named for one); runs anywhere else are unattributed.
+Live runs (their runner holds the lock) and abandoned ones are counted apart from unreadable receipts."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+LANES = ("ask", "audit", "sol", "local")
+VERDICTS = ("PASS", "BLOCK", "UNVERIFIED")
+COMPLETED_STATES = ("ok", "blockers", "unverified", "failed", "cancelled", "timeout")
+WORKTREE = re.compile(r"/worktrees/agent/([^/]+?)-\d{8}T\d{6}-[^/]+")
+
+
+def project_name(repo, home):
+    council = home / ".local/state/council"
+    if council in repo.parents:
+        # A council run is named <YYYY-MM-DD>-<slug>; credit it to the ~/src project its slug starts with.
+        slug = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", repo.relative_to(council).parts[0])
+        names = [n for n in source_names(home) if slug == n or slug.startswith(n + "-")]
+        return max(names, key=len) if names else "council"
+    if repo == home / "hearth" or home / "hearth" in repo.parents:
+        return "hearth"
+    if not any(root in repo.parents for root in (home / "src", Path("/srv/workspaces/repos"))):
+        return f"other:{repo.name}"  # scratch exports elsewhere never count as a product, whatever their name
+    if match := WORKTREE.search(str(repo)):
+        return match[1]
+    repo = checkout(repo)
+    for part in repo.parts[:-1]:
+        if part.endswith("-wt") and len(part) > 3:  # <name>-wt/<task> worktrees
+            return part[:-3]
+    return repo.name
+
+
+def checkout(path):
+    """The checkout holding path (a consult started in a subdirectory belongs to its repository)."""
+    for candidate in (path, *path.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return path
+
+
+def source_names(home, cache={}):
+    if home not in cache:
+        try:
+            cache[home] = [p.name for root in (home / "src", Path("/srv/workspaces/repos"))
+                           if root.is_dir() for p in root.iterdir() if p.is_dir()]
+        except OSError:
+            cache[home] = []
+    return cache[home]
+
+
+def timestamp(value):
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    stamp = datetime.fromisoformat(value)
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+class ActiveRun(Exception):
+    pass
+
+
+def lock_held(run):
+    """True while a runner holds the run's lock, as agent-run itself decides liveness."""
+    try:
+        fd = os.open(run / "runner.lock", os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def read_receipt(run):
+    meta = json.loads((run / "meta.json").read_text(encoding="utf-8"))
+    if isinstance(meta, dict) and meta.get("state") == "running":
+        raise ActiveRun("running" if lock_held(run) else "abandoned")
+    if isinstance(meta, dict) and meta.get("state") == "abandoned":
+        raise ActiveRun("abandoned")
+    required = ("run", "model", "repo", "started_at", "ended_at")
+    if not all(isinstance(meta[key], str) and meta[key] for key in required):
+        raise ValueError("missing run metadata")
+    lane = meta["lane"]
+    if lane not in LANES or meta["state"] not in COMPLETED_STATES:
+        raise ValueError("invalid lane or incomplete run")
+    repo = Path(meta["repo"])
+    started, ended = timestamp(meta["started_at"]), timestamp(meta["ended_at"])
+    if not repo.is_absolute() or ended < started:
+        raise ValueError("invalid repo or timestamps")
+
+    verdict = None
+    if lane == "audit":
+        result = json.loads((run / "result.json").read_text(encoding="utf-8"))
+        if result["verdict"] not in VERDICTS or not isinstance(result["accepted"], bool):
+            raise ValueError("invalid audit result")
+        verdict = result["verdict"] if result["accepted"] else "UNVERIFIED"
+    return repo, lane, ended, (ended - started).total_seconds() / 3600, verdict
+
+
+def empty_row():
+    return {"runs_by_lane": dict.fromkeys(LANES, 0), "wall_hours": 0.0, "audits": dict.fromkeys(VERDICTS, 0)}
+
+
+def receipts(root):
+    try:
+        return list(root.iterdir())
+    except FileNotFoundError:
+        return []
+
+
+def report(root, home, days, now, tooling):
+    projects = defaultdict(empty_row)
+    totals = empty_row()
+    split = {name: {"runs": 0, "wall_hours": 0.0} for name in ("tooling", "product", "unattributed")}
+    skipped = 0
+    unfinished = {"running": 0, "abandoned": 0}
+    work = {"workers": 0.0, "review": 0.0}
+    for run in receipts(root):
+        try:
+            if not run.is_dir() or run.name.startswith("."):  # .slots and other runner bookkeeping
+                continue
+            repo, lane, ended, hours, verdict = read_receipt(run)
+        except ActiveRun as state:
+            unfinished[str(state)] += 1
+            continue
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            skipped += 1
+            continue
+        if not 0 <= (now - ended).total_seconds() <= days * 86400:
+            continue
+
+        project = project_name(repo, home)
+        for row in (projects[project], totals):
+            row["runs_by_lane"][lane] += 1
+            row["wall_hours"] += hours
+            if verdict:
+                row["audits"][verdict] += 1
+        work["workers" if lane in {"sol", "local"} else "review"] += hours
+        bucket = split["tooling" if project.removeprefix("other:") in tooling
+                       else "unattributed" if project.startswith("other:") else "product"]
+        bucket["runs"] += 1
+        bucket["wall_hours"] += hours
+
+    total_hours = totals["wall_hours"]
+    split["product_share_percent"] = (
+        100 * split["product"]["wall_hours"] / total_hours if total_hours else 0.0
+    )
+    return {"days": days, "projects": dict(sorted(projects.items())), "totals": totals,
+            "skipped_receipts": skipped, "running": unfinished["running"],
+            "abandoned": unfinished["abandoned"], "hours_by_kind": work, "tooling_vs_product": split}
+
+
+def print_markdown(data):
+    print("| Project | Runs (ask/audit/sol/local) | Wall hours | Audits (PASS/BLOCK/UNVERIFIED) |")
+    print("| --- | ---: | ---: | ---: |")
+    for name, row in [*data["projects"].items(), ("**Total**", data["totals"])]:
+        name = "".join(c if c.isprintable() else "?" for c in name)  # no terminal control bytes from paths
+        name = name.replace("\\", "\\\\").replace("|", "\\|")
+        runs = "/".join(str(row["runs_by_lane"][lane]) for lane in LANES)
+        audits = "/".join(str(row["audits"][verdict]) for verdict in VERDICTS)
+        print(f"| {name} | {runs} | {row['wall_hours']:.2f} | {audits} |")
+    split = data["tooling_vs_product"]
+    tooling, product = split["tooling"], split["product"]
+    other = split["unattributed"]
+    print(f"\nLast {data['days']} days. Running now: {data['running']}; abandoned: "
+          f"{data['abandoned']}; unreadable receipts: {data['skipped_receipts']}.")
+    work = data["hours_by_kind"]
+    print(f"\nBuilding (sol, local workers): {work['workers']:.2f} h; reviewing (asks, audits): "
+          f"{work['review']:.2f} h.")
+    print(f"\nProduct: {product['wall_hours']:.2f} h ({product['runs']} runs); "
+          f"tooling: {tooling['wall_hours']:.2f} h ({tooling['runs']} runs); "
+          f"unattributed: {other['wall_hours']:.2f} h ({other['runs']} runs). "
+          f"Product share: {split['product_share_percent']:.1f}% of wall hours.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--days", type=int, default=7, help="days since run completion (default: 7)")
+    parser.add_argument("--json", action="store_true", help="print a JSON report")
+    args = parser.parse_args()
+    if args.days < 0:
+        parser.error("--days must be non-negative")
+    home = Path.home()
+    root = Path(os.environ.get("AGENT_RUN_HOME", "~/.local/state/agent-runs")).expanduser()
+    tooling = {"boilerplate", "hearth", "council"}
+    tooling.update(name.strip() for name in os.environ.get("AGENT_REPORT_TOOLING", "").split(",") if name.strip())
+    try:
+        data = report(root, home, args.days, datetime.now(timezone.utc), tooling)
+    except OSError as exc:
+        parser.exit(1, f"agent-report: {exc}\n")
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print_markdown(data)
+
+
+if __name__ == "__main__":
+    main()

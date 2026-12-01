@@ -1,7 +1,6 @@
 # Durable Rules
 
-- The goal is Tucker's products, shipped well and fast. Speed comes from cutting process and waiting, never from shipping a worse product: keep the checks that prove the product works. The agent setup (boilerplate, `agent-run`, skills, these rules) is a means: change it when a product task is blocked by it or Tucker asks, and prefer deleting to adding.
-- Parallelize by default: split work into independent pieces with disjoint files and run them at once (workers, consults, checks); keep doing your own part while they run, and integrate each as it finishes. Serialize only what depends on an earlier result.
+- The goal is Tucker's products, shipped well and fast. The agent setup (boilerplate, `agent-run`, skills, these rules) is a means: change it when a product task is blocked by it or Tucker asks, and prefer deleting to adding.
 - Commit and push verified work without asking. Never force-push, rewrite published history, or commit secrets; keep unrelated changes out of your commits.
 - Never add AI attribution to commits or PRs: no Co-Authored-By trailers, "Generated with" lines or session links.
 - Keep credentials and machine-local runtime state out of Git and chezmoi.

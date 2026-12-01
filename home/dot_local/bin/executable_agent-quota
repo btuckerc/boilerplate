@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Subscription remaining quota. Claude and Codex come from local receipts only; Antigravity
-reports its own pools through agy's print-mode /usage command (never with its token directly),
-which is skipped under AGENT_LOCAL_ONLY=1."""
+"""Subscription quota used, in percent (as Claude Code and Codex show it). Claude and Codex come
+from local receipts only; Antigravity reports its Gemini pool through agy's print-mode /usage
+command (never with its token directly), which is skipped under AGENT_LOCAL_ONLY=1."""
 import argparse
 import datetime as dt
 import heapq
@@ -11,8 +11,7 @@ from pathlib import Path
 import subprocess
 import time
 
-AGY_BUCKETS = {"gemini-weekly": ("gemini", "seven_day"), "gemini-5h": ("gemini", "five_hour"),
-               "3p-weekly": ("claude", "seven_day"), "3p-5h": ("claude", "five_hour")}  # 3p: Claude and GPT
+AGY_BUCKETS = {"gemini-weekly": "seven_day", "gemini-5h": "five_hour"}  # councils seat only Neon (Gemini)
 
 
 def timestamp(value):
@@ -24,9 +23,9 @@ def timestamp(value):
         return None
 
 
-def remaining(value):
+def used(value):
     if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 100:
-        return round(100 - value, 1)
+        return round(value, 1)
     return None
 
 
@@ -43,7 +42,7 @@ def claude_snapshot(home, now):
         data = json.loads((Path(home) / "claude.json").read_text())
         out["captured_at"] = data.get("captured_at")
         window = (data.get("rate_limits") or {}).get("seven_day") or {}
-        out["seven_day"] = remaining(window.get("used_percentage"))
+        out["seven_day"] = used(window.get("used_percentage"))
         if out["seven_day"] is not None:
             out["stale"] = stale(out["captured_at"], window.get("resets_at"), now)
     except (OSError, ValueError, TypeError, AttributeError):
@@ -75,7 +74,7 @@ def codex_snapshot(home, now):
                         limits = payload.get("rate_limits") or {}
                         windows = [limits.get("primary"), limits.get("secondary")]
                         weekly = next((w for w in windows if isinstance(w, dict) and w.get("window_minutes") == 10080), None)
-                        if weekly is None or remaining(weekly.get("used_percent")) is None:
+                        if weekly is None or used(weekly.get("used_percent")) is None:
                             continue
                         captured = timestamp(record.get("timestamp")) or mtime
                         if best is None or captured > best[0]:
@@ -86,13 +85,13 @@ def codex_snapshot(home, now):
             continue
     if best:
         captured, weekly = best
-        out.update(seven_day=remaining(weekly["used_percent"]), captured_at=captured,
+        out.update(seven_day=used(weekly["used_percent"]), captured_at=captured,
                    stale=stale(captured, weekly.get("resets_at"), now))
     return out
 
 
 def agy_snapshot(timeout=30):
-    """Remaining percent per agy pool and window, from `agy -p /usage`; {} when unknown.
+    """Used percent of agy's Gemini pool per window, from `agy -p /usage`; {} when unknown.
 
     Runs from HOME so a repository's mise config cannot pick the agy binary."""
     out = {}
@@ -104,12 +103,12 @@ def agy_snapshot(timeout=30):
             return {}
         for group in data["command"]["data"]["groups"]:
             for bucket in group.get("buckets") or []:
-                label, window = AGY_BUCKETS.get(bucket.get("id"), (None, None))
+                window = AGY_BUCKETS.get(bucket.get("id"))
                 fraction = bucket.get("remaining_fraction")
-                if (label and isinstance(fraction, (int, float)) and not isinstance(fraction, bool)
+                if (window and isinstance(fraction, (int, float)) and not isinstance(fraction, bool)
                         and 0 <= fraction <= 1):
-                    out.setdefault(label, {})[window] = round(fraction * 100, 1)
-                    out[label][window + "_resets_at"] = bucket.get("reset_time")
+                    out[window] = round(100 - fraction * 100, 1)
+                    out[window + "_resets_at"] = bucket.get("reset_time")
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return {}
     return out
@@ -128,8 +127,8 @@ def main(argv=None):
     codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
     data = {"claude": claude_snapshot(quota_home, now), "codex": codex_snapshot(codex_home, now),
             "agy": None if os.environ.get("AGENT_LOCAL_ONLY") == "1" else agy_snapshot()}
-    if data["agy"]:  # both pools always present, empty (unknown) when /usage left one out
-        data["agy"] = {"gemini": {}, "claude": {}, **data["agy"]}
+    if data["agy"]:
+        data["agy"] = {"gemini": data["agy"]}
     if args.json:
         print(json.dumps(data, separators=(",", ":")))
     else:
@@ -137,11 +136,11 @@ def main(argv=None):
         claude = ("claude no-snapshot" if c["seven_day"] is None else
                   f"claude 7d {display(c['seven_day'])}"
                   f"{' stale' if c['stale'] else ''}")
-        agy = ("" if data["agy"] is None else " | agy unknown" if not data["agy"] else
-               "".join(f" | agy {label} 7d {display(pool.get('seven_day'))} 5h {display(pool.get('five_hour'))}"
-                       for label, pool in data["agy"].items()))
+        gemini = (data["agy"] or {}).get("gemini")
+        agy = ("" if data["agy"] is None else " | agy unknown" if not gemini else
+               f" | agy gemini 7d {display(gemini.get('seven_day'))} 5h {display(gemini.get('five_hour'))}")
         print(f"{claude} | codex 7d {display(x['seven_day'])}"
-              f"{' stale' if x['stale'] else ''}{agy} remaining")
+              f"{' stale' if x['stale'] else ''}{agy} used")
     return 0
 
 

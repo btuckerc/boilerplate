@@ -56,10 +56,10 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   conversation transcript (the model slug carries the effort, and any tool call
   outside its three tools fails the receipt). Missing evidence is unverified,
   not assumed.
-- Run `agent-quota` before each round and skip a seat whose pool is under 10%
+- Run `agent-quota` (percent used) before each round and skip a seat whose pool is over 90% used
   (Fable and Opus share the Claude 7-day pool with Claude Code; Claude has no
   5-hour limit; Neon uses the `agy gemini` pool in `agent-quota` output and is
-  skipped when its 7d or 5h figure is under 10%; Local has no quota). Also skip a seat whose run ends other than
+  skipped when its 7d or 5h figure is over 90%; Local has no quota). Also skip a seat whose run ends other than
   `ok`, times out, or reports a verification issue (another model served).
   Report each skip and never substitute; a skip other than Local's leaves the
   council incomplete.

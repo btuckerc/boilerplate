@@ -622,7 +622,7 @@ def test_quota_missing_stale_and_reset(tmp_path):
         "five_hour": {"used_percentage": 25, "resets_at": now + 1},
         "seven_day": {"used_percentage": 40, "resets_at": now + 1}}}))
     snapshot = quota.claude_snapshot(tmp_path, now)
-    assert "five_hour" not in snapshot and snapshot["seven_day"] == 60
+    assert "five_hour" not in snapshot and snapshot["seven_day"] == 40
     assert snapshot["stale"] is False
     sessions = tmp_path / "sessions/2026/11/07"
     sessions.mkdir(parents=True)
@@ -632,7 +632,7 @@ def test_quota_missing_stale_and_reset(tmp_path):
             "primary": {"window_minutes": 300, "used_percent": 99},
             "secondary": {"window_minutes": 10080, "used_percent": 12, "resets_at": now + 100}}}}) + "\n")
     snapshot = quota.codex_snapshot(tmp_path, now)
-    assert snapshot["seven_day"] == 88 and snapshot["stale"] is True
+    assert snapshot["seven_day"] == 12 and snapshot["stale"] is True
 
 
 def test_quota_scans_at_most_twenty_newest_files(tmp_path):
@@ -660,12 +660,11 @@ def test_statusline_snapshot_omission_and_bad_input(environment):
         assert path.read_bytes() == previous
     p = subprocess.run([sys.executable, str(QUOTA)], env=env, capture_output=True, text=True)
     assert p.returncode == 0
-    assert p.stdout.strip() == ("claude 7d 60% | codex 7d unknown | agy gemini 7d 42% 5h 100% "
-                                "| agy claude 7d 50% 5h 100% remaining")
+    assert p.stdout.strip() == "claude 7d 40% | codex 7d unknown | agy gemini 7d 58% 5h 0% used"
     p = subprocess.run([sys.executable, str(QUOTA)], env=dict(env, AGENT_LOCAL_ONLY="1"), capture_output=True, text=True)
-    assert p.stdout.strip() == "claude 7d 60% | codex 7d unknown remaining"
+    assert p.stdout.strip() == "claude 7d 40% | codex 7d unknown used"
     p = subprocess.run([sys.executable, str(QUOTA)], env=dict(env, PATH="/usr/bin:/bin"), capture_output=True, text=True)
-    assert p.stdout.strip() == "claude 7d 60% | codex 7d unknown | agy unknown remaining"
+    assert p.stdout.strip() == "claude 7d 40% | codex 7d unknown | agy unknown used"
 
 
 def test_statusline_shows_fleet_markers(environment, tmp_path, monkeypatch):
@@ -2844,11 +2843,17 @@ def test_no_lane_reads_a_brief_that_resolves_into_agy_folders(environment, tmp_p
     assert not any("synthetic-secret" in f.read_text(errors="ignore") for f in runs.rglob("*") if f.is_file())
 
 
-def test_agy_quota_json_always_has_both_pools(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(quota, "agy_snapshot", lambda: {"gemini": {"seven_day": 42}})
+def test_agy_quota_reports_only_gemini_used(monkeypatch, capsys):
+    usage = {"status": "SUCCESS", "command": {"data": {"groups": [{"buckets": [
+        {"id": "gemini-weekly", "remaining_fraction": 0.25, "reset_time": "r1"},
+        {"id": "3p-weekly", "remaining_fraction": 0.5}, {"id": "3p-5h", "remaining_fraction": 1}]}]}}}
+    monkeypatch.setattr(quota.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(usage), ""))
     monkeypatch.delenv("AGENT_LOCAL_ONLY", raising=False)
     assert quota.main(["--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["agy"] == {"gemini": {"seven_day": 42}, "claude": {}}
+    assert json.loads(capsys.readouterr().out)["agy"] == {"gemini": {"seven_day": 75, "seven_day_resets_at": "r1"}}
+    assert quota.main([]) == 0
+    line = capsys.readouterr().out
+    assert "agy gemini 7d 75% 5h unknown" in line and "agy claude" not in line and line.rstrip().endswith("used")
 
 
 def test_neon_needs_an_object_schema(environment, tmp_path):

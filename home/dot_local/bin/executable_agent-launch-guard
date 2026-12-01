@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
-"""PreToolUse hook (Claude Code and Antigravity CLI): agent-run launches must notify, and agy is Tucker's.
-
-Antigravity's agy runs on Tucker's personal Google sign-in; Google bans agents from wrapping or
-driving it. Any command that starts agy or antigravity is rejected unless it only asks for
---version, --help/-h, help or changelog (verified against agy 1.5.13 --help).
+"""PreToolUse hook (Claude Code and Antigravity CLI): agent-run launches must notify.
 
 An agent-run launch only wakes the director when it is its own tool call (in Claude Code, a Bash
 call with run_in_background). Detached launches (`&`, nohup, setsid, disown) and foreground Bash
 calls finish without a notification, and launches in a loop or several per call run one after
 another. Claude Code reads exit 2 + stderr; Antigravity CLI reads a JSON decision on stdout.
 A lightweight near-linear heuristic over shell text, not a Bash parser: it aims at the shapes directors
-write, while `~/.local/bin/agy` enforces the hard runtime boundary on agent session markers. It
-ignores quoted command strings (except $(...) in double quotes), heredoc bodies and comments, so
+write. It ignores quoted command strings (except $(...) in double quotes), heredoc bodies and comments, so
 launches inside `sh -c '...'`, `mise exec -c '...'`, `env -S '...'`, ANSI-C `$'...'` escapes,
 deeply nested `$(...)` option values, eval, xargs, `find -exec`, parallel, prefixes with option
 values (`nice -n 5`, `exec -a`), or variable indirection go unseen.
@@ -31,7 +26,7 @@ SUBSTITUTION = re.compile(r"(?<!\\)\$\((?:[^()]|\([^()]*\))*\)|(?<!\\)`(?:\\.|[^
 # prefixes cannot start with VAR= or - or contain <>), so matching stays linear O(n).
 W = r"[^\s;&|()`<>]*"  # the rest of one shell word
 P_WRAP = r"(?:(?![A-Za-z_]\w*=|-)[^\s;&|()`<>]*/)?"  # optional wrapper path prefix
-P_EXE = r"(?:(?![A-Za-z_]\w*=)[^\s;&|()`<>]*/)?"  # optional target executable path prefix (allows /agy, /tmp/x=y/agy)
+P_EXE = r"(?:(?![A-Za-z_]\w*=)[^\s;&|()`<>]*/)?"  # optional target executable path prefix (allows /tmp/x=y/agent-run)
 SUB_INLINE = r"\$\((?:[^()\n]|\([^()\n]*\))*\)"
 VALUE = r"(?:[^\s;&|()`$<>]|" + SUB_INLINE + r"|\$(?!\())*"  # an assignment value, $(...) included
 VALUE1 = r"(?:[^\s;&|()`$<>]|" + SUB_INLINE + r"|\$(?!\())+"  # non-empty value (e.g. env -u/--unset target)
@@ -46,14 +41,8 @@ START = (r"(?:^|[;({`\n]|(?<!>)\||(?<![<>])&(?!>)|\$\()[ \t]*(?:(?:do|then|else|
          r"|[A-Za-z_]\w*=" + VALUE + r"(?:[ \t]+|(?=[<>]|&>))"
          r"|[0-9]*[<>]+(?!\()[&|]?[ \t]*(?:\\[^\n]|[^\s;&|()`<>\\])+(?:[ \t]+|(?=[<>]|&>))"
          r"|&>>?[ \t]*(?:\\[^\n]|[^\s;&|()`<>\\])+(?:[ \t]+|(?=[<>]|&>)))*")
-AGY_LOOKUP = r"\$\(\s*(?:" + P_EXE + r"mise[ \t]+which|command[ \t]+-v|" + P_EXE + r"which)[ \t]+(?:agy|antigravity)\s*\)"
-AGY = re.compile(START + r"(?P<agy>" + P_EXE + r"(?:agy|antigravity)|" + AGY_LOOKUP + r")(?=[ \t;&|)<>\n`]|$)"
-                 r"(?P<args>(?:[<>]&|>\||&>>?|\\[^\n]|[^;&|)\n`\\<>]|>(?![&|])|<(?!&))*)")
-AGY_HARMLESS_WORDS = frozenset({"--version", "--help", "-h", "help", "changelog"})
-AGY_HARMLESS = re.compile(r"\s*(?:'(?:--version|--help|-h|help|changelog)'|(?:--version|--help|-h|help|changelog))\s*")
 REDIR_WORD = r"(?:\\[^\n]|[^\s;&|($`<>\\])+"
 REDIR = re.compile(r"(?:(?:(?<=^)|(?<=\s))[0-9]+|(?<![<>]))[<>]+(?!\()[&|]?[ \t]*" + REDIR_WORD + r"|&>>?[ \t]*" + REDIR_WORD)
-UNESCAPED_BACKTICK = re.compile(r"(?<!\\)(?:\\\\)*`")
 LAUNCH_OPT = (r"(?:[ \t]+-[\w-]+"
               r"|(?:[ \t]+(?=[0-9]*[<>])|(?=[<>]))(?:[0-9]*[<>]+(?!\()[&|]?[ \t]*)" + REDIR_WORD
               + r"|[ \t]*&>>?[ \t]*" + REDIR_WORD + r")")
@@ -74,7 +63,7 @@ def unquote(m):  # one pass over escapes, quotes and comments, so a quote inside
     inner = m.group()[1:-1]
     if re.fullmatch(r"(?:[^'\"]*/)?agent-run", inner):  # a quoted executable path
         return "agent-run"
-    if re.fullmatch(r"(?:[^'\"]*/)?(?:agy|antigravity|mise)", inner):
+    if re.fullmatch(r"(?:[^'\"]*/)?mise", inner):
         return inner.rsplit("/", 1)[-1]
     if inner.startswith("--unset="):
         rhs = inner[8:]
@@ -83,8 +72,6 @@ def unquote(m):  # one pass over escapes, quotes and comments, so a quote inside
         return "--unset=''"
     if re.fullmatch(r"-(?:i|u|-unset)?", inner):
         return inner
-    if inner in AGY_HARMLESS_WORDS:  # keep quoted so HELP does not match quoted '--help' on agent-run
-        return f"'{inner}'"
     if m.group().startswith("'"):
         return "''"
     return " ".join(SUBSTITUTION.findall(m.group())) or "''"  # $(...) still runs in double quotes
@@ -254,24 +241,10 @@ def problem(tool_input, *, require_background=True):
                 pos = end
         return HELP.search(REDIR.sub(" ", " ".join(parts)))
     # Check both top-level text and each command substitution slice so an outer START match
-    # (e.g. `env --unset=$(...) agy --help` or `VAR=$(agent-run ...) agent-run ...`) cannot hide inner commands.
+    # (e.g. `VAR=$(agent-run ...) agent-run ...`) cannot hide inner commands.
     slices = [(0, text)]
     for a, b in substitution_spans(text):
         slices.append((a, text[a:b]))
-    for _, src in slices:
-        bt_pos = bt_parity = 0
-        for m in AGY.finditer(src):
-            # An unescaped ` stopping args is an opening command substitution (more args may follow)
-            # unless an odd number of unescaped ` already opened one before this command.
-            if m.end() < len(src) and src[m.end()] == "`":
-                bt_parity ^= len(UNESCAPED_BACKTICK.findall(src, bt_pos, m.start("agy"))) & 1
-                bt_pos = m.start("agy")
-                if bt_parity == 0:
-                    return ("agy runs on Tucker's personal Google sign-in, and Google bans agents wrapping or driving it: "
-                            "do not launch agy or antigravity from an agent")
-            if not AGY_HARMLESS.fullmatch(REDIR.sub(" ", m.group("args"))):
-                return ("agy runs on Tucker's personal Google sign-in, and Google bans agents wrapping or driving it: "
-                        "do not launch agy or antigravity from an agent")
     launches, seen_exe = [], set()
     for base, src in slices:
         for m in LAUNCH.finditer(src):

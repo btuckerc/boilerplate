@@ -56,8 +56,10 @@ hooks are merged non-destructively from
 [`home/private_dot_claude/`](home/private_dot_claude) and
 [`home/private_dot_gemini/`](home/private_dot_gemini), preserving Herdr hooks
 and local choices while installing `agent-launch-guard` (`PreToolUse` in both
-harnesses, backed by a session-marker check in `agy`) to refuse agent launches
-of `agy` and detached or grouped `agent-run` calls. Both directors delegate through
+harnesses) to refuse detached or grouped `agent-run` calls. Since Google's
+2026-12-01 Antigravity terms (clause 6) allow calling the unmodified harness
+headless or from another harness, agents may run `agy`; they still never use its
+OAuth token outside agy. Both directors delegate through
 `agent-run` (Codex Sol workers in their own worktrees, read-only consults,
 release audits, local Qwen runs), with receipts under
 `~/.local/state/agent-runs/`. A receipt is `ok` only when the child's own

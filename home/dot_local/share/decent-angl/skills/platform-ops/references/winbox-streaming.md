@@ -28,7 +28,9 @@ Client settings follow `wincube-streaming.md` except the bitrates below.
   `apollo-pair winbox otp NAME` for Artemis. It grants launch, input and clipboard.
   wincube needs SSH first (`winbox/setup/wincube-ssh-setup.cmd`).
 - Computer use: Claude Code MCP server `winbox` on nous (windows-mcp over HTTP, bearer key,
-  nous only). Someone has to be signed in to Windows.
+  nous only). Someone has to be signed in to Windows. `~\.windows-mcp\start-server.cmd` runs
+  `winbox_serve.py` beside it, which hands AI control back after 120 s without a tool call
+  (upstream keeps it until release). `windows-mcp install` rewrites that line; restore it.
 - Balanced power plan on purpose: the X3D V-Cache optimizer needs core parking.
 
 ## Bitrate & latency profiles (re-measured 2026-11-25 on elsie + barn-ap)

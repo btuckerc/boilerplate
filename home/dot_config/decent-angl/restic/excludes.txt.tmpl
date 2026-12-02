@@ -53,3 +53,10 @@
 
 # Restic scheduler runtime state
 {{ $home }}/.local/state/decent-angl/restic-scheduler
+
+{{- if eq .decentangl.machine_id "macmini" }}
+# Hermes Agent: the code checkout is reinstallable; keep profiles, state and backups
+{{ $home }}/.hermes/hermes-agent
+{{ $home }}/.hermes/profiles/*/logs
+{{ $home }}/.hermes/profiles/*/cache
+{{- end }}

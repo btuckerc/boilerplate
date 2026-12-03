@@ -136,6 +136,9 @@ if mode in {"filter-edit", "local-filter-edit"}:
     pathlib.Path("keep.txt").write_text("unfiltered worker edit\n")
 if mode == "sleep":
     time.sleep(60)
+if mode == "leak":  # like codex-linux-sandbox: a command in its own session, left running
+    leaked = __import__("subprocess").Popen(["sleep", "60"], start_new_session=True)
+    pathlib.Path(os.environ["FAKE_LEAK"]).write_text(str(leaked.pid))
 if pathlib.Path(sys.argv[0]).name == "claude":
     session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     projects = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "fake-project"
@@ -1422,6 +1425,21 @@ def test_timeout_keeps_partial_patch_and_releases_slot(repo, environment):
     lock = runner.acquire_slot(Path(env["AGENT_RUN_HOME"]), "codex")
     assert lock is not None
     lock.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_CHILD_SUBREAPER is Linux-only")
+def test_worker_leftovers_in_their_own_session_are_reaped(repo, environment, tmp_path):
+    env, brief = environment
+    env.update(FAKE_MODE="leak", FAKE_LEAK=str(tmp_path / "leak.pid"))
+    p = invoke(environment, "sol", "--brief", brief, "--repo", repo)
+    leaked = int((tmp_path / "leak.pid").read_text())
+    try:
+        assert p.returncode == 0, p.stderr
+        with pytest.raises(ProcessLookupError):
+            os.kill(leaked, 0)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(leaked, signal.SIGKILL)
 
 
 def test_setup_failure_still_snapshots_patch(repo, environment):

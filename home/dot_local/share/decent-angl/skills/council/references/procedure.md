@@ -1,0 +1,115 @@
+# Council procedure
+
+`<run>` is the run directory name `<YYYY-MM-DD>-<slug>`; `<run-path>` is its
+expanded absolute path (never `~`). Create it with `mkdir` (no `-p`): if it
+exists, pick another slug.
+
+## Candidate and exports
+
+- Committed work: the candidate is the commit. Uncommitted work: build a tree
+  without touching the user's index:
+
+  ```sh
+  tmp=$(mktemp -d); export GIT_INDEX_FILE="$tmp/index"
+  git read-tree HEAD && git add <paths> && tree=$(git write-tree)
+  unset GIT_INDEX_FILE; rm -rf "$tmp"
+  ```
+
+- Export per round: `mkdir <run-path>/tree-rN && git archive <tree> | tar -x -C <run-path>/tree-rN`.
+- Round 1: `git diff <base> <tree> > diff-r1.patch`. Later rounds:
+  `git diff <previous tree> <tree> > delta-rN.patch`; a seat returning from
+  sitting out gets `git diff <tree it last reviewed> <tree>`.
+- Captures (visual work): render from the frozen tree into
+  `<run-path>/captures-rN/<tree7>-<viewport>-<state>.png` (never burn labels
+  onto the image) and list paths, tree id, viewport and state in `packet.md`
+  with concrete layout checks; list uncaptured states under untested. When
+  appearance changes later, render that round's captures and carry the newest
+  ones into every later brief.
+
+## Launch
+
+One background shell call per seat (in Claude Code: Bash with
+`run_in_background` and `timeout` >= 3600000):
+
+```
+agent-run ask --model <seat> --name <run>-<seat>-rN --repo <run-path>/tree-rN \
+  --add-dir <run-path> --schema <run-path>/schema.json --brief <run-path>/brief-<seat>-rN.md --timeout 1800
+```
+
+Round 0: `--name <run>-<seat>-design --schema <run-path>/schema-r0.json`, and
+`--repo <run-path>/tree-r0` only when the question reviews existing code.
+Local: `--timeout 900 --wait 0` (its exit 75 or timeout is a skip) and end its
+brief with `Budget: answer within 12 tool calls. Read the diff first and open
+other files only to confirm a specific suspicion; a partial review with
+concrete findings beats no answer.`
+
+## Schemas
+
+`schema-r0.json`:
+
+```json
+{"type":"object","additionalProperties":false,"required":["approach","objection","cut"],"properties":{"approach":{"type":"string"},"objection":{"type":"string"},"cut":{"type":"string"}}}
+```
+
+Round-0 brief: the packet path, the seat's emphasis, and "Answer with your
+best approach, strongest objection, and what (if anything) to simplify or cut
+while keeping requested capabilities (\"none\" if nothing)."
+
+`schema.json`:
+
+```json
+{"type":"object","additionalProperties":false,"required":["score","verdict","top_risk","raise","basis","findings"],"properties":{"score":{"type":"number","minimum":0,"maximum":10},"verdict":{"type":"string","enum":["APPROVE","CHANGES"]},"top_risk":{"type":"string"},"raise":{"type":"string"},"basis":{"type":["array","null"],"items":{"type":"string"}},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","status","severity","location","claim","fix"],"properties":{"id":{"type":"string"},"status":{"type":["string","null"],"enum":["new","resolved","open",null]},"severity":{"type":"string","enum":["blocker","should","nit"]},"location":{"type":"string"},"claim":{"type":"string"},"fix":{"type":"string"}}}}}}
+```
+
+## Briefs
+
+Round 1, with a distinct id letter per seat:
+
+```
+Council seat, round 1. Review only.
+Packet: <run-path>/packet.md and <run-path>/diff-r1.patch.
+Emphasis: <emphasis>. Still cover correctness, scope and user outcome.
+Judge from the code and evidence, not from other reviewers' findings.
+In top_risk, name the single most likely way this ships broken or fails the
+user.
+Each finding (ids <letter>-01, -02, ...): exact location, the concrete
+failure, and the evidence that would change your mind. blocker = the intended
+case is wrong or the contract is broken. should = a real defect within the
+intent, plausible in normal use or reachable by an attacker. nit = anything
+else, including states that need rare outside conditions and extra scope.
+Score with one decimal, e.g. 8.6. The integer is the band: 10 nothing to fix
+or cut; 9 ship, nits only; 7-8 shoulds open; 5-6 a blocker; below 5 wrong
+approach. The tenth ranks the work within its band. APPROVE means no blocker
+or should. In raise, name the change that would most raise your score, or
+none. From round 2, list in basis the ids behind any score change.
+```
+
+Later rounds carry only this (never restate the question, add a verdict or
+scale, or send other seats' findings or any target):
+
+```
+Council seat, round N. Review only. Packet: <run-path>/packet.md.
+Emphasis: <emphasis>. Still cover correctness, scope and user outcome.
+Tree <id> in <run-path>/tree-rN; delta: <run-path>/delta-rN.patch.
+Checks: <raw output or path>; captures: <latest paths + layout checks, if appearance changed>.
+Your last result: <run-path>/<that seat's previous result.json, copied>.
+Your rows: <id, disposition, evidence>.
+Mark each of your ids resolved or open, raise new findings on changed code or
+any blocker or should you missed in scope, and re-score, listing in basis
+the ids behind any change.
+```
+
+## Yield
+
+When at least one seat has a verified scored round or a bare run exists:
+
+```
+council-yield add <run> <lines> <seat>=<alone>/<shared>/<declined> ... [<name> ...]
+```
+
+One counted entry per seat that sat a scored round; bare run names
+(`<run>-tiebreak-1`, `<run>-<seat>-design`) for the rest. `lines` is
+insertions plus deletions from `git diff --shortstat <base> <tree>` for round
+1; alone and shared count the seat's verified blockers and shoulds; declined
+counts its findings you rejected or downgraded. It appends to
+`~/.local/state/council/yield.tsv` and prints the per-round table.

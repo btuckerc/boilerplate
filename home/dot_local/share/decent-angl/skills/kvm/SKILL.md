@@ -1,6 +1,6 @@
 ---
 name: kvm
-description: See and type into a machine's BIOS/UEFI setup, boot menu or text console through a site's GL.iNet KVM with the glkvm CLI (screenshots, keys, leases). Use for firmware settings, a machine that won't boot or isn't on the network, or console-only recovery. Not for the KVM's web UI.
+description: A machine's BIOS/UEFI, boot menu or text console through a site's GL.iNet KVM (glkvm CLI): firmware settings, a machine that won't boot or is off the network. Not the KVM's web UI.
 ---
 
 # KVM console (glkvm)

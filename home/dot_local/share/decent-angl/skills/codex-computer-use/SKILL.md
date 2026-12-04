@@ -1,6 +1,6 @@
 ---
 name: codex-computer-use
-description: macOS only. Operate desktop apps (Safari/Robinhood, Google Calendar, System Settings) through Codex Computer Use with `codex-cu`. Use for any host UI task instead of the eval `computer` prelude.
+description: macOS only: operate desktop apps through Codex Computer Use (`codex-cu`) for any host UI task.
 ---
 
 # Codex Computer Use

@@ -1,6 +1,6 @@
 ---
 name: release-gate
-description: Release audit procedure for a gated change - check and focused review, audit packet, agent-run audit, BLOCK handling. Use before publishing a change Tucker asked to audit, or one that handles secrets, writes, deletes or publishes user data, or runs destructive host operations.
+description: Release audit before publishing a change Tucker asked to audit, or one that handles secrets, writes, deletes or publishes user data, or runs destructive host operations.
 ---
 
 # Release gate

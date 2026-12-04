@@ -1,6 +1,6 @@
 ---
 name: omp-drive
-description: Explicit /drive, /board, /dispatch, /recover, or /vibe mode. Outline SMART tasks into the cwd board. Main does not implement. Not for ordinary coding or ad-hoc workers.
+description: Explicit /drive, /board, /dispatch, /recover or /vibe: plan SMART tasks on the cwd board without implementing.
 argument-hint: "[board|dispatch|drive|recover]"
 disable-model-invocation: true
 ---

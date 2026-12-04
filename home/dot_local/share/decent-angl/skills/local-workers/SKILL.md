@@ -1,6 +1,6 @@
 ---
 name: local-workers
-description: Route checkable work to nous or Luna during multi-step coding, test drafting, research synthesis, or log analysis. Not needed for trivial edits.
+description: OMP only: route checkable coding, research or log work to Luna or nous workers.
 ---
 
 # Local workers

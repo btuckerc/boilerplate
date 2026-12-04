@@ -1,6 +1,6 @@
 ---
 name: tucker-voice
-description: Use only when explicitly invoked as /tucker-voice or $tucker-voice, or when Tucker explicitly asks to use this voice reference, to draft or revise posts, captions, scripts, emails, or other prose in his conversational style. Not for ordinary assistant replies or automatic use on every drafting task.
+description: /tucker-voice or $tucker-voice, or when Tucker asks for his voice: draft or revise prose in his conversational style.
 argument-hint: "[draft or subject, audience, and format]"
 disable-model-invocation: true
 ---

@@ -1,6 +1,6 @@
 ---
 name: post-check
-description: Check short public social posts (X, Threads, Bluesky, captions, video hooks) and public website copy for AI-writing tells before Tucker publishes them. Use when drafting or reviewing such copy; not for docs, READMEs, commits, emails or chat replies.
+description: Check short public posts and public website copy for AI-writing tells before Tucker publishes. Not docs, commits, emails or chat replies.
 argument-hint: "[draft text or file, plus the facts it is based on]"
 ---
 

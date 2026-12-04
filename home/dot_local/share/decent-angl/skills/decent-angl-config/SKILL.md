@@ -1,6 +1,6 @@
 ---
 name: decent-angl-config
-description: Sync, publish, capture, or reconcile the shared chezmoi baseline in ~/src/boilerplate across hosts. Explicit requests only; not for application repos.
+description: Any change to the shared config in ~/src/boilerplate (agent rules, skills, dotfiles): worktree, land, reconcile and sync status across hosts. Not application repos.
 ---
 
 # Decent Angl config
@@ -50,6 +50,8 @@ Start with `decent-angl-sync status` or `decent-angl-doctor --fleet`. If
 `chezmoi -S <worktree> diff`, stage only the completed task's paths or hunks,
 inspect the staged diff, commit intentionally, land with `git merge --ff-only`,
 then run `decent-angl-sync reconcile`: it publishes, applies and installs pins.
+Other hosts converge within 15 minutes; done means `decent-angl-sync status`
+is clean on nous and over `ssh mac` (Mini and T14 are optional).
 `decent-angl-sync publish` alone pushes without applying. Other dirty work in
 the checkout does not block publication, which checks the exported commit's
 OMP agent policy (`omp-baseline check-source`) with the commit's exact pinned

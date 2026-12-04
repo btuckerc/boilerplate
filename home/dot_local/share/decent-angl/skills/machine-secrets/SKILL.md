@@ -1,6 +1,6 @@
 ---
 name: machine-secrets
-description: Add, rotate, read, or materialize a machine secret (API key, restic password, SSH key) from 1Password with op-secret, or enroll a host. Not for Grok Bots items, local keys, or generic secret-hygiene talk.
+description: Add, rotate, read or materialize a machine secret from 1Password (op-secret), or enroll a host. Not Grok Bots items or general secret hygiene.
 ---
 
 # Machine secrets (1Password)

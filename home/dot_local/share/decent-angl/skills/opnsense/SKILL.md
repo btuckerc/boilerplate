@@ -1,6 +1,6 @@
 ---
 name: opnsense
-description: Home network sites (clt Charlotte, elsie Rhode Island) - OPNsense routers via REST API and SSH, Wi-Fi APs (TP-Link, OpenWrt barn-ap), Zyxel switch, channel plans, firewall, DHCP, DNS, firmware, router Tailscale, visitor names, WAN shaper, LAN traffic. Not workstation networking.
+description: Home network sites (clt, elsie): OPNsense routers, Wi-Fi APs, switch, firewall, DHCP, DNS, firmware, router Tailscale, LAN traffic. Not workstation networking.
 ---
 
 # OPNsense

@@ -1,6 +1,6 @@
 ---
 name: model-eval
-description: Weigh a new or changed model for the agent lanes (Claude Code director, agent-run workers, consults and audits, legacy OMP roles, local) using prices, real token mix, benchmarks, and quota before adopting it.
+description: Evaluate a new or changed model for any agent lane (prices, token mix, benchmarks, quota) before adopting it.
 argument-hint: "[provider/model ...]"
 disable-model-invocation: true
 ---

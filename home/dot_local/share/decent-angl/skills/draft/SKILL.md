@@ -1,6 +1,6 @@
 ---
 name: draft
-description: Use when explicitly invoked as /draft or $draft to develop a request into an executable handoff and recommend a model, effort, and worker strategy. Continue refining on follow-up; applies on any model. Does not implement the underlying task unless the user explicitly switches to execution.
+description: /draft or $draft only: turn a request into an executable handoff with a model, effort and worker recommendation, without implementing it.
 argument-hint: "[request or draft to develop]"
 disable-model-invocation: true
 ---

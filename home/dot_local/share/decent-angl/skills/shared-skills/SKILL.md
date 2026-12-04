@@ -1,6 +1,6 @@
 ---
 name: shared-skills
-description: Onboard, update, validate, or distribute shared skills across Claude Code, OMP and Codex, including invocation policy and provenance. Explicit requests only; not for using a skill.
+description: Onboard, update, validate or distribute shared skills across harnesses. Explicit requests only.
 ---
 
 # Shared skills

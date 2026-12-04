@@ -1788,7 +1788,7 @@ def test_nonstrict_schema_rejected_before_run(environment):
 
 
 def test_council_schemas_are_strict():
-    text = (ROOT / "home/dot_local/share/decent-angl/skills/council/SKILL.md").read_text()
+    text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
     schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', text)]
     assert len(schemas) == 2
     for schema in schemas:

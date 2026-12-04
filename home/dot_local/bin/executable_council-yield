@@ -8,8 +8,9 @@ add RUN LINES SEAT=ALONE/SHARED/DECLINED ... [NAME ...] [--dry-run]
     Bare NAMEs identify unscored ask runs. Append one yield.tsv row per seat.
 summary [--last N]
     Per base seat on its current model (aggregating numbered duplicate seats such as
-    neon2 under neon): scored runs, verified findings alone in the last N runs,
-    cost per verified finding and declined share.
+    neon2 under neon): scored councils, verified findings alone in the last N
+    councils, cost per verified finding, declined share and seat rows with
+    unknown cost.
 """
 from __future__ import annotations
 
@@ -273,7 +274,7 @@ def summary(args: argparse.Namespace) -> int:
     for row in sorted(_rows(), key=lambda row: row["date"]):
         seat = row["seat"].lower()
         by_seat[_base_seat(seat) or seat].append(row)
-    print(f"| seat | model | scored runs | alone, last {args.last} | verified | declined % | cost $ | unknown costs | $ per verified |")
+    print(f"| seat | model | councils | alone, last {args.last} | verified | declined % | cost $ | unknown-cost rows | $ per verified |")
     print("|---|---|---|---|---|---|---|---|---|")
     for seat, rows in sorted(by_seat.items()):
         # Local follows whatever nous serves: keep its namespace so a different model never

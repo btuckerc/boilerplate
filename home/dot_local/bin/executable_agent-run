@@ -99,10 +99,12 @@ findings or missing evidence.
 Make no edits and spawn nothing. Return only the schema JSON.
 """
 REAUDIT_CONTRACT = """Re-audit. A prior audit blocked candidate {prior} of this change; its findings follow. The packet records
-how each was repaired or disproved. The repair diff from {prior} to this candidate, computed by agent-run,
-is {diff_path}. A blocker anywhere in the Audited-Range blocks. A major blocks when it is a prior blocker
-or major whose counterexample still reproduces, or the repair diff introduced it. Report any other major
-as minor with its claim starting "Carried major: ". Prior minors change nothing in the verdict.
+how each prior blocker or major was repaired or disproved. The repair diff from {prior} to this candidate,
+computed by agent-run, is {diff_path} (empty when only the evidence changed); the packet's history shows each
+repair commit, and an effect that persists in published history (such as a file added then removed) counts
+as introduced by the repair. A blocker anywhere in the Audited-Range blocks. A major blocks when it is a
+prior blocker or major whose counterexample still reproduces, or the repair introduced it. Report any other
+major as minor with its claim starting "Non-blocking major: ". Prior minors change nothing in the verdict.
 """
 SLOT_POOLS = {"codex": 3, "claude": 2, "agy": 6, "local": 4}
 CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high"),
@@ -2128,10 +2130,8 @@ def audit_prior(root, packet, repo, repo_identity, base, candidate):
         ) from None
     if prior_type != b"commit":
         raise PriorAuditError(f"Prior-Audit run {prior_id} candidate {prior_candidate} is not a commit object")
-    if prior_candidate == candidate:
-        raise PriorAuditError(
-            f"Prior-Audit run {prior_id} candidate {prior_candidate} must be a strict ancestor of {candidate}"
-        )
+    if prior_candidate == candidate and meta.get("packet_sha256") == hashlib.sha256(packet).hexdigest():
+        raise PriorAuditError(f"Prior-Audit run {prior_id} audited this candidate with this same packet; add the new evidence")
     try:
         git(repo, "merge-base", "--is-ancestor", prior_candidate, candidate)
     except RuntimeError:
@@ -2387,7 +2387,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 atomic_bytes(
                     repair_diff,
                     git(
-                        archive_repo, "diff", "--no-color", "--binary", "--full-index",
+                        archive_repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                        "--binary", "--full-index",
                         f"{args.prior_candidate}..{candidate}", "--",
                     ),
                 )

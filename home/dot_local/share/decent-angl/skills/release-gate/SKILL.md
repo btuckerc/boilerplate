@@ -54,13 +54,16 @@ both refuse, hold the change and ask Tucker.
 - Repair an accepted BLOCK with the smallest change, preferring a smaller
   surface (an allowlist, a refusal, deleted code, or taking the item out of the
   change).
-- Re-audit the repaired candidate with a fresh section 2 packet (same
-  Audited-Range base, new COMMIT, fresh checks and `git log -p`) plus a
-  `Prior-Audit: <run id of the BLOCK>` line and each prior blocker or major's
-  repair or disproof. agent-run computes the repair diff from the prior
-  candidate. The
-  auditor then blocks on any blocker, and on a major only when it is a prior
-  one that still reproduces or the repair introduced it; it reports other
-  majors as carried minors, which you fix if verified or list.
+- Re-audit with a fresh section 2 packet (same Audited-Range base, the new
+  COMMIT, fresh checks and `git log -p`) plus a `Prior-Audit: <run id of the
+  BLOCK>` line and each prior blocker or major's repair or disproof. Repair
+  with new commits on top; when only the evidence changed, re-audit the same
+  COMMIT. agent-run computes the repair diff from the prior candidate. After
+  an amend or rebase, audit without `Prior-Audit:` and put the prior findings
+  and their dispositions in the packet. A re-auditor blocks on any blocker,
+  and on a major only when it is a prior one that still reproduces or the
+  repair introduced it; it reports other majors as minors prefixed
+  `Non-blocking major:`. Fix a verified one and re-audit as above; a
+  disproved one goes into the next packet as evidence.
 - Repair and re-audit after every BLOCK. When a prior counterexample survives
   a second repair, stop and ask Tucker with the receipts.

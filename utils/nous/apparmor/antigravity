@@ -1,0 +1,12 @@
+# Antigravity CLI (agy): Ubuntu's kernel.apparmor_restrict_unprivileged_userns=1 withholds the user
+# namespaces agy's terminal sandbox needs, so run_command would run unsandboxed or not at all. Same shape
+# as Ubuntu's packaged profiles for apps with their own sandbox (1password, chrome): unconfined plus userns.
+# Install: sudo install -m 0644 utils/nous/apparmor/antigravity /etc/apparmor.d/antigravity
+#          sudo apparmor_parser -r /etc/apparmor.d/antigravity
+abi <abi/5.0>,
+include <tunables/global>
+profile antigravity /home/*/.local/share/mise/installs/http-antigravity/*/antigravity flags=(unconfined) {
+  userns,
+  @{exec_path} mr,
+  include if exists <local/antigravity>
+}

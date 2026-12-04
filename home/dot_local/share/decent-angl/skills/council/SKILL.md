@@ -31,10 +31,8 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
   run. "Sol high council" seats Sol alone; named seats replace the set.
 - Seats are read-only: Codex seats run in a read-only sandbox, Claude seats
   with Read/Grep/Glob/WebSearch/WebFetch only and no MCP, Local in bwrap with
-  read/grep/glob only on a local slot, Neon as a runner-written `agy` agent
-  with read_file, search_web and finish only, started outside the reviewed
-  repo (it cannot list folders: `agent-run` hands it an index of the `--repo`
-  files, and its brief names the files to start from; see Rounds). `agent-run` fixes model and effort; no
+  read/grep/glob only on a local slot, Neon in agy's native harness with the
+  repo read-only and commands in agy's sandbox. `agent-run` fixes model and effort; no
   seat takes a temperature: diversity is model family, effort and emphasis.
 - Availability: Local needs Linux bwrap and the nous endpoint (a GPU lease
   makes it answer 503). It runs with `--timeout 900 --wait 0` so it never holds
@@ -118,14 +116,6 @@ brief with: `Budget: answer within 12 tool calls. Read the diff first and open
 other files only to confirm a specific suspicion; a partial review with
 concrete findings beats no answer.`
 
-End every Neon brief, in every round and bounce, with `Files:` and the
-expanded absolute paths (no `~`) of what it should open first (files outside
-`--repo` are in no index): `packet.md`,
-that round's diff or delta, each changed file in the tree export, check
-output files, context files `packet.md` points to, and any captures or prior
-result named in the brief (in round 0, the packet and the files the question
-names).
-
 For round 0 (design question), use `--name <run>-<seat>-design` and
 `--schema <run>/schema-r0.json` (containing the round-0 schema above), passing
 `--repo <run>/tree-r0` only when the question reviews an existing repo export
@@ -180,8 +170,7 @@ appearance changed since `packet.md`, carry the newest applicable capture paths
 (tree id, viewport, state) and refreshed layout/style checks into every
 later-round brief—including for returning seats when the current round itself
 is non-visual. Each brief carries only the following (a Local brief, in every
-round and bounce, also ends with the budget line from Rounds, and a Neon brief
-with its `Files:` line):
+round and bounce, also ends with the budget line from Rounds):
 
 ```
 Council seat, round N. Review only. Packet: <run-path>/packet.md.

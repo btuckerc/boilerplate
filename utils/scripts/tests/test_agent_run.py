@@ -171,29 +171,18 @@ if pathlib.Path(sys.argv[0]).name == "agy":
     logs = pathlib.Path(os.environ["AGENT_RUN_AGY_HOME"]) / "brain" / conversation / ".system_generated/logs"
     logs.mkdir(parents=True, exist_ok=True)
     model = "gemini-4-neon-low" if mode == "agy-wrong-model" else args[args.index("--model") + 1]
-    worker = pathlib.Path(".agents/agents/agent-run-worker.md")
-    agent = worker if worker.is_file() else pathlib.Path(".agents/agents/agent-run-consult.md")
-    calls = [{"name": "read_file", "args": {}}, {"name": "search_web", "args": {}}]
-    outcomes = [{"status": "DONE"}, {"status": "DONE"}]
-    probe = {}
-    if worker.is_file():
-        allow = json.loads(args[args.index("--settings") + 1])["permissions"]["allow"]
-        worktree = pathlib.Path(allow[0][len("write_file("):-1])
-        (worktree / "keep.txt").write_text("neon worker edit\n")
-        calls.append({"name": "write_file", "args": {"Path": json.dumps(str(worktree / "keep.txt")), "Content": "\"x\""}})
+    agent = args[args.index("--agent") + 1]
+    calls = [{"name": "read_file", "args": {}}, {"name": "run_command", "args": {}}, {"name": "search_web", "args": {}}]
+    outcomes = [{"status": "DONE"}, {"status": "DONE"}, {"status": "DONE"}]
+    if agent == "agent-run-worker":
+        pathlib.Path("keep.txt").write_text("neon worker edit\n")
+        calls.append({"name": "write_file", "args": {"Path": json.dumps(str(pathlib.Path.cwd() / "keep.txt")), "Content": "\"x\""}})
         outcomes.append({"status": "DONE"})
-        for name, target in (("escape", pathlib.Path(os.environ["FAKE_ESCAPE"])), ("git", worktree / ".git")):
-            try:
-                target.write_text("escaped\n")
-                probe[name] = "written"
-            except OSError as exc:
-                probe[name] = type(exc).__name__
-        probe["tmpdir"] = os.environ.get("TMPDIR")
-        if mode == "agy-write-outside":
-            calls.append({"name": "edit_file", "args": {"Path": "\"/etc/hosts\""}})
+        if mode == "agy-write-private":
+            calls.append({"name": "edit_file", "args": {"Path": json.dumps(os.environ["AGENT_RUN_AGY_HOME"] + "/settings.json")}})
             outcomes.append({"status": "ERROR"})
     receipt(pathlib.Path(os.environ["FAKE_ENV"]).with_name("agy.json"), json.dumps(
-        {"cwd": os.getcwd(), "agent": agent.read_text() if agent.is_file() else None, "probe": probe}))
+        {"cwd": os.getcwd(), "agent": agent, "tmpdir": os.environ.get("TMPDIR")}))
     if mode == "agy-denied-call":
         calls.append({"name": "schedule", "args": {}})
         outcomes.append({"status": "ERROR", "error": "permission check failed: Permission denied for schedule"})
@@ -3786,17 +3775,17 @@ def test_neon_ask_runs_agy_read_only_with_a_transcript_receipt(environment):
     assert json.loads((run / "result.json").read_text())["summary"] == "fake Neon consult"
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
     args = called["args"]
-    assert args[args.index("--model") + 1] == "gemini-4-neon-high" and args[args.index("--mode") + 1] == "plan"
+    assert args[args.index("--model") + 1] == "gemini-4-neon-high" and "--sandbox" in args
     assert args[args.index("--agent") + 1] == "agent-run-consult" and "--add-dir" not in args
     settings = json.loads(args[args.index("--settings") + 1])
     assert f"read_file({Path(env['AGENT_RUN_AGY_HOME']).resolve()})" in settings["permissions"]["deny"]
     assert f"read_file({(Path.home() / '.gemini').resolve()})" in settings["permissions"]["deny"]
-    assert {"command(*)", "write_file(*)", "mcp(*)"} <= set(settings["permissions"]["deny"])
+    assert {"write_file(*)", "mcp(*)"} <= set(settings["permissions"]["deny"]) and settings["enableTerminalSandbox"]
     assert args[-2] == "-p" and "Brief:" in args[-1] and called["child"] == "1"
     assert str(Path.cwd().resolve()) in args[-1] and args[-1] == (run / "prompt.md").read_text()
     workspace = json.loads(Path(env["FAKE_ENV"]).with_name("agy.json").read_text())
-    assert workspace["cwd"] == str((run / "child/agy").resolve())  # never the reviewed repo
-    assert workspace["agent"] == runner.agy_agent("ask")[1] and "tools: [read_file, search_web, finish]" in workspace["agent"]
+    assert workspace["cwd"] == str(run / "child/tmp") and workspace["agent"] == "agent-run-consult"
+    assert f"read_file({Path.cwd().resolve()})" in settings["permissions"]["allow"]  # the repo, read-only
     assert not any(json.loads(Path(env["FAKE_ENV"]).read_text()).values())
 
 
@@ -4911,46 +4900,39 @@ def test_local_sandbox_skips_a_mise_shim_and_refuses_dotdot(tmp_path, monkeypatc
         runner.local_sandbox(None, tmp_path / "run", tmp_path / "a/../b")
 
 
-def test_neon_worker_returns_a_patch_and_cannot_write_outside_its_worktree(repo, environment, tmp_path):
+def test_neon_worker_runs_in_its_worktree_with_agys_sandbox_and_returns_a_patch(repo, environment):
     env, brief = environment
-    escape = tmp_path / "outside" / "escape.txt"
-    escape.parent.mkdir()
-    env["FAKE_ESCAPE"] = str(escape)
     p = invoke(environment, "neon", "--repo", repo, "--brief", brief)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     assert meta["state"] == "ok" and meta["lane"] == "neon" and meta["pool"] == "agy"
-    assert meta["model"] == "gemini-4-neon-high" and meta["sandbox"] == "bwrap+agy-rules"
-    assert meta["verification"]["sandbox_ok"] and meta["verification"]["sandbox_evidence"].endswith("+bwrap+write-paths")
+    assert meta["model"] == "gemini-4-neon-high" and meta["sandbox"] == "agy-sandbox" and meta["verification"]["sandbox_ok"]
     assert "+neon worker edit" in (run / "result.patch").read_text() and meta["changed_paths"] == ["keep.txt"]
-    workspace = run / "child/agy"
-    called = json.loads((workspace / "called.json").read_text())
-    args = called["args"]
-    assert args[args.index("--agent") + 1] == "agent-run-worker" and args[args.index("--mode") + 1] == "accept-edits"
+    args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
+    assert args[args.index("--agent") + 1] == "agent-run-worker" and "--sandbox" in args and "--mode" not in args
     settings = json.loads(args[args.index("--settings") + 1])
-    assert settings["permissions"]["allow"] == [f"write_file({meta['worktree']})"]
-    assert "write_file(*)" not in settings["permissions"]["deny"]
+    assert settings["enableTerminalSandbox"] and settings["toolPermission"] == "proceed-in-sandbox"
+    assert settings["allowNonWorkspaceAccess"] is False
+    allow = settings["permissions"]["allow"]
+    assert f"write_file({meta['worktree']})" in allow and f"write_file({run / 'child/tmp'})" in allow
+    assert f"read_file({brief.parent.resolve()})" in allow and "write_file(*)" not in settings["permissions"]["deny"]
     assert f"write_file({Path(env['AGENT_RUN_AGY_HOME']).resolve()})" in settings["permissions"]["deny"]
-    assert meta["worktree"] in args[-1] and "write_file" in args[-1] and f"{run / 'files.txt'} lists" in args[-1]
-    assert f"{meta['worktree']}/keep.txt" in (run / "files.txt").read_text().splitlines()
-    agy = json.loads((workspace / "agy.json").read_text())
-    assert agy["cwd"] == str(workspace.resolve()) and "tools: [read_file, search_web, finish, write_file, edit_file]" in agy["agent"]
-    # bwrap: the host outside the worktree is read-only and the worktree's Git metadata is hidden.
-    assert agy["probe"]["escape"] == "OSError" and not escape.exists()
-    assert agy["probe"]["git"] != "written" and agy["probe"]["tmpdir"] == "/tmp"
+    assert "Run the brief's acceptance check yourself." in args[-1] and "voids your answer" in args[-1]
+    agy = json.loads(Path(env["FAKE_ENV"]).with_name("agy.json").read_text())
+    assert agy["cwd"] == meta["worktree"] and agy["tmpdir"] == str(run / "child/tmp")
     accepted = invoke(environment, "accept", meta["run"], "--no-check")
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
     assert (repo / "keep.txt").read_text() == "neon worker edit\n"
 
 
-def test_neon_worker_write_outside_the_worktree_is_unverified(repo, environment, tmp_path):
+def test_neon_worker_write_into_agys_folders_is_unverified(repo, environment):
     env, brief = environment
-    env.update(FAKE_MODE="agy-write-outside", FAKE_ESCAPE=str(tmp_path / "escape.txt"))
+    env["FAKE_MODE"] = "agy-write-private"
     p = invoke(environment, "neon", "--repo", repo, "--brief", brief)
     assert p.returncode == 1
     _, meta = last_run(environment)
     assert meta["state"] == "unverified"
-    assert "agy edit_file outside the worktree: /etc/hosts" in meta["verification"]["issues"]
+    assert any(i.startswith("agy edit_file into agy's own folders") for i in meta["verification"]["issues"])
 
 
 def test_neon_long_brief_is_read_from_the_run_not_inlined(environment):
@@ -4962,3 +4944,12 @@ def test_neon_long_brief_is_read_from_the_run_not_inlined(environment):
     prompt = (run / "prompt.md").read_text()
     assert f"first read all of {run / 'brief.md'}" in prompt and "xxxx" not in prompt
     assert len((run / "brief.md").read_text()) == 130 * 1024
+
+
+@pytest.mark.parametrize("lane", ["ask", "neon"])
+def test_installed_agy_agents_offer_exactly_the_tools_the_receipt_allows(lane):
+    agents = Path(__file__).resolve().parents[3] / "home/private_dot_gemini/private_config/agents"
+    text = (agents / f"{runner.AGY_AGENTS[lane]}.md").read_text()
+    tools = re.search(r"^tools: \[(.*)\]$", text, re.M).group(1).split(", ")
+    assert tuple(tools) == runner.AGY_TOOLS[lane] and "excludeDefaultComponents" not in text
+    assert not set(tools) & runner.AGY_SPAWN_TOOLS

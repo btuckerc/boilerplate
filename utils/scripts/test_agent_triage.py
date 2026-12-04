@@ -48,7 +48,7 @@ class TriageTests(unittest.TestCase):
         return {"answers": {"route": {"choice": choice, "confidence": confidence, "probabilities": probabilities or {x: 0.1 for x in module.LABELS}}}, "usage": {"cost": cost}}
 
     def test_valid_case_preserves_confidence_and_sends_only_request(self):
-        probs = {x: (0.8 if x == module.LABELS[1] else 0.0666666667) for x in module.LABELS}
+        probs = {x: (0.8 if x == module.LABELS[1] else 0.05) for x in module.LABELS}
         seen = []
         result = module.triage("fix the failing parser tests", "secret", opener_factory(self.payload(probabilities=probs), seen))
         self.assertEqual(result["choice"], module.LABELS[1])
@@ -63,11 +63,15 @@ class TriageTests(unittest.TestCase):
         self.assertEqual(seen[0][0].get_header("Authorization"), "Bearer secret")
 
     def test_labels_are_agent_run_lanes_or_the_director(self):
+        self.assertEqual(set(module.LABELS), {"local", "luna", "neon", "sol", "director"})
         self.assertEqual(set(module.LABELS), set(module.CRITERIA))
         self.assertEqual(set(module.LABELS), set(module.COMMANDS))
         self.assertIsNone(module.COMMANDS["director"])
-        for label in ("local", "luna", "sol"):
+        for label in ("local", "luna", "neon", "sol"):
             self.assertTrue(module.COMMANDS[label].startswith("agent-run "))
+        self.assertIn("agent-run neon", module.COMMANDS["neon"])
+        self.assertIn("agent-run ask --model neon", module.COMMANDS["neon"])
+        self.assertEqual(module._response(self.payload(choice="neon"), 1)["command"], module.COMMANDS["neon"])
         self.assertNotIn("retain", module.LABELS)
 
     def test_malformed_and_unknown_choice_rejected(self):

@@ -22,19 +22,22 @@ MAX_REQUEST_CHARS = 12_000
 LABELS = (
     "local",
     "luna",
+    "neon",
     "sol",
     "director",
 )
 CRITERIA = {
-    LABELS[0]: "Bounded mechanical file transform or extraction using supplied text, one file, cheap exact verification, no process execution needed by the worker (the director runs the check). The local 27B Qwen worker runs on nous (vLLM batches up to 8 sequences; run at most 4 local workers at once) and has passed only small bounded tasks; never use it for diagnosing unknown bugs, open design, or decisions with costly errors.",
+    LABELS[0]: "Zero-cloud work only (an explicit local-only request, or every cloud pool over 90%): a bounded mechanical file transform with a cheap exact check the director runs. The local worker cannot execute processes and has a low success record.",
     LABELS[1]: "Read-only bounded extraction or summary of supplied or repository text with a clear output shape. Not for implementation, debugging or decisions.",
-    LABELS[2]: "Implementation in an isolated worktree with a clear contract and a runnable acceptance check (patch handback), including clearly hard work; or a read-only second look on high-consequence design, a conflict after focused investigation, or a check a focused repair did not move.",
-    LABELS[3]: "Trivial or tightly coupled work, unresolved design, integration and verification, or a context-dependent or unclear request that cannot be safely classified from the provided text. The director keeps it; do not guess.",
+    LABELS[2]: "The default implementer: any implementation in an isolated worktree with a clear contract and a runnable acceptance check, which the worker runs itself (patch handback); or a fast read-only second look on code or design.",
+    LABELS[3]: "Implementation when Neon's pool is over 90% or after Neon failed the check; or a read-only second look on high-consequence design, a conflict after focused investigation, or a check a focused repair did not move.",
+    LABELS[4]: "Trivial or tightly coupled work, unresolved design, integration and verification, or a context-dependent or unclear request that cannot be safely classified from the provided text. The director keeps it; do not guess.",
 }
 # How the director would run each choice; None means it does the work itself.
 COMMANDS = {
     "local": "agent-run local",
     "luna": "agent-run ask --model luna",
+    "neon": "agent-run neon (implementation) or agent-run ask --model neon (read-only)",
     "sol": "agent-run sol (implementation) or agent-run ask --model sol (read-only)",
     "director": None,
 }

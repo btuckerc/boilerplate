@@ -732,6 +732,9 @@ its 57 GB store filled `/` to 96%. Rootless data lives on
 Ubuntu's AppArmor userns restriction is satisfied by the packaged
 `/etc/apparmor.d/rootlesskit` profile.
 
+agy's terminal sandbox (Neon's `run_command`) needs the same exemption:
+`sudo install -m 0644 utils/nous/apparmor/antigravity /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/antigravity`.
+
 ```sh
 scp utils/nous/rootless-docker/daemon.json nous:.config/docker/daemon.json
 ssh nous 'sudo apt-get install -y docker.io docker-compose-v2 docker-buildx rootlesskit uidmap slirp4netns \

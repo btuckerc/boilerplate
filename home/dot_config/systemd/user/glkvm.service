@@ -1,0 +1,15 @@
+[Unit]
+Description=glkvm daemon: holds GL.iNet KVM connections for agents (glkvm CLI)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/glkvm daemon
+ExecReload=/bin/kill -HUP $MAINPID
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

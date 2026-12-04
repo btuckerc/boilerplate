@@ -1,0 +1,11 @@
+# glkvm devices: one table per KVM. No secrets here; the password is the 1Password item
+# `secret_item` (field password, user admin), read by `glkvm daemon` via op-secret.
+# tls_sha256: openssl s_client -connect HOST:443 </dev/null | openssl x509 -noout -fingerprint -sha256
+# attached_to: the machine whose HDMI + USB-C are cabled to this KVM right now (keep current).
+
+[devices.elsie]
+site = "elsie"
+host = "10.77.78.114"
+secret_item = "glkvm-elsie"
+tls_sha256 = "6F:EB:74:D3:48:4B:BC:77:2A:F3:27:B7:0B:60:EC:06:90:19:B3:2F:5C:F1:52:43:0F:BF:DE:FD:48:A8:1E:86"
+attached_to = "vision"

@@ -147,7 +147,6 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 | Delete root's two GUI-made API keys on elsie | user (GUI: System > Access > Users > root) | The API cannot delete them. Also delete `lcri.home.arpa_root_apikey.txt` from the MacBook's Downloads. |
 | Store barn-ap secrets in 1Password | user | `! op-secret add barn-ap-r7800 password=@/home/tux/.local/share/decent-angl/secrets/barn-ap-root.txt` and `! op-secret add wifi-elsie password`. Then the AP can be rebuilt without the live AP. |
 | Firmware: BE9700 update offered; switch ACGP.0 -> ACGP.3 | user decides when | Each drops Wi-Fi or the whole site for minutes. |
-| vision BIOS: power on after AC loss | agent, with user go-ahead (vision down ~5 min) | glkvm is cabled to vision. AMI Aptio; menu path not seen yet. |
 | `agent` SSH user on elsie; automatic recovery from a re1 TX stall | agent | Not built. |
 
 ## Gotchas
@@ -166,12 +165,14 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 - A Windows host on this LAN with `accept-routes=true` would send its LAN traffic through the
   tunnel (Tailscale route metric 0 beats Ethernet 256); winbox and macmini have it off. macOS is
   fine: the tunnel route is interface-scoped (`UCSI`), and the MacBook stays on en0 (checked).
-- vision stays off after a power cut until its BIOS (AMI Aptio, LincStation N2, 07/30/2025)
-  is set to power on after AC loss; the OS cannot reach that setting (no `Setup` EFI variable at
-  runtime, sudo needs a password). Wake-on-LAN from off works as a manual fallback.
+- vision's BIOS (AMI Aptio 5.27, LincStation N2, 07/30/2025) is reachable only through glkvm
+  (the OS has no `Setup` EFI variable at runtime). Power settings are on the `Fast` tab (OEM ITEM
+  Settings), not Chipset: `Restore AC Power Loss By IO` = Power On (set 2026-12-04), EUP Mode
+  Disabled, Wake from LAN Enabled. Wake-on-LAN from off still works as a manual fallback.
 
 ## Change log
 
+- 2026-12-04 vision BIOS `Fast` > `Restore AC Power Loss By IO`: Power Off -> Power On, through glkvm (reboot via TrueNAS API, Delete during POST, F4). vision down 21:22-21:28:40 UTC; apps RUNNING and photos/drive/HexOS HTTP 200 after. Not tested by pulling power.
 - 2026-12-04 GL.iNet KVM `glkvm` added on switch port 6, cabled to vision; dnsmasq host `glkvm` 10.77.78.114 (`7b34cee1`). Verified: login, live 1080p screen of vision's TrueNAS console, Caps Lock LED round trip.
 - 2026-12-04 Power cut 02:46 EST rebooted elsie; the Orbi handed out `192.168.100.21` (no Cox sync) until 08:26:56, so the site was offline ~5h40m. vision stayed off afterwards; a broadcast magic packet from macmini woke it in ~80 s. Added `com.homelab.vision-wake` on macmini (ping every 5 min, wake on no answer); removed the same day: recovery belongs on vision (BIOS power-on after AC loss, open item).
 - 2026-11-30 Added Unbound Split-DNS override `read.weavedweb.com -> 10.77.78.124` (`ceb12d7b-c982-49b0-9f34-b8fc39be29a0`, Storyteller on `macmini` behind Vision Caddy). Verified `dig +short @10.77.78.1 read.weavedweb.com` `(none) -> 10.77.78.124`; LAN and relay (`193.122.213.33`) HTTPS `/api/health` 200; `photos`/`drive` still 200.

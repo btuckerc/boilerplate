@@ -44,9 +44,13 @@ login failed, 10 timeout.
 
 ## Entering BIOS setup
 
-The KVM cannot press a power button (no ATX board). Reboot the target through its own OS or
-API, then `glkvm spam DEVICE Delete --seconds 40 --until-change` (AMI firmware; many others use
-F2), then `screen`. If the OS console comes back instead, the key was too late: try again.
+The KVM cannot press a power button (no ATX board). Take the lease, reboot the target through
+its own OS or API, poll `glkvm --json info DEVICE` until `hdmi_signal` is false (the firmware
+reset; about 8 s for vision), then `glkvm spam DEVICE Delete --seconds 50` (AMI firmware; many
+others use F2) and `screen`. Don't use `--until-change` here: the OS shutdown text changes the
+screen first. If the OS console comes back instead, the key was too late: try again. Vendors
+hide settings in odd tabs (vision's are listed in its site page), so read every tab before
+changing anything, and read the `Save & Exit` dialog before answering it.
 
 ## Devices and sites
 

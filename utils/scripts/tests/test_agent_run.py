@@ -2003,7 +2003,7 @@ def test_local_transcript_model_tools_and_sandbox(tmp_path, bad):
 @pytest.mark.parametrize("shape", ["fenced", "raw-after-prose"])
 def test_verify_local_extracts_the_json_that_ends_the_reply(tmp_path, shape):
     run = tmp_path / "run"
-    model = "DaisyRose-27B-Quark-MXFP4"
+    model = "Qwen4-35B-A3B"
     result = {"paths": ["calc.py"], "checks_run": [], "summary": "fixed {not json", "blockers": []}
     text = (f"Fix applied.\n\n```json\n{json.dumps(result)}\n```" if shape == "fenced" else
             f"\n\nChecked:\n{{braces in prose}}\n- ok\n\n{json.dumps(result)}\n")

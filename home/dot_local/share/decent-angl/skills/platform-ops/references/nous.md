@@ -77,9 +77,12 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
   `~/.omp/agent/models.yml` and `~/.omp/agent/config.yml` (chezmoi sources
   `private_models.yml` and `private_config.yml` under
   `home/private_dot_omp/private_agent/`). It serves only
-  `DaisyRose-27B-Quark-MXFP4`: 262,144 context / 16,384 output, text and
-  image input, medium reasoning (`T=0.6`, `top_p=0.95`, `top_k=20` pinned server-side). The profile's OpenAI Chat Completions API
-  comes from vLLM's OpenAI-compatible endpoint.
+  `Qwen4-35B-A3B`: 262,144 context / 16,384 output, text and
+  image input, medium reasoning (mapped to Qwen4's `high`; `T=1.0`, `top_p=0.95`, `top_k=20` server defaults),
+  one request at a time. Served by llama.cpp 1579b0254 Vulkan through nous-serve
+  (`utils/nous/serve/production.toml`, image `utils/nous/serve/llama-cpp/`) since 2026-12-04;
+  DaisyRose-27B on vLLM radiance is archived as `/etc/nous-inference/history/serve-20261204T161033Z.toml`
+  (rollback: install it as `serve.toml`, restart, re-enable `llama-speedcheck.timer`, revert the client rename).
 - Service: `llama.service`; unit source `utils/nous/llama.service`; serve CLI
   source `utils/nous/serve/`, installed as `/usr/local/bin/nous-serve` and
   configured by `/etc/nous-inference/serve.toml`. It launches the vLLM image
@@ -200,7 +203,7 @@ requires the user. Preserve the existing manager rather than reinstalling it.
 
 The MacBook T3 Nous instance uses `~/.local/bin/opencode-baseline` (mise-pinned
 OpenCode) and managed `~/.config/opencode/opencode.json`. It targets the single
-DaisyRose-27B Quark MXFP4 model (256K context / 16K output / medium reasoning), with
+Qwen4-35B-A3B model (256K context / 16K output / medium reasoning), with
 text and image input. These are small screening tests, not a sustained agent
 benchmark. Selecting a T3 model does not switch the host service.
 
@@ -215,12 +218,12 @@ is too large for practical local inference on this host. Keep the distinction
 between model screening and verified project performance.
 
 `omp-local` is the fully local OMP lane (profile `local`): every role on the
-promoted DaisyRose-27B Quark MXFP4 model, cloud providers disabled. It shares the built-in
+promoted Qwen4-35B-A3B model, cloud providers disabled. It shares the built-in
 vLLM endpoint.
 
 Local models are opt-in: the managed OpenCode config does not force a model,
 restrict other providers or tune global build/plan agents. `nous-worker`
-launches the single DaisyRose-27B model with per-process settings, JSON events and
+launches the single Qwen4-35B-A3B model with per-process settings, JSON events and
 resumable session IDs. This works from a T3 terminal-capable main thread as a
 subprocess; it is not native Codex `spawn_agent` support. Read
 `docs/nous-inference.md` for invocation and tested limits. The `local-workers`

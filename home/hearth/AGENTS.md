@@ -24,7 +24,7 @@ Tucker's starting point on nous for ideas, new projects and stack questions.
 - `sudo -n` works for anything on nous (passwordless); don't hand root steps to
   Tucker.
 - Agents: Claude Code (`claude`, Opus high) and Antigravity (`agy`, Gemini 4 Neon) direct; `agent-run` dispatches
-  Codex Sol workers, consults (Neon among them), release audits and local runs on the model nous serves (DaisyRose-27B today).
+  Codex Sol workers, consults (Neon among them), release audits and local runs on the model nous serves (Qwen4-35B-A3B today).
   Zero-cloud work starts in `omp-local`.
 - Infra questions: the `platform-ops` skill's nous reference. OMP config:
   `omp-config`. Cloudflare: the `cloudflare` skill (`cf` CLI). New models:

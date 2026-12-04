@@ -1,0 +1,20 @@
+# Qwen4-35B-A3B UD-Q4_K_XL + MTP on llama.cpp b12977 (hip). Qwen's thinking-mode sampling;
+# "medium" maps to Qwen4's default "high" in the preset's chat template.
+label = "qwen4-35b-a3b-hip"
+engine = "/srv/models/.eval/builds/llama-1579b0254-hip/bin/llama-server"
+preset = "/home/tux/src/boilerplate-wt/qwen4/utils/nous/models.ini"
+section = "Qwen4-35B-A3B-UD-Q4_K_XL"
+
+[request]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+reasoning_effort = "medium"
+
+[env]
+GPU_MAX_HW_QUEUES = "1"
+
+[overrides]
+device = "ROCm0"
+device-draft = "ROCm0"

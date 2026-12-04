@@ -20,7 +20,7 @@ skill produces the decision and its evidence.
 | Release audit | `agent-run audit` | Codex | GPT-6.2 Sol xhigh |
 | Extraction | `agent-run ask --model luna` | Codex | Luna low |
 | Council seats | `agent-run ask --model sol/fable/astra/opus/local/neon` | per seat | Sol xhigh, Fable high, Astra high, Opus high, Local medium (trial), Gemini 4 Neon high (`agy`, Google AI Gemini pool) |
-| Local worker | `agent-run local`, `ask --model local`, `omp-local` | nous GPU, no quota | DaisyRose-27B (Qwen3.8 RL) |
+| Local worker | `agent-run local`, `ask --model local`, `omp-local` | nous GPU, no quota | Qwen4-35B-A3B (llama.cpp; DaisyRose-27B archived) |
 | Legacy OMP roles | `config.yml` roles | Codex | Sol high default, Luna `task`/`vision` |
 
 A candidate must beat the incumbent for one lane on quality per unit of that

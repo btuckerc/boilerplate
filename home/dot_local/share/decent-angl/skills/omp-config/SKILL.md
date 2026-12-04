@@ -82,23 +82,24 @@ description: Change the shared OMP baseline in chezmoi - upgrades, omp-baseline,
   Coarse `med` selects high on every cloud model. Keep local implementation
   medium; lower effort is not automatically faster. Recheck mappings against
   native discovery after catalog changes.
-- The nous production provider is native `vllm`, serving only
-  `DaisyRose-27B-Quark-MXFP4` (262,144 context / 16,384 output, text and
+- The nous production provider is native `vllm` (an OpenAI-compatible id; llama.cpp serves it
+  since 2026-12-04), serving only
+  `Qwen4-35B-A3B` (262,144 context / 16,384 output, text and
   image input, medium reasoning). Keep `retry.modelFallback: false` so local
   work never silently moves to cloud inference. Use task defaults (`eager:
   default`, recursion depth 1, 100-request soft budget, 30-minute runtime cap)
   and keep prewalk and background advisors off.
 - Native nous handles bounded implementations with explicit contracts,
   mechanical transforms and extraction under the `local-workers` acceptance
-  protocol. vLLM batches up to 8 sequences; the shared 389,641-token VRAM KV
-  pool replaces the old serialized slot/host prompt cache, so bound task
-  concurrency at 4. The `task` agent is the cloud worker; uncertain design
+  protocol. llama.cpp serves one request at a time (four slots measured
+  2026-12-04: a 76K prefill beside three decodes ran 4x slower and the decodes
+  at 4-6 t/s), so further requests queue; task concurrency 4 only queues. The `task` agent is the cloud worker; uncertain design
   stays with Sol. Keep the OpenCode `nous-worker` path available with
   fresh briefs and its privacy bounds. All inference stays on nous or cloud;
   do not add Mac background inference or model downloads.
 - `omp-local` (`omp --profile local`, source
   `home/private_dot_omp/private_profiles/local/`) is Tucker's fully local lane:
-  every role runs on the promoted DaisyRose-27B Quark MXFP4 model, every cloud provider is
+  every role runs on the promoted Qwen4-35B-A3B model, every cloud provider is
   disabled, and it has its own short `RULES.md`; skills, extensions and themes
   are symlinked from the default profile. Keep its `models.yml` vLLM block in
   step with the default one. Cloud sessions do not route work to it.

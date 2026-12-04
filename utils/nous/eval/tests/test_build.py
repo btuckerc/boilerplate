@@ -435,11 +435,11 @@ def test_written_promote_toml_round_trips_through_nous_serve(tmp_path):
      ["usage.cached_tokens"]),
 ])
 def test_promote_keeps_the_reasons_written_in_the_production_spec(change, kept, gone):
-    """Promote rewrote production.toml without its comments, the only record of why each knob is
+    """Promote rewrote production.toml (fixture: the archived DaisyRose vLLM spec) without its comments, the only record of why each knob is
     set; now only changed values are rewritten, comments inside args included, and a removed
     knob goes with its reason (council F-09)."""
     import tomllib
-    old_text = (build.REPO / "utils/nous/serve/production.toml").read_text()
+    old_text = (build.REPO / "utils/nous/serve/daisyrose-1.13.4.toml").read_text()
     new = tomllib.loads(old_text)
     new["rootfs"] = change.get("rootfs", new["rootfs"])
     args = list(new["args"])

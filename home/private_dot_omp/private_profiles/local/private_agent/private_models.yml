@@ -6,8 +6,8 @@ providers:
     api: openai-completions
     auth: none
     models:
-      - id: DaisyRose-27B-Quark-MXFP4
-        name: Nous DaisyRose 27B Quark MXFP4
+      - id: Qwen4-35B-A3B
+        name: Nous Qwen4 35B-A3B
         reasoning: true
         input: [text, image]
         contextWindow: 262144

@@ -1,0 +1,9 @@
+#!/bin/sh
+# nous-serve appends --served-model-name NAME; llama-server spells it --alias.
+n=$#; i=0
+while [ "$i" -lt "$n" ]; do
+  a=$1; shift; i=$((i + 1))
+  [ "$a" = --served-model-name ] && a=--alias
+  set -- "$@" "$a"
+done
+exec /opt/llama/bin/llama-server "$@"

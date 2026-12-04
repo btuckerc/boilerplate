@@ -1,92 +1,37 @@
 # Production inference on nous: installed to /etc/nous-inference/serve.toml, served by
 # llama.service as `nous-serve run /etc/nous-inference/serve.toml --port 8080`.
-# nous-eval derives its incumbent from this file, so every knob here is measured as served.
+# Qwen4-35B-A3B on llama.cpp (Vulkan) since 2026-12-04; DaisyRose-27B (vLLM radiance), the
+# previous production spec, is daisyrose-1.13.4.toml (and /etc/nous-inference/history/serve-20261204T161033Z.toml).
 #
-# Engine: vLLM "radiance" 1.13.4 (vLLM 0.34.0, https://github.com/SlyBase/vllm-sly-radiance).
-# Model: RadixArk DaisyRose-27B (pure-RL fine-tune of Qwen3.8-27B), AMD Quark AWQ MXFP4,
-# drafted by DFlash2 (k=9). Selected 2026-11-25 over Swift-1.5-Qwen3.8-27B-heretic and
-# Thinking Machines Inkling-2-Mini (both vllm-redshift v0.3.1 and SlyBase PR #259):
-#   - T3 LCB 258x3 (20261124T223609Z): 56.33% vs 54.13% incumbent (+2.20 pts, PASS; Hard 38.74% vs 35.93%)
-#   - T2 ABBA (20261124T202900Z): 0 errors, 0 leaks, A/A 1.001, speed 162.4 (edits 233.6),
-#     160K decode 168.3, 4-client concurrency 7.82s (+24% faster), toolcall 100% valid, vision 14/14
-#   - 16-task coding agent eval (16K cap, 4 workers): 16/16 (100%), 554.3 verified tasks/GPU-hr
-#     (+20% vs incumbent 14/16, 3.24x vs Inkling-2-Mini PR #259 W8=1 15/16), 0/24 ops refusals.
-# Accuracy & evaluation record: docs/nous-model-evaluation-2026-09-19.md (ledger M52, M85).
-rootfs = "/srv/models/engines/vllm-sly-radiance-1.13.4-rocm10.1"
-served_model_name = "DaisyRose-27B-Quark-MXFP4"
-home = "/srv/workspaces/vllm-cache/home-daisyrose-1.13.4"  # .cache/vllm, .triton, .aiter: compiled graphs and kernels
+# Engine: llama.cpp 1579b0254 (b12977, first qwen4 support) + Mesa 26.2, image built by
+# utils/nous/serve/llama-cpp/build.sh. No vLLM build runs Qwen4 on gfx1201 yet.
+# Model: unsloth UD-Q4_K_XL (22.7 GiB on the GPU; the 11 GB per-layer n-gram table stays in host
+# RAM), Q8_0 MTP drafter (3 drafts), F16 vision projector. Smoke (2026-12-04, Vulkan): 262K
+# context fits at q8_0 KV and ubatch 512 (f16 KV or ubatch 1024 ran out of VRAM), ~118 t/s
+# decode, ~2.1K t/s prefill at 76K, tool calls valid. Not yet through nous-eval t2/t3.
+rootfs = "/srv/models/engines/llama-cpp-vulkan-1579b0254"
+served_model_name = "Qwen4-35B-A3B"
+home = "/srv/workspaces/vllm-cache/home-qwen4-llamacpp"
 args = [
-  "--model", "/models/DaisyRose-27B-Quark-AWQ-MXFP4",
-  "--quantization", "quark",
-  # 262,144 context; --no-enable-extensible-kv-cache reclaims ~4 GiB withheld by vLLM 0.34's
-  # extensible KV allocator (299,479 -> 389,641 FP8 KV tokens, 1.49x concurrency at 262K).
-  "--max-model-len", "262144", "--gpu-memory-utilization", "0.98",
-  "--no-enable-extensible-kv-cache",
-  "--kv-cache-dtype", "fp8", "--mamba-ssm-cache-dtype", "bfloat16",
-  "--speculative-config.method", "dflash",
-  "--speculative-config.model", "/models/Qwen3.8-27B-DFlash2-W4A16",
-  # 9 drafts (2026-11-06 tune sweeps, replicated): decode +4%, 128K-context decode +21%,
-  # four clients 4% slower (inconclusive); 5 lost 12%; 11 and 13 halved long-context decode.
-  # Drafts are verified, so output stays in the target's distribution: k moves speed and
-  # numerics only, and t3 confirms accuracy. Capture sizes are multiples of k+1.
-  "--speculative-config.num_speculative_tokens", "9",
-  "--speculative-config.draft_sample_method", "probabilistic",
-  "--speculative-config.attention_backend", "TRITON_ATTN",
-  "--attention-backend", "R4D_HYBRID",
-  "--max-num-seqs", "8", "--max-num-batched-tokens", "2048",
-  "--compilation-config.cudagraph_mode", "FULL_DECODE_ONLY",
-  "--compilation-config.cudagraph_capture_sizes", "[10,20,30,40,50,60,70,80]",
-  "--enable-prefix-caching",
-  "--enable-prompt-tokens-details",  # usage.cached_tokens: nous-eval's replay counts re-prefill with it
-  # Images on, so no --skip-mm-profiling (ledger M43). Capped at 4096 tokens per image (32x32 px
-  # each), which bounds the encoder peak that startup reserves.
-  "--limit-mm-per-prompt.image", "2", "--limit-mm-per-prompt.video", "0",
-  "--mm-processor-kwargs", '{"size": {"longest_edge": 4194304, "shortest_edge": 65536}}',
-  "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_xml", "--reasoning-parser", "qwen3",
-  "--chat-template", "/opt/qwen-fixed.jinja",
-  "--default-chat-template-kwargs", '{"reasoning_effort": "medium"}',
-  # Pin generation defaults server-side: checkpoint defaults to T=1.0, which used 69% more tokens
-  # and ran 2.0x slower on the 16-task agentic suite with identical 16/16 pass rate.
-  "--override-generation-config", '{"temperature": 0.6, "top_p": 0.95, "top_k": 20}',
-  # A stop (restart, eval lease, deploy) finishes in-flight replies for up to 120 s instead of
-  # aborting them; llama.service allows 180 s (ledger M57). Output is unaffected.
-  "--shutdown-timeout", "120",
+  "-m", "/models/unsloth/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "--mmproj", "/models/unsloth/mmproj-F16.gguf",
+  # Qwen's template plus a mapping of OpenAI efforts (medium/minimal/none) onto Qwen4's
+  # xhigh/high/low/off; stock llama.cpp rejects efforts the template lacks with HTTP 400.
+  "--jinja", "--chat-template-file", "/models/qwen4-effort-compat.jinja",
+  "--reasoning-effort", "high",
+  "-c", "262144", "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "-ngl", "999", "-ub", "512",
+  "--ctx-checkpoints", "16", "--cache-ram", "49152", "-n", "32768", "--fit", "off",
+  "--load-mode", "none", "--metrics",
+  # One slot: four slots sharing the KV pool (--kv-unified) ran a 76K prefill 4x slower (498 vs
+  # 2,141 t/s) and three concurrent decodes at 4-6 t/s (2026-12-04); queued requests finish sooner.
+  "--parallel", "1",
+  "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0",
+  "--spec-type", "draft-mtp", "-md", "/models/unsloth/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+  "--spec-draft-n-max", "3", "--device", "Vulkan0", "--device-draft", "Vulkan0", "-ngld", "999",
 ]
 
 [mounts]
-"/models" = "/srv/models/vllm"
+"/models" = "/srv/models/qwen4"
 
 [env]
-HIP_VISIBLE_DEVICES = "0"
-# ROCm on the R9700 decodes at one of two speeds, ~22% apart, per process (ROCm/ROCm#6347;
-# ledger M44). One HW queue is upstream's mitigation; it costs nothing here but is not shown to
-# prevent the slow state, which llama-speedcheck catches.
-GPU_MAX_HW_QUEUES = "1"
-RADIANCE_RUN_BWTEST = "0"  # the startup bandwidth sweep measures nothing we use
-RADIANCE_MXFP4 = "1"
-RADIANCE_MXFP4_W4A8 = "1"
-RADIANCE_MXFP4_W4A8_MIN_M = "0"
-RADIANCE_MXFP4_DECODE_MAX_M = "128"
-RADIANCE_MXFP4_A_TILED_MIN_M = "513"
-RADIANCE_MXFP4_WPERM = "1"
-RADIANCE_MXFP4_WIDE_MAX_M = "192"
-RADIANCE_LMHEAD_INT4 = "1"
-RADIANCE_FUSED_NORM_QUANT = "1"
-RADIANCE_KV_GROUP_SIZE = "8"
-RADIANCE_EMBED_INT8 = "1"
-RADIANCE_EMBED_BITS = "4"
-RADIANCE_ADAPTIVE_WIDTH = "perseq"
-# Cactus (image default 0.5) accepts drafts the target would reject: faster, but output leaves
-# the target model's distribution. 0 = stock rejection sampling. 1.9.0+ fades it out between
-# 4096 and 16384 output tokens and caps it (repetition loops, upstream #164). Off until a t3
-# shows 0.5 non-inferior (ledger M52); its speed is a tune arm.
-RADIANCE_CACTUS_DELTA = "0"
-# Five verified lossless vllm-sly-radiance 1.13.4 kernel/graph optimizations.
-R4D_ATTN_HVF = "1"
-RADIANCE_ATTN_GATE_VIEW = "1"
-RADIANCE_DFLASH_AUX_FROM_RESIDUAL = "1"
-RADIANCE_GDN_EMPTY_OUT = "1"
-RADIANCE_GDN_STRIDED_GATES = "1"
-HF_HUB_OFFLINE = "1"  # weights are local; never reach the Hub at startup
-VLLM_NO_USAGE_STATS = "1"
-DO_NOT_TRACK = "1"
+HF_HUB_OFFLINE = "1"

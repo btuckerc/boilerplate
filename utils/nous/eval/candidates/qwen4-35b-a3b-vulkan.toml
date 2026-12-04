@@ -1,0 +1,19 @@
+# Qwen4-35B-A3B UD-Q4_K_XL + MTP on llama.cpp b12977 (vulkan). Qwen's thinking-mode sampling;
+# "medium" maps to Qwen4's default "high" in the preset's chat template.
+label = "qwen4-35b-a3b-vulkan"
+engine = "/srv/models/.eval/builds/llama-1579b0254-vulkan/bin/llama-server"
+preset = "/home/tux/src/boilerplate-wt/qwen4/utils/nous/models.ini"
+section = "Qwen4-35B-A3B-UD-Q4_K_XL"
+
+[request]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+reasoning_effort = "medium"
+
+[env]
+RADV_DEBUG = "nocompute"
+VK_DRIVER_FILES = "/opt/mesa-26.2/usr/share/vulkan/icd.d/radeon_icd.json"
+LD_LIBRARY_PATH = "/opt/mesa-26.2/usr/lib/x86_64-linux-gnu"
+

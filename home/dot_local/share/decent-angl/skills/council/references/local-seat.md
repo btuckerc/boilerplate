@@ -2,7 +2,7 @@
 
 Local (whatever nous serves through the local OMP profile) left the default
 seats on 2026-12-04 after its trial: 0.1 verified unique findings per run, 44%
-declined, 15 active minutes (14 scored runs, `council-yield summary`). It sits
+declined, 15 active minutes (14 councils, `council-yield summary`). It sits
 only when named or under `AGENT_LOCAL_ONLY`. A new local model reruns the
 admission pair and may be proposed for re-admission through `model-eval`.
 

@@ -79,7 +79,7 @@ escalation, because it spreads load.
    incumbent. Weigh
    incumbents with `council-yield summary` (from
    `~/.local/state/council/yield.tsv`): a seat with no verified blocker or
-   should alone in its last 5 scored runs on its current model is a drop
+   should alone in its last 5 councils on its current model is a drop
    candidate; put it to the user with its cost. Neon rows recorded before
    2026-12-01 read `gemini-4-neon:inherit` (the retired `research`-subagent
    seat) and do not count toward the current model's runs.

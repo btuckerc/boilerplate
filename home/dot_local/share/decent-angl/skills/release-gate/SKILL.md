@@ -55,15 +55,19 @@ both refuse, hold the change and ask Tucker.
   surface (an allowlist, a refusal, deleted code, or taking the item out of the
   change).
 - Re-audit with a fresh section 2 packet (same Audited-Range base, the new
-  COMMIT, fresh checks and `git log -p`) plus a `Prior-Audit: <run id of the
-  BLOCK>` line and each prior blocker or major's repair or disproof. Repair
-  with new commits on top; when only the evidence changed, re-audit the same
-  COMMIT. agent-run computes the repair diff from the prior candidate. After
-  an amend or rebase, audit without `Prior-Audit:` and put the prior findings
-  and their dispositions in the packet. A re-auditor blocks on any blocker,
-  and on a major only when it is a prior one that still reproduces or the
-  repair introduced it; it reports other majors as minors prefixed
-  `Non-blocking major:`. Fix a verified one and re-audit as above; a
-  disproved one goes into the next packet as evidence.
+  COMMIT, fresh checks and `git log -p`) plus a
+  `Prior-Audit: <run id of the BLOCK>` line and each prior blocker or major's
+  repair or disproof. Repair with new commits on top; when only the
+  evidence changed, re-audit the same COMMIT. agent-run computes the repair
+  diff from the prior candidate. When the blocked commit is no longer in the
+  candidate's history (an amend or rebase of it), audit without
+  `Prior-Audit:` and put the prior findings and their dispositions in the
+  packet. A re-auditor blocks on any blocker, and on a major only when it is a
+  prior one that still reproduces or the repair introduced it; it reports
+  other majors as minors prefixed `Non-blocking major:`. Fix a verified one
+  and re-audit, naming the last BLOCK in `Prior-Audit:` even after a PASS; a
+  disproved one needs nothing more on a PASS and otherwise goes into the next
+  packet as evidence. A contract item you narrow is a scope change, not
+  evidence: name it to Tucker when you report the release.
 - Repair and re-audit after every BLOCK. When a prior counterexample survives
   a second repair, stop and ask Tucker with the receipts.

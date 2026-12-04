@@ -2049,6 +2049,12 @@ def legacy_audit_repository(repo):
         return repo.resolve()
 
 
+def evidence_lines(packet):
+    """A packet's lines without its Prior-Audit line, which names the run rather than adding evidence."""
+    return [line.rstrip() for line in packet.decode(errors="replace").splitlines()
+            if not line.startswith("Prior-Audit:") and line.strip()]
+
+
 def audit_prior(root, packet, repo, repo_identity, base, candidate):
     """Validate an optional Prior-Audit: <run id> line and return (run_id, prior_candidate, findings)."""
     lines = packet.decode().splitlines()
@@ -2097,7 +2103,8 @@ def audit_prior(root, packet, repo, repo_identity, base, candidate):
                     f"Prior-Audit run {prior_id} belongs to repository {recorded_identity!r}, not {repo_identity!r}"
                 )
             try:
-                prior_lines = read_bytes(prior_run / "packet.md").decode().splitlines()
+                prior_packet = read_bytes(prior_run / "packet.md")
+                prior_lines = prior_packet.decode().splitlines()
             except (OSError, ValueError, UnicodeDecodeError) as exc:
                 raise PriorAuditError(f"Prior-Audit run {prior_id} has missing or unreadable packet.md: {exc}") from None
             prior_range = audited_range(prior_lines)
@@ -2130,7 +2137,7 @@ def audit_prior(root, packet, repo, repo_identity, base, candidate):
         ) from None
     if prior_type != b"commit":
         raise PriorAuditError(f"Prior-Audit run {prior_id} candidate {prior_candidate} is not a commit object")
-    if prior_candidate == candidate and meta.get("packet_sha256") == hashlib.sha256(packet).hexdigest():
+    if prior_candidate == candidate and evidence_lines(prior_packet) == evidence_lines(packet):
         raise PriorAuditError(f"Prior-Audit run {prior_id} audited this candidate with this same packet; add the new evidence")
     try:
         git(repo, "merge-base", "--is-ancestor", prior_candidate, candidate)

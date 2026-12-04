@@ -1,5 +1,4 @@
 import contextlib
-import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -1319,6 +1318,40 @@ def test_audit_prior_on_the_same_commit_is_an_evidence_only_reaudit(repo, enviro
     assert "(empty when only the evidence changed)" in (root / meta["run"] / "prompt.md").read_text()
 
 
+def test_audit_repair_diff_shows_a_submodule_pointer_despite_config(repo, environment, tmp_path):
+    env, packet = environment
+    root = Path(env["AGENT_RUN_HOME"])
+    sub = tmp_path / "sub"
+    subprocess.check_call(["git", "init", "-q", str(sub)])
+    for message in ("one", "two"):
+        subprocess.check_call(["git", "-C", str(sub), "-c", "user.name=t", "-c", "user.email=t@t",
+                               "commit", "-q", "--allow-empty", "-m", message])
+    first, second = (git(sub, "rev-parse", ref).decode().strip() for ref in ("HEAD~1", "HEAD"))
+    base = git(repo, "rev-parse", "HEAD").decode().strip()
+    subprocess.check_call(["git", "-C", str(repo), "-c", "protocol.file.allow=always",
+                           "submodule", "add", "-q", str(sub), "dep"])
+    subprocess.check_call(["git", "-C", str(repo / "dep"), "checkout", "-q", first])
+    git(repo, "add", "dep", ".gitmodules")
+    git(repo, "commit", "-qm", "add dep")
+    prior = git(repo, "rev-parse", "HEAD").decode().strip()
+    subprocess.check_call(["git", "-C", str(repo / "dep"), "checkout", "-q", second])
+    git(repo, "add", "dep")
+    git(repo, "commit", "-qm", "bump dep")
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    git(repo, "config", "diff.ignoreSubmodules", "all")
+    packet.write_text(f"Audited-Range: {base}..{prior}\nThreat-Model: synthetic audit\n")
+    env["FAKE_MODE"] = "audit-block"
+    p = invoke(environment, "audit", "--packet", packet, "--candidate", prior, "--repo", repo, "--json")
+    assert p.returncode == 1, p.stdout + p.stderr
+    prior_id = json.loads(p.stdout)["meta"]["run"]
+    packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\nPrior-Audit: {prior_id}\n")
+    env["FAKE_MODE"] = "ok"
+    p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
+    assert p.returncode == 0, p.stdout + p.stderr
+    diff = (root / json.loads(p.stdout)["meta"]["run"] / "repair.diff").read_text()
+    assert f"-Subproject commit {first}" in diff and f"+Subproject commit {second}" in diff
+
+
 def test_audit_from_a_subdirectory_or_linked_worktree_archives_the_whole_repository(repo, environment):
     env, packet = environment
     base = git(repo, "rev-parse", "HEAD").decode().strip()
@@ -1557,11 +1590,7 @@ def test_audit_prior_audit_refuses_invalid_before_queueing(repo, environment, tm
         p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
         assert p.returncode == 1, p.stdout + p.stderr
         prior_id = json.loads(p.stdout)["meta"]["run"]
-        prior_lines = [f"Prior-Audit: {prior_id}"]
-        same = f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\nPrior-Audit: {prior_id}\n"
-        meta_disk = json.loads((root / prior_id / "meta.json").read_text())
-        meta_disk["packet_sha256"] = hashlib.sha256(same.encode()).hexdigest()
-        runner.atomic_json(root / prior_id / "meta.json", meta_disk)
+        prior_lines = [f"Prior-Audit: {prior_id}"]  # the receipt is untouched: only the header line is new
     elif case == "sibling-candidate":
         sibling_wt = repo.with_name("sibling")
         git(repo, "worktree", "add", "--detach", str(sibling_wt), base)

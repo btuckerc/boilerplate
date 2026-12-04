@@ -16,4 +16,3 @@ reasoning_effort = "medium"
 RADV_DEBUG = "nocompute"
 VK_DRIVER_FILES = "/opt/mesa-26.2/usr/share/vulkan/icd.d/radeon_icd.json"
 LD_LIBRARY_PATH = "/opt/mesa-26.2/usr/lib/x86_64-linux-gnu"
-

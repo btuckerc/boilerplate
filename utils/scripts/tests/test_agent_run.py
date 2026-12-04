@@ -123,11 +123,16 @@ if "Candidate: " in prompt:
 local_child = pathlib.Path(args[args.index("--session-dir") + 1]).parent if pathlib.Path(sys.argv[0]).name == "omp-local" else None
 called = local_child / "called.json" if local_child else pathlib.Path(os.environ["FAKE_CALLED"])
 environment_receipt = local_child / "env.json" if local_child else pathlib.Path(os.environ["FAKE_ENV"])
-called.write_text(json.dumps({"args": args, "prompt": prompt, "cwd": str(pathlib.Path.cwd()),
-                             "tmp": {key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP")},
-                             "child": os.environ.get("AGENT_RUN_CHILD")}))
+def receipt(path, text):  # a sandboxed worker sees the test folder read-only: fall back to its cwd
+    try:
+        path.write_text(text)
+    except OSError:
+        (pathlib.Path.cwd() / path.name).write_text(text)
+receipt(called, json.dumps({"args": args, "prompt": prompt, "cwd": str(pathlib.Path.cwd()),
+                            "tmp": {key: os.environ.get(key) for key in ("TMPDIR", "TMP", "TEMP")},
+                            "child": os.environ.get("AGENT_RUN_CHILD")}))
 check = {k: k in os.environ for k in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "ANTHROPIC_API_KEY", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "OPENAI_API_KEY", "PI_SESSION_FILE", "OMPCODE", "CODEX_THREAD_ID")}
-environment_receipt.write_text(json.dumps(check))
+receipt(environment_receipt, json.dumps(check))
 if "-C" in args:
     os.chdir(args[args.index("-C") + 1])
 if mode in {"filter-edit", "local-filter-edit"}:
@@ -166,11 +171,29 @@ if pathlib.Path(sys.argv[0]).name == "agy":
     logs = pathlib.Path(os.environ["AGENT_RUN_AGY_HOME"]) / "brain" / conversation / ".system_generated/logs"
     logs.mkdir(parents=True, exist_ok=True)
     model = "gemini-4-neon-low" if mode == "agy-wrong-model" else args[args.index("--model") + 1]
-    agent = pathlib.Path(".agents/agents/agent-run-consult.md")
-    pathlib.Path(os.environ["FAKE_ENV"]).with_name("agy.json").write_text(json.dumps(
-        {"cwd": os.getcwd(), "agent": agent.read_text() if agent.is_file() else None}))
+    worker = pathlib.Path(".agents/agents/agent-run-worker.md")
+    agent = worker if worker.is_file() else pathlib.Path(".agents/agents/agent-run-consult.md")
     calls = [{"name": "read_file", "args": {}}, {"name": "search_web", "args": {}}]
     outcomes = [{"status": "DONE"}, {"status": "DONE"}]
+    probe = {}
+    if worker.is_file():
+        allow = json.loads(args[args.index("--settings") + 1])["permissions"]["allow"]
+        worktree = pathlib.Path(allow[0][len("write_file("):-1])
+        (worktree / "keep.txt").write_text("neon worker edit\n")
+        calls.append({"name": "write_file", "args": {"Path": json.dumps(str(worktree / "keep.txt")), "Content": "\"x\""}})
+        outcomes.append({"status": "DONE"})
+        for name, target in (("escape", pathlib.Path(os.environ["FAKE_ESCAPE"])), ("git", worktree / ".git")):
+            try:
+                target.write_text("escaped\n")
+                probe[name] = "written"
+            except OSError as exc:
+                probe[name] = type(exc).__name__
+        probe["tmpdir"] = os.environ.get("TMPDIR")
+        if mode == "agy-write-outside":
+            calls.append({"name": "edit_file", "args": {"Path": "\"/etc/hosts\""}})
+            outcomes.append({"status": "ERROR"})
+    receipt(pathlib.Path(os.environ["FAKE_ENV"]).with_name("agy.json"), json.dumps(
+        {"cwd": os.getcwd(), "agent": agent.read_text() if agent.is_file() else None, "probe": probe}))
     if mode == "agy-denied-call":
         calls.append({"name": "schedule", "args": {}})
         outcomes.append({"status": "ERROR", "error": "permission check failed: Permission denied for schedule"})
@@ -1035,7 +1058,7 @@ def test_legacy_cloud_lock_counts_against_codex_capacity(environment):
         assert time.monotonic() - start < 2
         assert not Path(env["FAKE_CALLED"]).exists()
         assert not list(root.glob("*/meta.json"))
-        for pool, size in (("claude", 2), ("agy", 3), ("local", 4)):
+        for pool, size in (("claude", 2), ("agy", 6), ("local", 4)):
             for i in range(size):
                 locks.enter_context(runner.acquire_slot(root, pool))
                 assert (slots / f"{pool}-{i}.lock").is_file()
@@ -3773,7 +3796,7 @@ def test_neon_ask_runs_agy_read_only_with_a_transcript_receipt(environment):
     assert str(Path.cwd().resolve()) in args[-1] and args[-1] == (run / "prompt.md").read_text()
     workspace = json.loads(Path(env["FAKE_ENV"]).with_name("agy.json").read_text())
     assert workspace["cwd"] == str((run / "child/agy").resolve())  # never the reviewed repo
-    assert workspace["agent"] == runner.AGY_AGENT and "tools: [read_file, search_web, finish]" in workspace["agent"]
+    assert workspace["agent"] == runner.agy_agent("ask")[1] and "tools: [read_file, search_web, finish]" in workspace["agent"]
     assert not any(json.loads(Path(env["FAKE_ENV"]).read_text()).values())
 
 
@@ -4886,3 +4909,56 @@ def test_local_sandbox_skips_a_mise_shim_and_refuses_dotdot(tmp_path, monkeypatc
     assert command[command.index("--setenv") + 2].split(os.pathsep)[0] == str(real)
     with pytest.raises(ValueError, match="contains '..'"):
         runner.local_sandbox(None, tmp_path / "run", tmp_path / "a/../b")
+
+
+def test_neon_worker_returns_a_patch_and_cannot_write_outside_its_worktree(repo, environment, tmp_path):
+    env, brief = environment
+    escape = tmp_path / "outside" / "escape.txt"
+    escape.parent.mkdir()
+    env["FAKE_ESCAPE"] = str(escape)
+    p = invoke(environment, "neon", "--repo", repo, "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
+    run, meta = last_run(environment)
+    assert meta["state"] == "ok" and meta["lane"] == "neon" and meta["pool"] == "agy"
+    assert meta["model"] == "gemini-4-neon-high" and meta["sandbox"] == "bwrap+agy-rules"
+    assert meta["verification"]["sandbox_ok"] and meta["verification"]["sandbox_evidence"].endswith("+bwrap+write-paths")
+    assert "+neon worker edit" in (run / "result.patch").read_text() and meta["changed_paths"] == ["keep.txt"]
+    workspace = run / "child/agy"
+    called = json.loads((workspace / "called.json").read_text())
+    args = called["args"]
+    assert args[args.index("--agent") + 1] == "agent-run-worker" and args[args.index("--mode") + 1] == "accept-edits"
+    settings = json.loads(args[args.index("--settings") + 1])
+    assert settings["permissions"]["allow"] == [f"write_file({meta['worktree']})"]
+    assert "write_file(*)" not in settings["permissions"]["deny"]
+    assert f"write_file({Path(env['AGENT_RUN_AGY_HOME']).resolve()})" in settings["permissions"]["deny"]
+    assert meta["worktree"] in args[-1] and "write_file" in args[-1] and f"{run / 'files.txt'} lists" in args[-1]
+    assert f"{meta['worktree']}/keep.txt" in (run / "files.txt").read_text().splitlines()
+    agy = json.loads((workspace / "agy.json").read_text())
+    assert agy["cwd"] == str(workspace.resolve()) and "tools: [read_file, search_web, finish, write_file, edit_file]" in agy["agent"]
+    # bwrap: the host outside the worktree is read-only and the worktree's Git metadata is hidden.
+    assert agy["probe"]["escape"] == "OSError" and not escape.exists()
+    assert agy["probe"]["git"] != "written" and agy["probe"]["tmpdir"] == "/tmp"
+    accepted = invoke(environment, "accept", meta["run"], "--no-check")
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert (repo / "keep.txt").read_text() == "neon worker edit\n"
+
+
+def test_neon_worker_write_outside_the_worktree_is_unverified(repo, environment, tmp_path):
+    env, brief = environment
+    env.update(FAKE_MODE="agy-write-outside", FAKE_ESCAPE=str(tmp_path / "escape.txt"))
+    p = invoke(environment, "neon", "--repo", repo, "--brief", brief)
+    assert p.returncode == 1
+    _, meta = last_run(environment)
+    assert meta["state"] == "unverified"
+    assert "agy edit_file outside the worktree: /etc/hosts" in meta["verification"]["issues"]
+
+
+def test_neon_long_brief_is_read_from_the_run_not_inlined(environment):
+    env, brief = environment
+    brief.write_text("x" * (130 * 1024))
+    p = invoke(environment, "ask", "--model", "neon", "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
+    run, _ = last_run(environment)
+    prompt = (run / "prompt.md").read_text()
+    assert f"first read all of {run / 'brief.md'}" in prompt and "xxxx" not in prompt
+    assert len((run / "brief.md").read_text()) == 130 * 1024

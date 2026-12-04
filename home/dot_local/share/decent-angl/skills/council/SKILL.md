@@ -32,9 +32,9 @@ it is unavailable, say so and stop. Under `AGENT_LOCAL_ONLY` only Local can sit.
 - Seats are read-only: Codex seats run in a read-only sandbox, Claude seats
   with Read/Grep/Glob/WebSearch/WebFetch only and no MCP, Local in bwrap with
   read/grep/glob only on a local slot, Neon as a runner-written `agy` agent
-  with read_file, search_web and finish only, started outside the reviewed repo
-  (it cannot list directories or search files, so its brief names every file;
-  see Rounds). `agent-run` fixes model and effort; no
+  with read_file, search_web and finish only, started outside the reviewed
+  repo (it cannot list folders: `agent-run` hands it an index of the `--repo`
+  files, and its brief names the files to start from; see Rounds). `agent-run` fixes model and effort; no
   seat takes a temperature: diversity is model family, effort and emphasis.
 - Availability: Local needs Linux bwrap and the nous endpoint (a GPU lease
   makes it answer 503). It runs with `--timeout 900 --wait 0` so it never holds
@@ -119,7 +119,8 @@ other files only to confirm a specific suspicion; a partial review with
 concrete findings beats no answer.`
 
 End every Neon brief, in every round and bounce, with `Files:` and the
-expanded absolute paths (no `~`) of everything it should open: `packet.md`,
+expanded absolute paths (no `~`) of what it should open first (files outside
+`--repo` are in no index): `packet.md`,
 that round's diff or delta, each changed file in the tree export, check
 output files, context files `packet.md` points to, and any captures or prior
 result named in the brief (in round 0, the packet and the files the question

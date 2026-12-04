@@ -62,19 +62,19 @@ def test_grouping_verdicts_and_tooling_split(report_env, monkeypatch):
     (home / "src/flight-plan").mkdir(parents=True)
 
     formatted = invoke()
-    assert "| boilerplate | 1/2/1/0 | 4.00 | 1/1/0 |" in formatted
-    assert "| council | 0/2/0/0 | 3.00 | 0/0/2 |" in formatted
-    assert "| flight-plan | 0/0/0/1 | 6.00 | 0/0/0 |" in formatted
-    assert "| **Total** | 2/4/2/1 | 16.00 | 1/1/2 |" in formatted
+    assert "| boilerplate | 1/2/1/0/0 | 4.00 | 1/1/0 |" in formatted
+    assert "| council | 0/2/0/0/0 | 3.00 | 0/0/2 |" in formatted
+    assert "| flight-plan | 0/0/0/0/1 | 6.00 | 0/0/0 |" in formatted
+    assert "| **Total** | 2/4/2/0/1 | 16.00 | 1/1/2 |" in formatted
     assert "Last 7 days. Running now: 0; abandoned: 0; unreadable receipts: 0." in formatted
-    assert "Building (sol, local workers): 8.50 h; reviewing (asks, audits): 7.50 h." in formatted
+    assert "Building (sol, neon, local workers): 8.50 h; reviewing (asks, audits): 7.50 h." in formatted
     assert ("Product: 6.00 h (1 runs); tooling: 8.00 h (7 runs); unattributed: 2.00 h (1 runs). "
             "Product share: 37.5% of wall hours.") in formatted
 
     data = json.loads(invoke("--json"))
     assert set(data["projects"]) == {"boilerplate", "council", "other:external-support", "flight-plan", "other:tree2"}
     assert data["totals"] == {
-        "runs_by_lane": {"ask": 2, "audit": 4, "sol": 2, "local": 1},
+        "runs_by_lane": {"ask": 2, "audit": 4, "sol": 2, "neon": 0, "local": 1},
         "wall_hours": 16.0,
         "audits": {"PASS": 1, "BLOCK": 1, "UNVERIFIED": 2},
     }

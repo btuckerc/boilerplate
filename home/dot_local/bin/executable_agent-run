@@ -98,7 +98,7 @@ lists unless you rate them blocker or major. PASS has no blocker/major
 findings or missing evidence.
 Make no edits and spawn nothing. Return only the schema JSON.
 """
-SLOT_POOLS = {"codex": 3, "claude": 2, "agy": 3, "local": 4}
+SLOT_POOLS = {"codex": 3, "claude": 2, "agy": 6, "local": 4}
 CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high"),
                 "luna": ("gpt-6-luna", "low")}
 # Neon runs the unmodified Antigravity CLI in print mode on Tucker's sign-in, which Google's terms
@@ -106,22 +106,29 @@ CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "hig
 AGY_MODELS = {"neon": ("gemini-4-neon-high", "high")}
 # agy runs a runner-written custom agent from a runner-owned workspace (never the reviewed repo, whose
 # .agents hooks, skills and mise config would load), with only these tools. Session-only settings also
-# replace the saved allow list and refuse shell, file writes and MCP. agy's own terminal sandbox needs
-# unprivileged user namespaces, which nous's AppArmor withholds, so the shell is absent, not sandboxed.
-AGY_TOOLS = ("read_file", "search_web", "finish")
-AGY_AGENT = ("---\nname: agent-run-consult\ndescription: Read-only agent-run consult.\nmainAgent: true\n"
-             "subagent: false\nhidden: true\ninheritMcp: false\nexcludeDefaultComponents: true\n"
-             f"tools: [{', '.join(AGY_TOOLS)}]\n---\n# agent-run consult\n"
-             "Read files and answer in the requested structured output; never change anything.\n")
+# replace the saved allow list and refuse shell and MCP. agy's own terminal sandbox needs unprivileged
+# user namespaces, which nous's AppArmor withholds, so the shell is absent, not sandboxed. The CLI has no
+# list or search tool (the IDE's list_dir and grep_search are not offered), so the runner writes a file index.
+AGY_ASK_TOOLS = ("read_file", "search_web", "finish")
+AGY_WRITE_TOOLS = ("write_file", "edit_file")
+MAX_INDEX_FILES = 20000
+AGY_WORKER_TOOLS = AGY_ASK_TOOLS + AGY_WRITE_TOOLS
+AGY_AGENTS = {
+    "ask": ("agent-run-consult", AGY_ASK_TOOLS, "Read-only agent-run consult.",
+            "Read files and answer in the requested structured output; never change anything."),
+    "neon": ("agent-run-worker", AGY_WORKER_TOOLS, "agent-run worker in one Git worktree.",
+             "Change files only inside the worktree the prompt names, then answer in the requested structured output."),
+}
 # read_file is otherwise unconfined, so agy's own folders (its OAuth token among them) are denied by path:
 # agy resolves .., symlinks and /proc/self/root before matching, and a folder rule covers its contents.
-AGY_DENY = ["command(*)", "write_file(*)", "mcp(*)"]
+AGY_DENY = ["command(*)", "mcp(*)"]
 AGY_SPAWN_TOOLS = {"invoke_subagent", "manage_subagents", "send_message", "schedule"}
 MAX_AGY_PROMPT = 120 * 1024  # agy takes the prompt only as an argument; Linux caps one at 128 KiB
 DISABLE_FLAGS = ["--disable", "hooks", "--disable", "multi_agent", "--disable", "plugins",
                  "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
 CLAUDE_TOOLS = {"Read", "Grep", "Glob", "WebSearch", "WebFetch", "StructuredOutput"}
 LOCAL_TOOLS = ("read", "edit", "write", "grep", "glob")
+WORKER_LANES = ("sol", "local", "neon")  # each returns result.patch from its own worktree
 LOCAL_ASK_TOOLS = ("read", "grep", "glob")
 MAX_WORKER_BYTES = 512 * 1024 * 1024
 MAX_JSONL_LINE = 16 * 1024 * 1024
@@ -977,6 +984,8 @@ def provider_pool(lane, model=None):
         return "codex"
     if lane == "local" and model in (None, "local"):
         return "local"
+    if lane == "neon":
+        return "agy"
     if lane == "ask":
         if model in CODEX_MODELS:
             return "codex"
@@ -1391,21 +1400,88 @@ def refuse_agy_private(path):
     return resolved
 
 
-def agy_settings():
+def agy_settings(worktree=None):
+    """Session-only rules. A consult may not write; a worker's writes go only to its worktree (agy's rule,
+    the bwrap mount namespace and the transcript check each enforce that)."""
     private = [str(p) for p in agy_private()]
-    return {"permissions": {"allow": [], "deny": AGY_DENY + [f"read_file({p})" for p in private]},
+    deny = AGY_DENY + [f"{kind}({p})" for p in private for kind in ("read_file", "write_file")]
+    allow = []
+    if worktree is None:
+        deny.append("write_file(*)")
+    else:
+        allow.append(f"write_file({worktree})")
+    return {"permissions": {"allow": allow, "deny": deny},
             "toolPermission": "always-proceed", "allowNonWorkspaceAccess": True}
+
+
+def agy_agent(lane):
+    name, tools, description, body = AGY_AGENTS[lane]
+    return name, (f"---\nname: {name}\ndescription: {description}\nmainAgent: true\n"
+                  "subagent: false\nhidden: true\ninheritMcp: false\nexcludeDefaultComponents: true\n"
+                  f"tools: [{', '.join(tools)}]\n---\n# {name}\n{body}\n")
+
+
+def agy_sandbox(worktree, run, readable=()):
+    """A Neon worker writes only its worktree (Git metadata hidden), agy's state folder, its run's child folder
+    and a private /tmp: the rest of the host is mounted read-only, and the director's readable folders are
+    mounted again over that /tmp. agy keeps the host network (the model is remote)."""
+    bwrap = shutil.which("bwrap", path="/usr/local/bin:/usr/bin:/bin")
+    if not bwrap:
+        raise RuntimeError("the Neon worker requires bwrap; refusing unconfined writes")
+    child = Path(str(run / "child"))
+    command = [bwrap, "--die-with-parent", "--new-session", "--ro-bind", "/", "/",
+               "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    for folder in dict.fromkeys(str(Path(d).resolve()) for d in readable):
+        command += ["--ro-bind", folder, folder]
+    state = agy_home().resolve()  # conversations and sign-in refreshes; ~/.gemini's config stays read-only
+    state.mkdir(parents=True, exist_ok=True)
+    command += ["--bind", str(state), str(state)]
+    worktree = Path(worktree).resolve()
+    command += ["--bind", str(child), str(child), "--bind", str(worktree), str(worktree),
+                "--ro-bind", "/dev/null", str(worktree / ".git"), "--chdir", str(child / "agy"), "--"]
+    return command
+
+
+def agy_write_target(args):
+    """The absolute Path one write call names; agy records each argument JSON-encoded."""
+    value = args.get("Path") if isinstance(args, dict) else None
+    with contextlib.suppress(ValueError, TypeError, RecursionError):
+        value = json.loads(value)
+    return value if isinstance(value, str) and value.startswith("/") else None
+
+
+def file_index(root, out):
+    """Absolute paths of the files under root (Git's view when root is a checkout), one per line, so Neon,
+    which cannot list folders, can find what to read."""
+    root = Path(root).resolve()
+    try:
+        names = [os.fsdecode(n) for n in git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+                 .split(b"\0") if n]
+    except RuntimeError:
+        names = []
+        for folder, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in {"node_modules", "__pycache__"})
+            names += [os.path.relpath(os.path.join(folder, f), root) for f in sorted(files)]
+            if len(names) > MAX_INDEX_FILES:
+                break
+    lines = [str(root / n) for n in names[:MAX_INDEX_FILES]]
+    if len(names) > MAX_INDEX_FILES:
+        lines.append(f"(index truncated at {MAX_INDEX_FILES} files)")
+    atomic_bytes(out, ("\n".join(lines) + "\n").encode(errors="surrogateescape"))
 
 
 def verify_agy(run, meta):
     """agy's print result plus its own conversation transcript, which no allowed tool can write.
 
     Every planner response must name the pinned model slug (which carries the effort), and every tool
-    call must be one of AGY_TOOLS: the runner's agent offers no other, so any other name means the
-    allowlist did not hold.
+    call must be one the lane's agent offers: any other name means the allowlist did not hold. A worker's
+    every write must name a path inside its worktree.
     """
+    tools = AGY_WORKER_TOOLS if meta.get("lane") == "neon" else AGY_ASK_TOOLS
+    worktree = Path(meta["worktree"]).resolve() if meta.get("lane") == "neon" else None
     verification = blank_verification()
-    verification.update(tools_ok=False, sandbox_evidence="agent-allowlist+transcript-tools",
+    verification.update(tools_ok=False, sandbox_evidence="agent-allowlist+transcript-tools" +
+                        ("+bwrap+write-paths" if worktree else ""),
                         attestation_evidence="transcript", effort_evidence="model-slug")
     issues = verification["issues"]
     try:
@@ -1448,9 +1524,14 @@ def verify_agy(run, meta):
             name = call.get("name") if isinstance(call, dict) else None
             verification["spawned_subagents"] += int(name in AGY_SPAWN_TOOLS)
             verification["mcp_calls"] += int(isinstance(name, str) and "mcp" in name)
-            if name not in AGY_TOOLS:
+            if name not in tools:
                 tools_ok = False
                 issues.append(f"prohibited agy tool: {name}")
+            elif name in AGY_WRITE_TOOLS:
+                target = agy_write_target(call.get("args"))
+                if target is None or not Path(os.path.normpath(target)).is_relative_to(worktree):
+                    tools_ok = False
+                    issues.append(f"agy {name} outside the worktree: {target or 'no absolute Path'}")
     verification["model_ok"] = bool(models) and all(m == meta["model"] for m in models)
     if not verification["model_ok"]:
         issues.append("agy planner model mismatch or no planner response")
@@ -1788,7 +1869,8 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
             child_setup = lambda: os.fchdir(cwd_fd)
             cwd = None
         input_data = memoryview(inp.read())
-        tmpdir = run / "child/tmp" if not setup and meta["lane"] == "sol" else None
+        tmpdir = (run / "child/tmp" if not setup and meta["lane"] == "sol" else
+                  "/tmp" if meta["lane"] == "neon" else None)  # the Neon sandbox's private /tmp
         before = child_pids()
         proc = subprocess.Popen(command, cwd=cwd, env=child_env(tmpdir=tmpdir, setup=setup), stdin=subprocess.PIPE, preexec_fn=child_setup,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=pass_fds)
@@ -2097,7 +2179,7 @@ def prepare(args, root, pool):
         local_path("AGENT_RUN_HOME", os.environ.get("AGENT_RUN_HOME", "~/.local/state/agent-runs"))
     if args.lane == "local":
         local_path("AGENT_RUN_WORKTREE_ROOT", worktree_root)
-    if args.lane in {"sol", "local"}:
+    if args.lane in WORKER_LANES:
         refuse_temporary_repo(repo)
         args.worker_path = refuse_overlapping_layout(repo, root, args.worktree_root, args.run_id)
     if args.lane == "local":
@@ -2164,6 +2246,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     sandbox = "workspace-write" if lane == "sol" else "read-only"
     if lane == "sol":
         effort = "high"
+    if lane == "neon":
+        model, effort = AGY_MODELS["neon"]
+        harness, sandbox = "agy", "bwrap+agy-rules"
     if lane == "ask":
         if args.model in CODEX_MODELS:
             model, effort = CODEX_MODELS[args.model]
@@ -2224,18 +2309,16 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     read_token = None
     try:
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
-                        "search_web granted; shell, file writes and MCP are refused" if harness == "agy" else
+                        "search_web granted; shell and MCP are refused" if harness == "agy" else
                         "granted to local vLLM" if omp else
                         "granted" if network else "not granted; Codex sandbox policy applies")
         acceptance = ("The director runs the acceptance check; you cannot execute processes. "
-                      "In checks_run list the checks you could not run." if lane == "local" else
-                      "You cannot execute processes; never claim a check you did not run." if omp else
-                      "You cannot execute processes, list directories or search files: open the absolute "
-                      "paths the brief names; never claim a check you did not run." if harness == "agy" else
+                      "In checks_run list the checks you could not run." if lane in {"local", "neon"} else
+                      "You cannot execute processes; never claim a check you did not run." if omp or harness == "agy" else
                       "Run the brief's acceptance check yourself.")
         prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {args.timeout:g} seconds. Network: {network_note}.\n"
         cwd = repo
-        if lane in {"sol", "local"}:
+        if lane in WORKER_LANES:
             base = git(repo, "rev-parse", "--verify", (args.base or "HEAD") + "^{commit}").decode().strip()
             meta["base"] = base
             worktree_root = args.worktree_root
@@ -2310,22 +2393,39 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             for directory in dict.fromkeys([str(brief_path.parent), *getattr(args, "add_dir", [])]):
                 command += ["--add-dir", str(Path(directory).expanduser().resolve())]
         elif harness == "agy":
-            readable = dict.fromkeys(str(refuse_agy_private(d))
-                                     for d in [repo, brief_path.parent, *getattr(args, "add_dir", [])])
-            prompt += "\nRepository and readable folders (absolute paths): " + ", ".join(readable) + "\n"
+            readable = dict.fromkeys(str(refuse_agy_private(d)) for d in
+                                     [cwd if lane == "neon" else repo, brief_path.parent, *getattr(args, "add_dir", [])])
+            index = run / "files.txt"
+            file_index(cwd, index)
+            tools = (f"read_file opens files by absolute path (never folders): {index} lists every file in "
+                     f"{Path(str(cwd)).resolve()}, so read it first to find what to open")
+            if lane == "neon":
+                tools += (f". Create files with write_file and change them with edit_file, only inside your "
+                          f"worktree {cwd} (always absolute paths there; Git metadata is hidden)")
+            tail = ("\n" + tools + ".\nRepository and readable folders (absolute paths): " + ", ".join(readable) + "\n")
+            if len((prompt + tail).encode()) > MAX_AGY_PROMPT:
+                # agy takes the prompt only as an argument (Linux caps one at 128 KiB): point at the brief instead.
+                inline = "\nBrief:\n" + brief.decode()
+                prompt = prompt.replace(inline, f"\nBrief: first read all of {run / 'brief.md'} with read_file; "
+                                                 "it is the brief.\n", 1)
+            prompt += tail
             if len(prompt.encode()) > MAX_AGY_PROMPT:
-                raise ValueError(f"neon prompt is over {MAX_AGY_PROMPT} bytes (agy takes it as one argument); "
-                                 "put long evidence in files the brief names")
-            # The runner's own workspace: agy loads .agents config (hooks, skills, agents) and resolves
-            # mise from its working directory, so it never starts in the reviewed repo.
+                raise ValueError(f"neon prompt is over {MAX_AGY_PROMPT} bytes even without the brief; shorten the schema")
             atomic_bytes(run / "prompt.md", prompt.encode())
-            cwd = child / "agy"
-            for folder in (cwd, cwd / ".agents", cwd / ".agents" / "agents"):
+            # The runner's own workspace: agy loads .agents config (hooks, skills, agents) and resolves
+            # mise from its working directory, so it never starts in the reviewed repo or worktree.
+            workspace = child / "agy"
+            for folder in (workspace, workspace / ".agents", workspace / ".agents" / "agents"):
                 folder.mkdir()
-            atomic_bytes(cwd / ".agents" / "agents" / "agent-run-consult.md", AGY_AGENT.encode())
-            command = ["agy", "--agent", "agent-run-consult", "--model", model, "--mode", "plan",
-                       "--settings", json.dumps(agy_settings()), "--output-format", "json",
-                       "--json-schema", json.dumps(schema), "-p", prompt]
+            agent, text = agy_agent(lane)
+            atomic_bytes(workspace / ".agents" / "agents" / f"{agent}.md", text.encode())
+            command = ["agy", "--agent", agent, "--model", model, "--mode", "accept-edits" if lane == "neon" else "plan",
+                       "--settings", json.dumps(agy_settings(cwd if lane == "neon" else None)),
+                       "--output-format", "json", "--json-schema", json.dumps(schema), "-p", prompt]
+            if lane == "neon":
+                command = agy_sandbox(cwd, run, [run.path, *readable]) + command
+                meta["sandbox_argv"] = command[:command.index("--") + 1]
+            cwd = workspace
         else:
             command = ["codex", "exec", "--ignore-user-config", "--ignore-rules"]
             for directory in getattr(args, "add_dir", []):
@@ -2795,8 +2895,8 @@ def accept(args, root):
                 f"git --literal-pathspecs restore --staged --worktree --source=HEAD -- {touched}")
 
     with get_run(root, args.run, persist=False, lock_accept=True) as (run, meta), contextlib.ExitStack() as files:
-        if meta.get("lane") not in {"sol", "local"} or meta.get("state") not in {"ok", "blockers"}:
-            raise ValueError(f"accept requires a finished sol or local run in state ok or blockers "
+        if meta.get("lane") not in WORKER_LANES or meta.get("state") not in {"ok", "blockers"}:
+            raise ValueError(f"accept requires a finished sol, local or neon run in state ok or blockers "
                              f"(got {meta.get('lane')}/{meta.get('state')})")
         try:
             file = files.enter_context(open_read(run / "result.patch"))
@@ -3028,13 +3128,16 @@ def nonnegative(value):
 
 LANE_HELP = {
     "sol": "GPT-6.2 Sol (high) implements in its own worktree and returns result.patch: hard work, or after a failed check",
+    "neon": "Gemini 4 Neon (high, in agy) implements in its own worktree (read/edit/write from a file index, web "
+            "search, no process execution; bwrap keeps its writes in the worktree) and returns result.patch: "
+            "bounded work with a test you run, on Google's pool rather than Codex's",
     "local": "the nous model implements in its own worktree (read/edit/write/grep/glob, no process execution) and "
              "returns result.patch: the free first choice for bounded work with a test you run. Its model and effort "
              "evidence is worker-writable, not independent attestation; from a cloud session it is cheap compute, not "
              "privacy (zero-cloud work starts in omp-local)",
-    "ask": "read-only consult: sol or local for a second look, luna for bounded extraction or summaries; astra, opus, "
-           "fable and neon (Gemini in agy: name every file it should open) only when Tucker asks or a council seats "
-           "them. local reads only --repo and --add-dir (not the brief's folder, nothing under /tmp or /run)",
+    "ask": "read-only consult: sol, neon or local for a second look, luna for bounded extraction or summaries; astra, "
+           "opus and fable only when Tucker asks or a council seats them. local reads only --repo and --add-dir "
+           "(not the brief's folder, nothing under /tmp or /run)",
     "audit": "release audit of one exact commit (strict PASS/BLOCK/UNVERIFIED); result.json is the publish receipt",
     "list": "recent runs and their states", "show": "one run's receipt and result path",
     "cancel": "stop a run", "gc": "remove a finished run's worktree and temporary files (receipts stay)",
@@ -3061,10 +3164,10 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     subs = parser.add_subparsers(dest="lane", required=True)
-    for lane in ("sol", "ask", "audit", "local"):
+    for lane in ("sol", "neon", "ask", "audit", "local"):
         sub = subs.add_parser(lane, help=LANE_HELP[lane], description=LANE_HELP[lane])
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-        sub.add_argument("--repo", required=lane in {"sol", "audit", "local"})
+        sub.add_argument("--repo", required=lane != "ask")
         sub.add_argument("--timeout", type=positive, default=AUDIT_TIMEOUT if lane == "audit" else DEFAULT_TIMEOUT,
                          help="worker time limit in seconds (default: %(default)s)")
         sub.add_argument("--wait", type=nonnegative, default=1200,
@@ -3078,14 +3181,14 @@ def main(argv=None):
             sub.add_argument("--override", metavar="REASON", help="bypass the audit cap and record the reason")
         else:
             sub.add_argument("--brief", required=True)
-        if lane in {"sol", "local"}:
+        if lane in WORKER_LANES:
             sub.add_argument("--base")
         if lane == "sol":
             sub.add_argument("--net", action="store_true",
                              help="network access while Codex can read your files: director-level trust")
             sub.add_argument("--setup", help="unsandboxed director command run in the worktree first "
                              "(director-level trust; keeps SSH/IPC and TMPDIR, drops session and provider credentials)")
-        if lane in {"sol", "local", "ask"}:
+        if lane != "audit":
             sub.add_argument("--name")
         if lane == "ask":
             sub.add_argument("--model", required=True, choices=[*CODEX_MODELS, *AGY_MODELS, "opus", "fable", "local"])

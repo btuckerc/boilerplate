@@ -46,7 +46,7 @@ REDIR = re.compile(r"(?:(?:(?<=^)|(?<=\s))[0-9]+|(?<![<>]))[<>]+(?!\()[&|]?[ \t]
 LAUNCH_OPT = (r"(?:[ \t]+-[\w-]+"
               r"|(?:[ \t]+(?=[0-9]*[<>])|(?=[<>]))(?:[0-9]*[<>]+(?!\()[&|]?[ \t]*)" + REDIR_WORD
               + r"|[ \t]*&>>?[ \t]*" + REDIR_WORD + r")")
-LAUNCH = re.compile(START + r"(?P<exe>" + P_EXE + r"agent-run)(" + LAUNCH_OPT + r"*)[ \t]+(?:sol|ask|audit|local)\b"
+LAUNCH = re.compile(START + r"(?P<exe>" + P_EXE + r"agent-run)(" + LAUNCH_OPT + r"*)[ \t]+(?:sol|neon|ask|audit|local)\b"
                     r"((?:[<>]&|>\||&>>?|[^;&|\n)`$<>]|>(?![&|])|<(?!&)|\$(?!\())*)")
 LOOP_WORD = re.compile(START + r"(for|while|until|select|done)\b")
 HELP = re.compile(r"(?:^|\s)(?:-h|--help)(?=\s|$)")

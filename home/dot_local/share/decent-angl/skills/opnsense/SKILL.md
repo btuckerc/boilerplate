@@ -19,7 +19,8 @@ device, its IP, how to reach it, its secret item) and the open items.
   change rules, new-site and new-AP checklists. Follow it when adding anything.
 - Sites: [references/clt.md](references/clt.md), [references/elsie.md](references/elsie.md).
 - Wi-Fi standard and per-site channel plans: [references/wifi.md](references/wifi.md).
-- Devices: [references/openwrt-ap.md](references/openwrt-ap.md) (barn-ap),
+- Devices: [references/glkvm.md](references/glkvm.md) (KVM: BIOS and console on any host, `glkvm`),
+  [references/openwrt-ap.md](references/openwrt-ap.md) (barn-ap),
   [references/tplink-archer.md](references/tplink-archer.md) (BE9700s),
   [references/zyxel-xmg1915.md](references/zyxel-xmg1915.md) (elsie switch).
 - Build and recovery files: `~/hearth/src/homenet` (OpenWrt AP images, R7800 TFTP kit).

@@ -17,6 +17,7 @@ the user's go-ahead first. Router hardware matches clt (GMKtec NucBox M8, Ryzen 
 | be9700 | house AP, TP-Link (reports Archer BE600 v1.0) | `10.77.78.111` | `68:7f:f0:75:f4:5b` | house | 7 (2.5G) | `tplinkrouterc6u` via mini tunnel | `be9700-elsie` | verified `write_spf`, `tplink-archer.md` |
 | barn-ap | barn AP, NETGEAR R7800 on OpenWrt 25.12.6 | `10.77.78.110` (static) | `b0:b9:8a:73:7a:5c` | barn | 5 (1G, barn cable) | `ssh barn-ap` | root password file on nous (see Open items) | `uci`, `openwrt-ap.md` |
 | winbox | gaming PC, Apollo host; Tailscale `accept-routes=false` | `10.77.78.120` | `10:ff:e0:b9:a8:21` | barn, barn-ap `lan1` (1G) | 5 via barn-ap | `ssh winbox`, MCP `winbox` (Tailscale) | - | `platform-ops` `winbox-streaming.md` |
+| glkvm | GL.iNet KVM, console/BIOS of the host it is cabled to (now vision: HDMI + USB-C) | `10.77.78.114` | `94:83:c4:bb:1f:25` | house | 6 (1G) | `glkvm` | `glkvm-elsie` (`admin`) | `glkvm.md` |
 | macmini | Mac mini M4, jump host, wake sender; Tailscale exit node, `accept-routes=false` | `10.77.78.121` | `d0:11:e5:81:01:6b` | - | 8 (1G) | `ssh mini` (Tailscale) | - | - |
 | vision | LincPlus LincStation N2 all-flash NAS (TrueNAS SCALE 25.10.8 Goldeye + HexOS Local 1.4.10; Immich `:7772`, Nextcloud `:7771`, HexOS `:43705/:43706`, Caddy ingress `.124:443`) | `10.77.78.122` `vision.home.arpa` (mgmt) + `10.77.78.124` (Caddy HTTPS ingress) | `24:97:ed:3a:e5:9b` | house | 2 (2.5G) | `vision-ctl`, `ssh vision` (direct over `wg0`) | `truenas-vision` (`truenas_admin`) | `vision-ctl` / TrueNAS API / `midclt` |
 | samsung-tv | Samsung QN55QN90AAFXZA 55" Neo QLED TV (2021, Tizen 6.0) | `10.77.78.173` (static DHCP) | `10:2b:41:56:53:4c` | house (BE9700 Wi-Fi) | - | `~/tv-tools/` on `mini` (ports 8001/8002, SDB 26101 when Dev Mode on) | - | TV remote / SDB |
@@ -53,7 +54,7 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
 ## Router
 
 - LAN `10.77.78.1/24`, dnsmasq DHCP pool `.41-.245`, domain `home.arpa`. Host entries:
-  barn-ap .110, be9700 .111, xmg1915 .112, winbox .120, macmini .121, vision .122, vision-ingress .124, samsung-tv .173.
+  barn-ap .110, be9700 .111, xmg1915 .112, glkvm .114, winbox .120, macmini .121, vision .122, vision-ingress .124, samsung-tv .173.
 - DNS as clt: dnsmasq on 53053, Unbound forwards `home.arpa` and `78.77.10.in-addr.arpa`
   to it, `private-domain home.arpa,plex.direct,local.hexos.com` (exempts `*.plex.direct` and
   `*.local.hexos.com` from DNS rebind protection so LAN Plex and HexOS Local TLS resolve),
@@ -142,7 +143,7 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 | Delete root's two GUI-made API keys on elsie | user (GUI: System > Access > Users > root) | The API cannot delete them. Also delete `lcri.home.arpa_root_apikey.txt` from the MacBook's Downloads. |
 | Store barn-ap secrets in 1Password | user | `! op-secret add barn-ap-r7800 password=@/home/tux/.local/share/decent-angl/secrets/barn-ap-root.txt` and `! op-secret add wifi-elsie password`. Then the AP can be rebuilt without the live AP. |
 | Firmware: BE9700 update offered; switch ACGP.0 -> ACGP.3 | user decides when | Each drops Wi-Fi or the whole site for minutes. |
-| vision BIOS: power on after AC loss | user (keyboard + HDMI monitor on vision) | Del at boot; Chipset > PCH-IO Configuration > State After G3 = S0 (menu path unverified). Then pull power briefly to verify it starts. |
+| vision BIOS: power on after AC loss | agent, with user go-ahead (vision down ~5 min) | glkvm is cabled to vision. AMI Aptio; menu path not seen yet. |
 | `agent` SSH user on elsie; automatic recovery from a re1 TX stall | agent | Not built. |
 
 ## Gotchas
@@ -167,6 +168,7 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Change log
 
+- 2026-12-04 GL.iNet KVM `glkvm` added on switch port 6, cabled to vision; dnsmasq host `glkvm` 10.77.78.114 (`7b34cee1`). Verified: login, live 1080p screen of vision's TrueNAS console, Caps Lock LED round trip.
 - 2026-12-04 Power cut 02:46 EST rebooted elsie; the Orbi handed out `192.168.100.21` (no Cox sync) until 08:26:56, so the site was offline ~5h40m. vision stayed off afterwards; a broadcast magic packet from macmini woke it in ~80 s. Added `com.homelab.vision-wake` on macmini (ping every 5 min, wake on no answer); removed the same day: recovery belongs on vision (BIOS power-on after AC loss, open item).
 - 2026-11-30 Added Unbound Split-DNS override `read.weavedweb.com -> 10.77.78.124` (`ceb12d7b-c982-49b0-9f34-b8fc39be29a0`, Storyteller on `macmini` behind Vision Caddy). Verified `dig +short @10.77.78.1 read.weavedweb.com` `(none) -> 10.77.78.124`; LAN and relay (`193.122.213.33`) HTTPS `/api/health` 200; `photos`/`drive` still 200.
 - 2026-11-28 Cut `photos.weavedweb.com` & `drive.weavedweb.com` over to OCI Always Free `$0/mo` stateless WireGuard TCP/UDP `:443` relay (`193.122.213.33`, `us-ashburn-1` `AD-3`, `VM.Standard.E2.1.Micro`, `nftables` DNAT + BBR + MSS clamping, zero certs on OCI): added outbound `wg1` (`6bd0526a`, peer `4ac089ce`, `10.77.254.6/30 <-> 10.77.254.5/30`) + scoped `wireguard` pass `10.77.254.5/32 -> 10.77.78.124/32:443` (`e2bb1605`), moved Cloudflare `A` records to `193.122.213.33`, disabled `elsie-ddns-sync.timer`, deleted WAN `443` DNAT (`2009e3c3`) and hairpin SNAT (`5ef9fe24`), and shipped `oci-auth-sync` + `vision-ctl relay`. Verified cold reboot of `vision-relay`: `193.122.213.33:443` HTTP/2 200 on `photos` & `drive`, old residential `70.175.223.206:443` closed (timeout), `elsie`/`clt` Split-DNS HTTP/2 200.

@@ -142,6 +142,7 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 | Delete root's two GUI-made API keys on elsie | user (GUI: System > Access > Users > root) | The API cannot delete them. Also delete `lcri.home.arpa_root_apikey.txt` from the MacBook's Downloads. |
 | Store barn-ap secrets in 1Password | user | `! op-secret add barn-ap-r7800 password=@/home/tux/.local/share/decent-angl/secrets/barn-ap-root.txt` and `! op-secret add wifi-elsie password`. Then the AP can be rebuilt without the live AP. |
 | Firmware: BE9700 update offered; switch ACGP.0 -> ACGP.3 | user decides when | Each drops Wi-Fi or the whole site for minutes. |
+| vision BIOS: power on after AC loss | user (keyboard + HDMI monitor on vision) | Del at boot; Chipset > PCH-IO Configuration > State After G3 = S0 (menu path unverified). Then pull power briefly to verify it starts. |
 | `agent` SSH user on elsie; automatic recovery from a re1 TX stall | agent | Not built. |
 
 ## Gotchas
@@ -160,16 +161,13 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 - A Windows host on this LAN with `accept-routes=true` would send its LAN traffic through the
   tunnel (Tailscale route metric 0 beats Ethernet 256); winbox and macmini have it off. macOS is
   fine: the tunnel route is interface-scoped (`UCSI`), and the MacBook stays on en0 (checked).
-- vision does not power on after a power cut (BIOS restore-on-AC not set; needs a keyboard on
-  site). Wake-on-LAN from off works. Root LaunchDaemon `com.homelab.vision-wake` on macmini
-  (`~/homelab/vision_wake.sh`, installed to `/usr/local/libexec/homelab-vision-wake.sh`) pings
-  `.122` every 5 min and broadcasts a magic packet when it does not answer; log
-  `/var/log/homelab-vision-wake.log`. Pause it before a deliberate shutdown:
-  `touch ~/homelab/vision-wake.off` on macmini.
+- vision stays off after a power cut until its BIOS (AMI Aptio, LincStation N2, 07/30/2025)
+  is set to power on after AC loss; the OS cannot reach that setting (no `Setup` EFI variable at
+  runtime, sudo needs a password). Wake-on-LAN from off works as a manual fallback.
 
 ## Change log
 
-- 2026-12-04 Power cut 02:46 EST rebooted elsie; the Orbi handed out `192.168.100.21` (no Cox sync) until 08:26:56, so the site was offline ~5h40m. vision stayed off afterwards; a broadcast magic packet from macmini woke it in ~80 s. Added `com.homelab.vision-wake` on macmini (ping every 5 min, wake on no answer); send branch tested as root (rc=0), wake-from-off by the daemon itself not yet tested.
+- 2026-12-04 Power cut 02:46 EST rebooted elsie; the Orbi handed out `192.168.100.21` (no Cox sync) until 08:26:56, so the site was offline ~5h40m. vision stayed off afterwards; a broadcast magic packet from macmini woke it in ~80 s. Added `com.homelab.vision-wake` on macmini (ping every 5 min, wake on no answer); removed the same day: recovery belongs on vision (BIOS power-on after AC loss, open item).
 - 2026-11-30 Added Unbound Split-DNS override `read.weavedweb.com -> 10.77.78.124` (`ceb12d7b-c982-49b0-9f34-b8fc39be29a0`, Storyteller on `macmini` behind Vision Caddy). Verified `dig +short @10.77.78.1 read.weavedweb.com` `(none) -> 10.77.78.124`; LAN and relay (`193.122.213.33`) HTTPS `/api/health` 200; `photos`/`drive` still 200.
 - 2026-11-28 Cut `photos.weavedweb.com` & `drive.weavedweb.com` over to OCI Always Free `$0/mo` stateless WireGuard TCP/UDP `:443` relay (`193.122.213.33`, `us-ashburn-1` `AD-3`, `VM.Standard.E2.1.Micro`, `nftables` DNAT + BBR + MSS clamping, zero certs on OCI): added outbound `wg1` (`6bd0526a`, peer `4ac089ce`, `10.77.254.6/30 <-> 10.77.254.5/30`) + scoped `wireguard` pass `10.77.254.5/32 -> 10.77.78.124/32:443` (`e2bb1605`), moved Cloudflare `A` records to `193.122.213.33`, disabled `elsie-ddns-sync.timer`, deleted WAN `443` DNAT (`2009e3c3`) and hairpin SNAT (`5ef9fe24`), and shipped `oci-auth-sync` + `vision-ctl relay`. Verified cold reboot of `vision-relay`: `193.122.213.33:443` HTTP/2 200 on `photos` & `drive`, old residential `70.175.223.206:443` closed (timeout), `elsie`/`clt` Split-DNS HTTP/2 200.
 

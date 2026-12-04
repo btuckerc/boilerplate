@@ -17,7 +17,7 @@ MODELS = {
     "qwen4": "nous/Qwen4-35B-A3B",
     "qwen": "nous/Qwen4-35B-A3B",  # compatibility alias
 }
-# nous serves one request at a time (llama.cpp, one slot); more queue there. At most this many
+# vLLM batches 4 sequences in one VRAM KV pool that other clients share; at most this many
 # workers from this workstation at once (the local profile's task.maxConcurrency).
 SLOTS = 4
 

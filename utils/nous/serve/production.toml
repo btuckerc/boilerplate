@@ -1,37 +1,52 @@
 # Production inference on nous: installed to /etc/nous-inference/serve.toml, served by
 # llama.service as `nous-serve run /etc/nous-inference/serve.toml --port 8080`.
-# Qwen4-35B-A3B on llama.cpp (Vulkan) since 2026-12-04; DaisyRose-27B (vLLM radiance), the
-# previous production spec, is daisyrose-1.13.4.toml (and /etc/nous-inference/history/serve-20261204T161033Z.toml).
 #
-# Engine: llama.cpp 1579b0254 (b12977, first qwen4 support) + Mesa 26.2, image built by
-# utils/nous/serve/llama-cpp/build.sh. No vLLM build runs Qwen4 on gfx1201 yet.
-# Model: unsloth UD-Q4_K_XL (22.7 GiB on the GPU; the 11 GB per-layer n-gram table stays in host
-# RAM), Q8_0 MTP drafter (3 drafts), F16 vision projector. Smoke (2026-12-04, Vulkan): 262K
-# context fits at q8_0 KV and ubatch 512 (f16 KV or ubatch 1024 ran out of VRAM), ~118 t/s
-# decode, ~2.1K t/s prefill at 76K, tool calls valid. Not yet through nous-eval t2/t3.
-rootfs = "/srv/models/engines/llama-cpp-vulkan-1579b0254"
+# Qwen4-35B-A3B on vllm-rdna4 (since 2026-12-04 evening): upstream vLLM PR #71659 (image
+# vllm/vllm-openai-rocm:qwen4) with its compiled extensions rebuilt for gfx1201 plus the RDNA4 overlay
+# in /srv/workspaces/repos/vllm-rdna4 (commit 8b1b7e9ae; every VLLM_RDNA4_* knob below is one overlay
+# change, see its README). Checkpoint: Tech2wild W4A16 experts + FP8 PLE table (host RAM), dense
+# linears requantized to INT4 with GPTQ (tools/collect_hessians.py, 524K calibration tokens).
+# Measured 2026-12-04 vs the llama.cpp spec it replaced (qwen4-llamacpp-1579b0254.toml):
+#   decode 1 request 137 tok/s prose / ~162 code (llama.cpp 100-118), 4 clients 218 tok/s aggregate
+#   (llama.cpp serves one at a time), prefill ~2,980 tok/s at 76K (2,140), KV ~600K tokens / 4 slots
+#   (262K / 1); wikitext ppl 7.081 vs 7.050 for the unmodified vLLM build; 76K needle 5/5.
+# Promoted before nous-eval t2/t3 (its preflight waits for the pending kernel reboot); run them next.
+# Rollbacks: qwen4-llamacpp-1579b0254.toml (llama.cpp Qwen4), daisyrose-1.13.4.toml (DaisyRose).
+rootfs = "/srv/models/engines/vllm-rdna4-8b1b7e9ae"
 served_model_name = "Qwen4-35B-A3B"
-home = "/srv/workspaces/vllm-cache/home-qwen4-llamacpp"
+home = "/srv/workspaces/vllm-cache/home-vllm-rdna4"
 args = [
-  "-m", "/models/unsloth/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-  "--mmproj", "/models/unsloth/mmproj-F16.gguf",
-  # Qwen's template plus a mapping of OpenAI efforts (medium/minimal/none) onto Qwen4's
-  # xhigh/high/low/off; stock llama.cpp rejects efforts the template lacks with HTTP 400.
-  "--jinja", "--chat-template-file", "/models/qwen4-effort-compat.jinja",
-  "--reasoning-effort", "high",
-  "-c", "262144", "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "-ngl", "999", "-ub", "512",
-  "--ctx-checkpoints", "16", "--cache-ram", "49152", "-n", "32768", "--fit", "off",
-  "--load-mode", "none", "--metrics",
-  # One slot: four slots sharing the KV pool (--kv-unified) ran a 76K prefill 4x slower (498 vs
-  # 2,141 t/s) and three concurrent decodes at 4-6 t/s (2026-12-04); queued requests finish sooner.
-  "--parallel", "1",
-  "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0",
-  "--spec-type", "draft-mtp", "-md", "/models/unsloth/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
-  "--spec-draft-n-max", "3", "--device", "Vulkan0", "--device-draft", "Vulkan0", "-ngld", "999",
+  "--model", "/models/Qwen4-35B-A3B-W4A16-gptq", "--trust-remote-code",
+  # disk_offload is CUDA-only in this image; cpu_offload (default) keeps the FP8 PLE table in pinned host RAM.
+  "--max-model-len", "262144", "--gpu-memory-utilization", "0.98", "--no-enable-extensible-kv-cache",
+  "--kv-cache-dtype", "fp8",
+  "--max-num-seqs", "4",
+  "--limit-mm-per-prompt", '{"image":2,"video":0}',
+  "--enable-auto-tool-choice", "--tool-call-parser", "qwen4", "--reasoning-parser", "qwen4",
+  "--speculative-config", '{"method":"mtp","num_speculative_tokens":1,"index_share_for_mtp_iteration":true}',
+  "--enable-prefix-caching",
+  "--enable-prompt-tokens-details",  # usage.cached_tokens for nous-eval replay
+  # A stop drains in-flight replies for up to 120 s; llama.service allows 180 s (ledger M57).
+  "--shutdown-timeout", "120",
+  "--max-num-batched-tokens", "2048",
+  "--mamba-ssm-cache-dtype", "bfloat16",
+  "--compilation-config.cudagraph_mode", "FULL_DECODE_ONLY",
+  "--compilation-config.cudagraph_capture_sizes", "[2,4,6,8]",
 ]
-
 [mounts]
-"/models" = "/srv/models/qwen4"
-
+"/models" = "/srv/models/vllm"
 [env]
+VLLM_RDNA4_HC_W8 = "1"
+VLLM_RDNA4_LMHEAD_BITS = "8"
+VLLM_RDNA4_TOPK_FIRST = "1"
+VLLM_RDNA4_LMHEAD_INT4 = "1"
+VLLM_RDNA4_MOE_HIP = "1"
+HIP_VISIBLE_DEVICES = "0"
+GPU_MAX_HW_QUEUES = "1"
 HF_HUB_OFFLINE = "1"
+VLLM_NO_USAGE_STATS = "1"
+DO_NOT_TRACK = "1"
+VLLM_ROCM_USE_AITER = "0"
+VLLM_ROCM_USE_AITER_MHA = "0"
+HIP_FORCE_DEV_KERNARG = "1"
+TORCH_BLAS_PREFER_HIPBLASLT = "1"

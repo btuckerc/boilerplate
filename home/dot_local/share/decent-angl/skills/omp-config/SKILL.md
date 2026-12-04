@@ -91,9 +91,9 @@ description: Change the shared OMP baseline - upgrades, omp-baseline, provider/m
   and keep prewalk and background advisors off.
 - Native nous handles bounded implementations with explicit contracts,
   mechanical transforms and extraction under the `local-workers` acceptance
-  protocol. llama.cpp serves one request at a time (four slots measured
-  2026-12-04: a 76K prefill beside three decodes ran 4x slower and the decodes
-  at 4-6 t/s), so further requests queue; task concurrency 4 only queues. The `task` agent is the cloud worker; uncertain design
+  protocol. vLLM batches up to 4 sequences in one shared fp8 KV pool
+  (~600K tokens; 4 clients reach ~218 tok/s aggregate), so bound task
+  concurrency at 4. The `task` agent is the cloud worker; uncertain design
   stays with Sol. Keep the OpenCode `nous-worker` path available with
   fresh briefs and its privacy bounds. All inference stays on nous or cloud;
   do not add Mac background inference or model downloads.

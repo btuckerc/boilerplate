@@ -1,6 +1,6 @@
 ---
 name: nous
-description: Bounded implementation with clear contract and parent-run acceptance, mechanical edits, extraction or supplied-log summary. nous serves one request at a time; more queue; medium reasoning.
+description: Bounded implementation with clear contract and parent-run acceptance, mechanical edits, extraction or supplied-log summary. Up to 4 at once (vLLM batches 4); medium reasoning.
 tools: [read, grep, glob, edit, write, yield]
 model: ["vllm/Qwen4-35B-A3B"]
 thinkingLevel: medium

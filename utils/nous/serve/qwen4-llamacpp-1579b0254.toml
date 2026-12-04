@@ -1,0 +1,37 @@
+# Production inference on nous: installed to /etc/nous-inference/serve.toml, served by
+# llama.service as `nous-serve run /etc/nous-inference/serve.toml --port 8080`.
+# Qwen4-35B-A3B on llama.cpp (Vulkan) since 2026-12-04; DaisyRose-27B (vLLM radiance), the
+# previous production spec, is daisyrose-1.13.4.toml (and /etc/nous-inference/history/serve-20261204T161033Z.toml).
+#
+# Engine: llama.cpp 1579b0254 (b12977, first qwen4 support) + Mesa 26.2, image built by
+# utils/nous/serve/llama-cpp/build.sh. No vLLM build runs Qwen4 on gfx1201 yet.
+# Model: unsloth UD-Q4_K_XL (22.7 GiB on the GPU; the 11 GB per-layer n-gram table stays in host
+# RAM), Q8_0 MTP drafter (3 drafts), F16 vision projector. Smoke (2026-12-04, Vulkan): 262K
+# context fits at q8_0 KV and ubatch 512 (f16 KV or ubatch 1024 ran out of VRAM), ~118 t/s
+# decode, ~2.1K t/s prefill at 76K, tool calls valid. Not yet through nous-eval t2/t3.
+rootfs = "/srv/models/engines/llama-cpp-vulkan-1579b0254"
+served_model_name = "Qwen4-35B-A3B"
+home = "/srv/workspaces/vllm-cache/home-qwen4-llamacpp"
+args = [
+  "-m", "/models/unsloth/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "--mmproj", "/models/unsloth/mmproj-F16.gguf",
+  # Qwen's template plus a mapping of OpenAI efforts (medium/minimal/none) onto Qwen4's
+  # xhigh/high/low/off; stock llama.cpp rejects efforts the template lacks with HTTP 400.
+  "--jinja", "--chat-template-file", "/models/qwen4-effort-compat.jinja",
+  "--reasoning-effort", "high",
+  "-c", "262144", "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "-ngl", "999", "-ub", "512",
+  "--ctx-checkpoints", "16", "--cache-ram", "49152", "-n", "32768", "--fit", "off",
+  "--load-mode", "none", "--metrics",
+  # One slot: four slots sharing the KV pool (--kv-unified) ran a 76K prefill 4x slower (498 vs
+  # 2,141 t/s) and three concurrent decodes at 4-6 t/s (2026-12-04); queued requests finish sooner.
+  "--parallel", "1",
+  "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0",
+  "--spec-type", "draft-mtp", "-md", "/models/unsloth/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+  "--spec-draft-n-max", "3", "--device", "Vulkan0", "--device-draft", "Vulkan0", "-ngld", "999",
+]
+
+[mounts]
+"/models" = "/srv/models/qwen4"
+
+[env]
+HF_HUB_OFFLINE = "1"

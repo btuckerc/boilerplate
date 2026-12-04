@@ -1,0 +1,39 @@
+# Qwen4-35B-A3B on vllm-rdna4 8b1b7e9ae (gfx1201 overlay on vllm/vllm-openai-rocm:qwen4, ~/src/vllm-rdna4):
+# GPTQ INT4 dense linears (tools/collect_hessians.py + requant_dense_w4a16.py --hessians), INT8 lm_head,
+# INT8 hyper-connections, HIP MoE decode, top-k-first sampler (distribution-exact, 48/48).
+# 2026-12-04, 1 request, MTP k=1: decode 137 tok/s prose / ~162 code; wikitext ppl 7.081 vs 7.050 stock.
+rootfs = "/srv/models/engines/vllm-rdna4-8b1b7e9ae"
+served_model_name = "Qwen4-35B-A3B"
+home = "/srv/workspaces/vllm-cache/home-vllm-rdna4"
+args = [
+  "--model", "/models/Qwen4-35B-A3B-W4A16-gptq", "--trust-remote-code",
+  # disk_offload is CUDA-only in this image; cpu_offload (default) keeps the FP8 PLE table in pinned host RAM.
+  "--max-model-len", "262144", "--gpu-memory-utilization", "0.98", "--no-enable-extensible-kv-cache",
+  "--kv-cache-dtype", "fp8",
+  "--max-num-seqs", "4",
+  "--limit-mm-per-prompt", '{"image":2,"video":0}',
+  "--enable-auto-tool-choice", "--tool-call-parser", "qwen4", "--reasoning-parser", "qwen4",
+  "--speculative-config", '{"method":"mtp","num_speculative_tokens":1,"index_share_for_mtp_iteration":true}',
+  "--enable-prefix-caching",
+  "--max-num-batched-tokens", "2048",
+  "--mamba-ssm-cache-dtype", "bfloat16",
+  "--compilation-config.cudagraph_mode", "FULL_DECODE_ONLY",
+  "--compilation-config.cudagraph_capture_sizes", "[2,4,6,8]",
+]
+[mounts]
+"/models" = "/srv/models/vllm"
+[env]
+VLLM_RDNA4_HC_W8 = "1"
+VLLM_RDNA4_LMHEAD_BITS = "8"
+VLLM_RDNA4_TOPK_FIRST = "1"
+VLLM_RDNA4_LMHEAD_INT4 = "1"
+VLLM_RDNA4_MOE_HIP = "1"
+HIP_VISIBLE_DEVICES = "0"
+GPU_MAX_HW_QUEUES = "1"
+HF_HUB_OFFLINE = "1"
+VLLM_NO_USAGE_STATS = "1"
+DO_NOT_TRACK = "1"
+VLLM_ROCM_USE_AITER = "0"
+VLLM_ROCM_USE_AITER_MHA = "0"
+HIP_FORCE_DEV_KERNARG = "1"
+TORCH_BLAS_PREFER_HIPBLASLT = "1"

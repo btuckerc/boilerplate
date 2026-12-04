@@ -1,0 +1,5 @@
+# Qwen4-35B-A3B on vllm-rdna4 (gfx1201 build of upstream vLLM PR #71659 + RDNA4 overlay), vs llama.cpp production.
+kind = "serve"
+label = "vllm-rdna4-qwen4"
+spec = "candidates/specs/vllm-rdna4-qwen4.toml"
+ready_timeout_s = 1800

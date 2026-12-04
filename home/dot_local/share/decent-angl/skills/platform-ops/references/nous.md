@@ -79,10 +79,14 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
   `home/private_dot_omp/private_agent/`). It serves only
   `Qwen4-35B-A3B`: 262,144 context / 16,384 output, text and
   image input, medium reasoning (mapped to Qwen4's `high`; `T=1.0`, `top_p=0.95`, `top_k=20` server defaults),
-  one request at a time. Served by llama.cpp 1579b0254 Vulkan through nous-serve
-  (`utils/nous/serve/production.toml`, image `utils/nous/serve/llama-cpp/`) since 2026-12-04;
-  DaisyRose-27B on vLLM radiance is archived as `/etc/nous-inference/history/serve-20261204T161033Z.toml`
-  (rollback: install it as `serve.toml`, restart, re-enable `llama-speedcheck.timer`, revert the client rename).
+  up to 4 requests batched (~600K-token fp8 KV pool). Served since 2026-12-04 evening by vLLM
+  "vllm-rdna4" through nous-serve (`utils/nous/serve/production.toml`): upstream PR #71659 with its
+  extensions rebuilt for gfx1201 plus the RDNA4 overlay in `/srv/workspaces/repos/vllm-rdna4` (its
+  README lists each `VLLM_RDNA4_*` knob, its test and its measurement); GPTQ INT4 dense checkpoint
+  `/srv/models/vllm/Qwen4-35B-A3B-W4A16-gptq`. ~137 tok/s decode (1 request), 218 aggregate (4).
+  Rollbacks, installed as `serve.toml` + restart: `utils/nous/serve/qwen4-llamacpp-1579b0254.toml`
+  (llama.cpp Qwen4, one slot; also disable `llama-speedcheck.timer`) or `daisyrose-1.13.4.toml`
+  (DaisyRose-27B on radiance; also revert the client rename).
 - Service: `llama.service`; unit source `utils/nous/llama.service`; serve CLI
   source `utils/nous/serve/`, installed as `/usr/local/bin/nous-serve` and
   configured by `/etc/nous-inference/serve.toml`. It launches the vLLM image

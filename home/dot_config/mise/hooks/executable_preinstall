@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Ensure python command exists for Ruby and other tools
+# Ensure a python command exists for tools that expect it
 if command -v python3 &>/dev/null && ! command -v python &>/dev/null; then
     SHIM_DIR="${HOME}/.local/share/mise/shims"
     mkdir -p "$SHIM_DIR"

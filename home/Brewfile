@@ -17,12 +17,6 @@ brew "typst"
 brew "zsh-autosuggestions"
 brew "zsh-syntax-highlighting"
 
-# Build dependencies for mise's Ruby (ruby-build) and YJIT.
-brew "autoconf"
-brew "gmp"
-brew "libyaml"
-brew "openssl@3"
-brew "readline"
 brew "rust"
 
 # 1Password CLI for op-secret (machine secrets via a service account).

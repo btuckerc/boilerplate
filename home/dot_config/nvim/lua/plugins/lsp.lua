@@ -241,10 +241,6 @@ return {
         formatters_by_ft.go = { "goimports" }
       end
 
-      if command_works({ "rubocop", "--version" }) then
-        formatters_by_ft.ruby = { "robocop" }
-      end
-
       if command_works({ "terraform", "version" }) then
         formatters_by_ft.terraform = { "terraform_fmt" }
       end

@@ -46,9 +46,6 @@ fi
 # Enable color support for ls
 alias ls='ls --color=auto'
 
-# Add Ruby gems to PATH (for user-installed gems)
-export PATH="${PATH:+$PATH:}$HOME/.local/share/gem/ruby/3.4.0/bin"
-
 # Tmux session helper - attach to or create session named 'T'
 t() {
     if [[ -z $TMUX ]]; then

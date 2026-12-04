@@ -1,6 +1,2 @@
-[env]
-# RUBY_CONFIGURE_OPTS = "--with-openssl-dir=/custom/path --enable-yjit"
-
 [tools]
-# ruby = "3.3.6"
 # node = "22"

@@ -25,13 +25,16 @@ the user's go-ahead first. Router hardware matches clt (GMKtec NucBox M8, Ryzen 
 
 ## Access
 
-- elsie is on Tailscale as `elsie` (`100.114.139.94`). The GUI/API does not listen there and nous
-  does not accept routes (clt's route covers its own LAN), so nous still reaches the LAN through
-  the Mac mini. Router API:
-  `ssh -o ExitOnForwardFailure=yes -f -N -L 127.0.0.1:18443:10.77.78.1:443 mini`, then
-  `OPNSENSE_CONFIG_FILE=~/.config/decent-angl/opnsense-elsie.env OPNSENSE_HOST=https://127.0.0.1:18443 opnsense-api ...`.
-  The TLS pin still applies. An empty fingerprint in `opnsense-api status` means the tunnel
-  died: kill the old `ssh -L` (match `^ssh .*18443:`) and start it again.
+- nous reaches the whole LAN directly over the clt-elsie site-to-site WireGuard (clt routes
+  `10.77.78.0/24` into `wg0`; checked 2026-12-04: `opnsense-api status` with the elsie env file alone
+  gives `tls_pin=ok api=ok`). Router API:
+  `OPNSENSE_CONFIG_FILE=~/.config/decent-angl/opnsense-elsie.env opnsense-api ...`.
+- Fallback when the site tunnel is down: elsie is on Tailscale as `elsie` (`100.114.139.94`), but the
+  GUI/API does not listen there, so go through the Mac mini:
+  `ssh -o ExitOnForwardFailure=yes -f -N -L 127.0.0.1:18443:10.77.78.1:443 mini`, then add
+  `OPNSENSE_HOST=https://127.0.0.1:18443`. The TLS pin still applies. An empty fingerprint in
+  `opnsense-api status` means that tunnel died: kill the old `ssh -L` (match `^ssh .*18443:`) and
+  start it again.
 - `ssh barn-ap` is a host-local `~/.ssh/config` entry on nous: `root@10.77.78.110`,
   `ProxyJump mini`, key `~/.ssh/id_ed25519_fleet` (`id_ed25519` also authorized). Key-only.
 - Config backup: `opnsense-api get core/backup/download/this > elsie-config.xml` (0600; it
@@ -43,6 +46,7 @@ the user's go-ahead first. Router hardware matches clt (GMKtec NucBox M8, Ryzen 
 Cox coax -> Orbi CBR750 (bridge) -> M8 re1 WAN (right port, power side), public DHCP + DHCPv6 /128
 M8 re0 LAN (left port, HDMI side) -> xmg1915 port 1
   port 2 -> vision (2.5G)
+  port 6 -> glkvm (KVM; HDMI-in + USB-C to vision)
   port 7 -> be9700 (house)
   port 8 -> macmini
   port 5 -> barn cable -> barn-ap wan (yellow); barn-ap lan1 -> winbox
@@ -131,7 +135,7 @@ configured from `homenet/openwrt-ap/sites/elsie-barn-ap.env`.
 
 ## Switch
 
-xmg1915, firmware V4.80(ACGP.0) 07/2023. Ports in the inventory; 3-4, 6, 9, 10 empty.
+xmg1915, firmware V4.80(ACGP.0) 07/2023. Ports in the inventory; 3-4, 9, 10 empty.
 Flow control, EEE and auto power down off; loop guard on all ports; RSTP and IGMP snooping
 off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, collisions).
 

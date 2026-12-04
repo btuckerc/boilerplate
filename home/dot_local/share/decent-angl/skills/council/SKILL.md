@@ -34,10 +34,12 @@ If the user did not say "council", stop: your own consult is one
   the only seat); see [references/local-seat.md](references/local-seat.md).
 - Seats are read-only and `agent-run` fixes model, effort and sandbox. A usable
   receipt has `model_ok`, `effort_ok` and `sandbox_ok` true.
-- Exit 75 (no slot within `--wait`): relaunch the seat (Local: a skip). Exit
-  77 (quota), a timeout or a failed receipt: report the seat with its reset
-  time from `agent-quota --json`, never substitute it; the council continues
-  incomplete.
+- Exit 75 (no slot within `--wait`): relaunch the seat once; a second 75 makes
+  it unavailable. An unavailable seat, exit 77 (quota, with its reset time from
+  `agent-quota --json`), a timeout or a failed receipt is reported and never
+  substituted, and the council is incomplete. Local is the exception: its 75 or
+  timeout is a reported skip that does not make a mixed council incomplete (a
+  Local-only council with no review is incomplete).
 
 ## Packet
 
@@ -67,24 +69,28 @@ settle factual disputes with a test or counterexample. Nits: fix if cheap,
 otherwise decline in one line. Keep `<run>/ledger.md`: round, id, seat,
 severity, disposition, evidence.
 
-Then decide, in order, after each scored round:
+A seat is **current** when its latest result approves the current tree, with
+only declined nits or rejected rulings left (with a target, its score on that
+tree also meets the target). Then decide, in order, after each scored round:
 
-1. **Fix** every verified blocker and should (nits: fix if cheap or decline).
+1. **Fix** every verified blocker and should, and every accepted raise (give
+   it a ledger id the seat can cite); fix nits if cheap or decline them.
 2. **Settle disputes.** A seat whose blocker or should you dispute gets your
-   counter-evidence in the next round; if it still holds after that one
-   exchange, take it to the tiebreak.
-3. **Stop** if the round added no verified blocker or should, no fix or
-   dispute is pending, every seat has approved the current tree (or holds only
-   declined nits or ruled items) and any target is met: the council is done.
-4. **Stop incomplete** if a target is unmet but no seat has an open item or an
-   accepted raise: nothing left can move a score, so report the gap.
+   counter-evidence in its next brief; if it still holds after that one
+   exchange, take it to the tiebreak. A rejected claim closes with its reason;
+   an upheld one is a verified finding to fix.
+3. **Done** when every seat is current and nothing is pending (no open item,
+   unconfirmed fix or ruling, or unanswered counter-evidence).
+4. **Incomplete** when a target is unmet and nothing is pending: nothing left
+   can move a score, so report the gap.
 5. **Next round** otherwise, within the cap of 3 scored rounds (4 with a
-   target). It seats every seat with an open item, a fix or ruling to confirm,
-   or an accepted raise; in the last round allowed, it seats every seat that
-   has not approved the current tree. A returning seat gets the delta from the
-   tree it last reviewed. Nit and wording fixes need no round.
-6. **At the cap**, fix what was verified in the last round and report any
-   change no seat confirmed, open item or unmet target as incomplete.
+   target). It seats every seat with an open item, a fix, ruling or
+   counter-evidence to answer, or an accepted raise. When no blocker or should
+   is open, or in the last round allowed, it seats every seat that is not
+   current. A returning seat gets the delta from the tree it last reviewed. Nit
+   and wording fixes need no round.
+6. **At the cap**, fix what the last round verified and report any change no
+   seat confirmed, open item or unmet target as incomplete.
 
 Stop early when a fix oscillates (a behavior returns after a fix meant to keep
 both): report both sides. If review grew the diff, cut first. Never agree just
@@ -99,16 +105,16 @@ with no ids in basis goes back to the seat once (`<run>-<seat>-rN-bounce`); if
 it stands, that score does not count toward the target.
 
 **Tiebreak.** A blocker or should still disputed after one exchange of
-counter-evidence goes to one fresh Opus run (Astra if Opus is unavailable)
+counter-evidence goes to one fresh Opus run (Astra if Opus is the disputed
+seat or unavailable)
 with only the claim, the evidence and both arguments; the invocation, brief and
-ruling schema are in the reference. You never rule on your own decline. A
-ruling closes the item; pass it to the seat in its next brief. If no model is
-available, the item stays open in the report.
+ruling schema are in the reference. You never rule on your own decline. Pass
+the ruling to the seat in its next brief. If neither model is available, the
+item stays open in the report.
 
 ## Report
 
-The council is **done** when every seat approves or holds only declined nits
-or ruled items, no blocker or should is open and any target is met;
+The council is **done** as defined in step 3 (a reported Local skip aside);
 otherwise **incomplete**: show each open item with 2-3 lines per side and
 never imply approval. Council approval is advice: a gated change still needs
 the release audit, and nothing here overrides an auditor BLOCK or UNVERIFIED.

@@ -15,11 +15,11 @@ skill produces the decision and its evidence.
 | Lane | Entry point | Pool | Current |
 | --- | --- | --- | --- |
 | Director | `claude` / `agy` | Claude Max / Google AI | Opus 5.5 high / Gemini 4 Neon |
-| Implementation | `agent-run sol` | Codex | GPT-6.2 Sol high |
-| Escalation consult | `agent-run ask --model sol` | Codex | GPT-6.2 Sol xhigh |
+| Implementation | `agent-run neon` (fallback `sol`) | Google AI / Codex | Gemini 4 Neon high / GPT-6.2 Sol high |
+| Consults | `agent-run ask --model <by question>` | per model | Neon fast, Astra design/lifecycle, Sol repro, Opus skeptic, Fable visual (director rules) |
 | Release audit | `agent-run audit` | Codex | GPT-6.2 Sol xhigh |
 | Extraction | `agent-run ask --model luna` | Codex | Luna low |
-| Council seats | `agent-run ask --model sol/fable/astra/opus/local/neon` | per seat | Sol xhigh, Fable high, Astra high, Opus high, Local medium (trial), Gemini 4 Neon high (`agy`, Google AI Gemini pool) |
+| Council seats | `agent-run ask --model astra/sol/neon/opus/fable` | per seat | Astra high, Sol xhigh, Neon high, Opus high, Fable high; Local only when named |
 | Local worker | `agent-run local`, `ask --model local`, `omp-local` | nous GPU, no quota | Qwen4-35B-A3B (llama.cpp; DaisyRose-27B archived) |
 | Legacy OMP roles | `config.yml` roles | Codex | Sol high default, Luna `task`/`vision` |
 
@@ -65,8 +65,10 @@ escalation, because it spreads load.
    `agent-run ask --model local` against a scratch `AGENT_RUN_HOME`.
    The receipt must show the candidate served with no verification
    issue. For a worker or director candidate, run one real bounded task with
-   an independent check. For an escalation or audit candidate, run two
-   admission controls through the scratch `agent-run audit`: a realistic
+   an independent check. For a consult candidate, run it and the incumbent for
+   that question type on the same real consult question and compare verified
+   findings. For an audit candidate, run two admission controls through the
+   scratch `agent-run audit`: a realistic
    seeded defect (for example a dropped validation branch in a real diff)
    must come back BLOCK with its file:line, and the same packet without the
    defect must not come back BLOCK.

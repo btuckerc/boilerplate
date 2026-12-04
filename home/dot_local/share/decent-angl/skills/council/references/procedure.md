@@ -10,13 +10,13 @@ exists, pick another slug.
   without touching the user's index:
 
   ```sh
-  tree=; tmp=$(mktemp -d)
-  GIT_INDEX_FILE="$tmp/index" sh -c 'git read-tree HEAD && git add -- "$@" && git write-tree' sh <paths> > "$tmp/tree" \
-    && tree=$(cat "$tmp/tree"); rm -rf "$tmp"
-  [ -n "$tree" ] || echo "tree build failed: do not export" >&2
+  # The index lives in the run folder, never the user's; a failed step leaves tree empty.
+  tree=$(GIT_INDEX_FILE=<run-path>/index-rN sh -c 'git read-tree HEAD && git add -- "$@" && git write-tree' sh <paths>) \
+    || { echo "tree build failed: do not export" >&2; tree=; }
   ```
 
-- Export per round: `mkdir <run-path>/tree-rN && git archive <tree> | tar -x -C <run-path>/tree-rN`.
+- Export per round, from the repository root (a subdirectory archives only its subtree):
+  `mkdir <run-path>/tree-rN && git -C "$(git rev-parse --show-toplevel)" archive <tree> | tar -x -C <run-path>/tree-rN`.
 - Round 1: `git diff <base> <tree> > <run-path>/diff-r1.patch`. Later rounds:
   `git diff <previous tree> <tree> > <run-path>/delta-rN.patch`; a seat whose
   last reviewed tree is older gets its own

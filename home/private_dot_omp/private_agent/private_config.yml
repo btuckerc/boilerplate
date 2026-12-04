@@ -1,7 +1,7 @@
 # Managed by chezmoi. Credentials, sessions and account usage stay local.
 # Legacy OMP uses Codex Sol high for direction and sustained work, Luna for
 # parallel task/vision work, and local Qwen for smol/commit/tiny roles.
-# Sol also serves the architect/sol agents; Astra is a manual reserve.
+# Sol also serves the architect/sol agents; when to consult Astra is the RULES.md policy.
 modelRoles:
   default: openai-codex/gpt-6.1-sol:high
   slow: openai-codex/gpt-6.1-sol:high
@@ -13,7 +13,7 @@ modelRoles:
   smol: vllm/Qwen4-35B-A3B:low
   tiny: vllm/Qwen4-35B-A3B:low
   task: openai-codex/gpt-6-luna:medium
-  # `astra` agent: council seat or explicit request; ~5x Sol per token (Codex).
+  # `astra` agent: high-consequence design or lifecycle consults and council seats; ~5x Sol per token (Codex).
   astra: openai-codex/gpt-6-astra:high
   # Web search: APIs only; scrapers blocked as of 2026-10-14. Exa (keyless)
   # leads, then the exact fallbacks under retry.fallbackChains.web. Firecrawl

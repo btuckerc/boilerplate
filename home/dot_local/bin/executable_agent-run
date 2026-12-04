@@ -3095,7 +3095,7 @@ LANE_HELP = {
              "privacy (zero-cloud work starts in omp-local)",
     "ask": "read-only consult, model by question: neon (fast, precise), astra (high-consequence design or lifecycle), "
            "sol (a repro or invariant), opus (fresh-context skeptic), fable (visual craft), luna (bounded extraction), "
-           "local (zero-cloud; reads only --repo and --add-dir, nothing under /tmp or /run)",
+           "local (zero-cloud; reads only --repo and --add-dir, not the brief's folder, nothing under /tmp or /run)",
     "audit": "release audit of one exact commit (strict PASS/BLOCK/UNVERIFIED); result.json is the publish receipt",
     "list": "recent runs and their states", "show": "one run's receipt and result path",
     "cancel": "stop a run", "gc": "remove a finished run's worktree and temporary files (receipts stay)",

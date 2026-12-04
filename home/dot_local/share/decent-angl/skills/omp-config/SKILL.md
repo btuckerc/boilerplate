@@ -38,8 +38,8 @@ description: Change the shared OMP baseline - upgrades, omp-baseline, provider/m
   Use fresh compact briefs, not the full parent transcript or pre-solved implementations.
 - Escalation lanes: GPT-6.1 Sol (`architect` read-only at xhigh, `sol`
   implementation at high; both `@plan`, with no reserve model) is the default.
-  Astra (role and read-only agent `astra`) remains a manual reserve in
-  `enabledModels`. Seat lifecycle: the `council` skill. OMP stays on 6.1
+  Astra (role and read-only agent `astra`) is in `enabledModels`; when to
+  consult which model is the RULES.md policy. Seat lifecycle: the `council` skill. OMP stays on 6.1
   Sol and 6 Astra while `agent-run` uses 6.2: OMP through 18.22.0 discovers
   Codex models with a hardcoded `client_version=0.159.0`, and the backend
   serves 6.2 only from 0.166.0 (checked 2026-11-17). Move the OMP pins when
@@ -47,7 +47,7 @@ description: Change the shared OMP baseline - upgrades, omp-baseline, provider/m
   Escalation is scoped child delegation, not a parent-model switch. When to
   escalate, consult or audit is the RULES.md policy; this section covers only
   the mechanics.
-- The director's consult is one `architect` at xhigh (the "Sol xhigh council"
+- The director's consult follows RULES.md (`architect` at xhigh, or `astra`) (the "Sol xhigh council"
   in records from 2026-10-14 on; "Sol high council" now triggers a one-seat
   `council`). The release `auditor` (read-only, strict
   verdict schema) is the same model and effort: both use `@plan:xhigh`, because the

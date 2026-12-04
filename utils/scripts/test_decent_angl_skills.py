@@ -419,11 +419,19 @@ if __name__ == "__main__":
 
 
 def test_every_skill_frontmatter_parses_as_yaml():
-    yaml = __import__("pytest").importorskip("yaml")
+    try:
+        import yaml
+    except ImportError:  # hosts without PyYAML still check the plain-scalar rules that broke routing before
+        yaml = None
     root = Path(__file__).resolve().parents[2] / "home/dot_local/share/decent-angl/skills"
-    for skill in sorted(root.glob("*/SKILL.md*")):
-        frontmatter = skill.read_text().split("---")[1]
-        if "{{" in frontmatter:  # chezmoi templates render first
-            frontmatter = re.sub(r"\{\{.*?\}\}", "", frontmatter)
-        data = yaml.safe_load(frontmatter)
-        assert isinstance(data.get("description"), str) and data["description"], skill
+    skills = sorted(root.glob("*/SKILL.md*"))
+    assert skills
+    for skill in skills:
+        frontmatter = re.sub(r"\{\{.*?\}\}", "", skill.read_text().split("---")[1])  # chezmoi renders first
+        if yaml is not None:
+            data = yaml.safe_load(frontmatter)
+            assert isinstance(data.get("description"), str) and data["description"], skill
+        description = re.search(r"^description: (.*)$", frontmatter, re.M).group(1)
+        if not description.startswith(("'", '"')):
+            assert ": " not in description and " #" not in description, skill
+            assert description[0] not in "-?:,[]{}#&*!|>%@`", skill

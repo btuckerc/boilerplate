@@ -1,6 +1,6 @@
 ---
 name: release-gate
-description: Run the release audit before publishing a change Tucker asked to audit, or one that handles secrets, writes, deletes or publishes user data, or runs destructive host operations.
+description: Run a release audit whenever Tucker asks for one, and before publishing a change that handles secrets, writes, deletes or publishes user data, or runs destructive host operations.
 ---
 
 # Release gate

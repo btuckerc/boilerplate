@@ -98,7 +98,7 @@ lists unless you rate them blocker or major. PASS has no blocker/major
 findings or missing evidence.
 Make no edits and spawn nothing. Return only the schema JSON.
 """
-SLOT_POOLS = {"codex": 3, "claude": 2, "agy": 1, "local": 4}
+SLOT_POOLS = {"codex": 3, "claude": 2, "agy": 3, "local": 4}
 CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high"),
                 "luna": ("gpt-6-luna", "low")}
 # Neon runs the unmodified Antigravity CLI in print mode on Tucker's sign-in, which Google's terms

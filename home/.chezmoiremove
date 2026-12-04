@@ -34,3 +34,7 @@
 .local/share/decent-angl/skills/opnsense/references/lcri.md
 # Retired 2026-11-20: Neon is a director Tucker starts with agy; the ACP seat violated Google's terms.
 .local/bin/agent-run-acp
+# Retired 2026-12-04: the kvm skill replaced the opnsense glkvm reference.
+.local/share/decent-angl/skills/opnsense/references/glkvm.md
+# Retired 2026-12-04: Ruby dropped from the baseline; .gemrc only worked around gem:rails.
+.gemrc

@@ -120,6 +120,13 @@ if "Candidate: " in prompt:
     if mode == "audit-block":
         audit.update(verdict="BLOCK", findings=[{"severity": "major", "location": "keep.txt:1",
                                                "claim": "bad result", "counterexample": "synthetic evidence"}])
+    elif mode == "audit-block-major-minor":
+        audit.update(verdict="BLOCK", findings=[
+            {"severity": "major", "location": "keep.txt:1",
+             "claim": "bad result", "counterexample": "synthetic evidence"},
+            {"severity": "minor", "location": "keep.txt:1",
+             "claim": "style nit", "counterexample": "cosmetic detail"},
+        ])
 local_child = pathlib.Path(args[args.index("--session-dir") + 1]).parent if pathlib.Path(sys.argv[0]).name == "omp-local" else None
 called = local_child / "called.json" if local_child else pathlib.Path(os.environ["FAKE_CALLED"])
 environment_receipt = local_child / "env.json" if local_child else pathlib.Path(os.environ["FAKE_ENV"])
@@ -1289,16 +1296,48 @@ def test_audit_has_no_cap_and_override_is_gone(repo, environment):
     assert listed.returncode == 0 and legacy.name in listed.stdout
 
 
+def test_audit_from_a_subdirectory_or_linked_worktree_archives_the_whole_repository(repo, environment):
+    env, packet = environment
+    base = git(repo, "rev-parse", "HEAD").decode().strip()
+    git(repo, "commit", "--allow-empty", "-qm", "candidate")
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    linked = repo.with_name("linked")
+    git(repo, "worktree", "add", "--detach", str(linked), candidate)
+    subdir = repo / "nested"
+    subdir.mkdir()
+    packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+    env["FAKE_MODE"] = "audit-block"
+    identities = set()
+    for caller in (subdir, linked):
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", caller,
+                   "--wait", "0", "--json")
+        assert p.returncode == 1, p.stdout + p.stderr
+        payload = json.loads(p.stdout)
+        assert payload["result"]["accepted"] is True, p.stdout + p.stderr
+        run = Path(env["AGENT_RUN_HOME"]) / payload["meta"]["run"]
+        assert (run / "tree/keep.txt").read_text() == "original\n"
+        identities.add(payload["meta"]["repo_identity"])
+    assert len(identities) == 1
+
+
 def test_audit_prior_audit_valid_appends_reaudit_contract_and_findings(repo, environment):
     env, packet = environment
     root = Path(env["AGENT_RUN_HOME"])
     base = git(repo, "rev-parse", "HEAD").decode().strip()
-    git(repo, "commit", "--allow-empty", "-qm", "candidate 1")
+    (repo / "keep.txt").write_text("candidate 1\n")
+    git(repo, "add", "keep.txt")
+    git(repo, "commit", "-qm", "candidate 1")
     cand1 = git(repo, "rev-parse", "HEAD").decode().strip()
-    git(repo, "commit", "--allow-empty", "-qm", "candidate 2")
-    cand2 = git(repo, "rev-parse", "HEAD").decode().strip()
+    (repo / "keep.txt").write_text("repair commit 2\n")
+    (repo / "blob.bin").write_bytes(b"\x00repair2\xff")
+    git(repo, "add", "keep.txt", "blob.bin")
+    git(repo, "commit", "-qm", "candidate 2")
+    (repo / "repair3.txt").write_text("repair commit 3\n")
+    git(repo, "add", "repair3.txt")
+    git(repo, "commit", "-qm", "candidate 3")
+    cand3 = git(repo, "rev-parse", "HEAD").decode().strip()
 
-    # Without Prior-Audit, prompt is unchanged and meta has no prior_audit.
+    # Without Prior-Audit, prompt is unchanged and meta has no prior_audit or repair.diff.
     linked = repo.with_name("linked")
     git(repo, "worktree", "add", "--detach", str(linked), cand1)
     packet.write_text(f"Audited-Range: {base}..{cand1}\nThreat-Model: synthetic audit\n")
@@ -1309,56 +1348,116 @@ def test_audit_prior_audit_valid_appends_reaudit_contract_and_findings(repo, env
     first_meta, first_result = first_payload["meta"], first_payload["result"]
     first_run_id = first_meta["run"]
     assert first_result["accepted"] is True and first_result["verdict"] == "BLOCK"
-    assert "prior_audit" not in first_meta
+    assert "prior_audit" not in first_meta and "prior_candidate" not in first_meta
+    assert not (root / first_run_id / "repair.diff").exists()
     first_prompt = (root / first_run_id / "prompt.md").read_text()
     assert "Re-audit." not in first_prompt
 
     # Remove the linked worktree; repo_identity still matches when re-auditing from main repo.
     git(repo, "worktree", "remove", str(linked))
     assert not linked.exists()
+    git(repo, "config", "color.diff", "always")
 
     packet.write_text(
-        f"Audited-Range: {base}..{cand2}\n"
+        f"Audited-Range: {base}..{cand3}\n"
         f"Threat-Model: synthetic audit\n"
         f"Prior-Audit: {first_run_id}\n"
         f"Repair diff and dispositions\n"
     )
     env["FAKE_MODE"] = "ok"
-    second = invoke(environment, "audit", "--packet", packet, "--candidate", cand2, "--repo", repo, "--json")
+    second = invoke(environment, "audit", "--packet", packet, "--candidate", cand3, "--repo", repo, "--json")
     assert second.returncode == 0, second.stdout + second.stderr
     second_payload = json.loads(second.stdout)
     second_meta, second_result = second_payload["meta"], second_payload["result"]
     assert second_result["accepted"] is True and second_result["verdict"] == "PASS"
     assert second_meta["prior_audit"] == first_run_id
+    assert second_meta["prior_candidate"] == cand1
+    repair_diff_path = root / second_meta["run"] / "repair.diff"
+    assert repair_diff_path.is_file()
+    assert (repair_diff_path.stat().st_mode & 0o777) == 0o444
+    repair_diff = repair_diff_path.read_bytes()
+    assert b"\x1b[" not in repair_diff
+    assert b"+repair commit 2\n" in repair_diff
+    assert b"+repair commit 3\n" in repair_diff
+    assert b"GIT binary patch" in repair_diff
+    assert re.search(rb"^index [0-9a-f]{40}\.\.[0-9a-f]{40} ", repair_diff, re.M)
     second_prompt = (root / second_meta["run"] / "prompt.md").read_text()
+    expected_reaudit = runner.REAUDIT_CONTRACT.format(prior=cand1, diff_path=repair_diff_path)
     expected_findings = json.dumps(first_result["findings"], indent=2, allow_nan=False)
     assert runner.AUDIT_CONTRACT in second_prompt
-    assert runner.REAUDIT_CONTRACT in second_prompt
+    assert expected_reaudit in second_prompt
     assert expected_findings in second_prompt
     contract_pos = second_prompt.index(runner.AUDIT_CONTRACT)
-    reaudit_pos = second_prompt.index(runner.REAUDIT_CONTRACT)
+    reaudit_pos = second_prompt.index(expected_reaudit)
     findings_pos = second_prompt.index(expected_findings)
     assert contract_pos < reaudit_pos < findings_pos
 
-    # Legacy prior audit without repo_identity falls back to repo path resolution.
+    # Legacy prior audit without repo_identity or receipt candidate falls back to repo and meta base.
     first_meta_disk = json.loads((root / first_run_id / "meta.json").read_text())
     del first_meta_disk["repo_identity"]
     first_meta_disk["repo"] = str(repo)
     runner.atomic_json(root / first_run_id / "meta.json", first_meta_disk)
-    third = invoke(environment, "audit", "--packet", packet, "--candidate", cand2, "--repo", repo, "--json")
+    first_result_disk = json.loads((root / first_run_id / "result.json").read_text())
+    del first_result_disk["candidate"]
+    runner.atomic_json(root / first_run_id / "result.json", first_result_disk)
+    third = invoke(environment, "audit", "--packet", packet, "--candidate", cand3, "--repo", repo, "--json")
     assert third.returncode == 0, third.stdout + third.stderr
-    assert json.loads(third.stdout)["meta"]["prior_audit"] == first_run_id
+    third_meta = json.loads(third.stdout)["meta"]
+    assert third_meta["prior_audit"] == first_run_id and third_meta["prior_candidate"] == cand1
+
+
+def test_audit_prior_block_with_major_and_minor_uses_new_reaudit_contract(repo, environment):
+    env, packet = environment
+    root = Path(env["AGENT_RUN_HOME"])
+    base = git(repo, "rev-parse", "HEAD").decode().strip()
+    (repo / "keep.txt").write_text("candidate 1\n")
+    git(repo, "add", "keep.txt")
+    git(repo, "commit", "-qm", "candidate 1")
+    cand1 = git(repo, "rev-parse", "HEAD").decode().strip()
+    (repo / "keep.txt").write_text("candidate 2\n")
+    git(repo, "add", "keep.txt")
+    git(repo, "commit", "-qm", "candidate 2")
+    cand2 = git(repo, "rev-parse", "HEAD").decode().strip()
+
+    packet.write_text(f"Audited-Range: {base}..{cand1}\nThreat-Model: synthetic audit\n")
+    env["FAKE_MODE"] = "audit-block-major-minor"
+    first = invoke(environment, "audit", "--packet", packet, "--candidate", cand1, "--repo", repo, "--json")
+    assert first.returncode == 1, first.stdout + first.stderr
+    first_payload = json.loads(first.stdout)
+    first_run_id = first_payload["meta"]["run"]
+    assert [f["severity"] for f in first_payload["result"]["findings"]] == ["major", "minor"]
+
+    packet.write_text(
+        f"Audited-Range: {base}..{cand2}\nThreat-Model: synthetic audit\nPrior-Audit: {first_run_id}\n"
+    )
+    env["FAKE_MODE"] = "ok"
+    second = invoke(environment, "audit", "--packet", packet, "--candidate", cand2, "--repo", repo, "--json")
+    assert second.returncode == 0, second.stdout + second.stderr
+    second_meta = json.loads(second.stdout)["meta"]
+    repair_diff_path = root / second_meta["run"] / "repair.diff"
+    prompt = (root / second_meta["run"] / "prompt.md").read_text()
+    expected_reaudit = runner.REAUDIT_CONTRACT.format(prior=cand1, diff_path=repair_diff_path)
+    assert expected_reaudit in prompt
+    assert 'Report any other major\nas minor with its claim starting "Carried major: ". Prior minors change nothing in the verdict.' in prompt
+    assert json.dumps(first_payload["result"]["findings"], indent=2, allow_nan=False) in prompt
 
 
 @pytest.mark.parametrize("case", [
     "missing-root", "missing-run", "empty", "bad-id", "non-audit",
     "pass", "unverified", "unaccepted-block", "other-repo", "other-base", "two-lines",
+    "equal-candidate", "sibling-candidate", "disagreeing-candidate", "non-commit-candidate", "cancelled-state",
 ])
 def test_audit_prior_audit_refuses_invalid_before_queueing(repo, environment, tmp_path, case):
     env, packet = environment
     root = Path(env["AGENT_RUN_HOME"])
     base = git(repo, "rev-parse", "HEAD").decode().strip()
-    git(repo, "commit", "--allow-empty", "-qm", "candidate")
+    (repo / "keep.txt").write_text("prior commit\n")
+    git(repo, "add", "keep.txt")
+    git(repo, "commit", "-qm", "prior")
+    prior_cand = git(repo, "rev-parse", "HEAD").decode().strip()
+    (repo / "keep.txt").write_text("candidate commit\n")
+    git(repo, "add", "keep.txt")
+    git(repo, "commit", "-qm", "candidate")
     candidate = git(repo, "rev-parse", "HEAD").decode().strip()
 
     prior_lines = []
@@ -1377,14 +1476,14 @@ def test_audit_prior_audit_refuses_invalid_before_queueing(repo, environment, tm
         _, sol_meta = last_run(environment)
         prior_lines = [f"Prior-Audit: {sol_meta['run']}"]
     elif case == "pass":
-        packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
-        p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
+        packet.write_text(f"Audited-Range: {base}..{prior_cand}\nThreat-Model: synthetic audit\n")
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", prior_cand, "--repo", repo, "--json")
         assert p.returncode == 0, p.stdout + p.stderr
         prior_lines = [f"Prior-Audit: {json.loads(p.stdout)['meta']['run']}"]
     elif case == "unverified":
-        packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+        packet.write_text(f"Audited-Range: {base}..{prior_cand}\nThreat-Model: synthetic audit\n")
         env["FAKE_MODE"] = "wrong-turn"
-        p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", prior_cand, "--repo", repo, "--json")
         assert p.returncode == 1, p.stdout + p.stderr
         prior_lines = [f"Prior-Audit: {json.loads(p.stdout)['meta']['run']}"]
     elif case == "unaccepted-block":
@@ -1392,29 +1491,81 @@ def test_audit_prior_audit_refuses_invalid_before_queueing(repo, environment, tm
         run.mkdir(parents=True)
         runner.atomic_json(run / "meta.json", {"lane": "audit", "repo": str(repo), "repo_identity": str(repo / ".git")})
         runner.atomic_json(run / "result.json", {"verdict": "BLOCK", "accepted": False, "findings": []})
-        (run / "packet.md").write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+        (run / "packet.md").write_text(f"Audited-Range: {base}..{prior_cand}\nThreat-Model: synthetic audit\n")
         prior_lines = [f"Prior-Audit: {run.name}"]
     elif case == "other-repo":
         other_repo = tmp_path / "other-repo"
         subprocess.check_call(["git", "clone", "-q", str(repo), str(other_repo)])
-        packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+        packet.write_text(f"Audited-Range: {base}..{prior_cand}\nThreat-Model: synthetic audit\n")
         env["FAKE_MODE"] = "audit-block"
-        p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", other_repo, "--json")
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", prior_cand, "--repo", other_repo, "--json")
         assert p.returncode == 1, p.stdout + p.stderr
         prior_lines = [f"Prior-Audit: {json.loads(p.stdout)['meta']['run']}"]
     elif case == "other-base":
-        packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
+        packet.write_text(f"Audited-Range: {prior_cand}..{prior_cand}\nThreat-Model: synthetic audit\n")
         env["FAKE_MODE"] = "audit-block"
-        p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", prior_cand, "--repo", repo, "--json")
         assert p.returncode == 1, p.stdout + p.stderr
         prior_lines = [f"Prior-Audit: {json.loads(p.stdout)['meta']['run']}"]
     elif case == "two-lines":
+        packet.write_text(f"Audited-Range: {base}..{prior_cand}\nThreat-Model: synthetic audit\n")
+        env["FAKE_MODE"] = "audit-block"
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", prior_cand, "--repo", repo, "--json")
+        assert p.returncode == 1, p.stdout + p.stderr
+        prior_id = json.loads(p.stdout)["meta"]["run"]
+        prior_lines = [f"Prior-Audit: {prior_id}", f"Prior-Audit: {prior_id}"]
+    elif case == "equal-candidate":
         packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
         env["FAKE_MODE"] = "audit-block"
         p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
         assert p.returncode == 1, p.stdout + p.stderr
+        prior_lines = [f"Prior-Audit: {json.loads(p.stdout)['meta']['run']}"]
+    elif case == "sibling-candidate":
+        sibling_wt = repo.with_name("sibling")
+        git(repo, "worktree", "add", "--detach", str(sibling_wt), base)
+        (sibling_wt / "keep.txt").write_text("sibling branch\n")
+        git(sibling_wt, "add", "keep.txt")
+        git(sibling_wt, "commit", "-qm", "sibling")
+        sibling = git(sibling_wt, "rev-parse", "HEAD").decode().strip()
+        packet.write_text(f"Audited-Range: {base}..{sibling}\nThreat-Model: synthetic audit\n")
+        env["FAKE_MODE"] = "audit-block"
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", sibling, "--repo", sibling_wt, "--json")
+        assert p.returncode == 1, p.stdout + p.stderr
+        git(repo, "worktree", "remove", str(sibling_wt))
+        prior_lines = [f"Prior-Audit: {json.loads(p.stdout)['meta']['run']}"]
+    elif case == "disagreeing-candidate":
+        packet.write_text(f"Audited-Range: {base}..{prior_cand}\nThreat-Model: synthetic audit\n")
+        env["FAKE_MODE"] = "audit-block"
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", prior_cand, "--repo", repo, "--json")
+        assert p.returncode == 1, p.stdout + p.stderr
         prior_id = json.loads(p.stdout)["meta"]["run"]
-        prior_lines = [f"Prior-Audit: {prior_id}", f"Prior-Audit: {prior_id}"]
+        meta_disk = json.loads((root / prior_id / "meta.json").read_text())
+        meta_disk["base"] = base
+        runner.atomic_json(root / prior_id / "meta.json", meta_disk)
+        prior_lines = [f"Prior-Audit: {prior_id}"]
+    elif case == "cancelled-state":
+        packet.write_text(f"Audited-Range: {base}..{prior_cand}\nThreat-Model: synthetic audit\n")
+        env["FAKE_MODE"] = "audit-block"
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", prior_cand, "--repo", repo, "--json")
+        assert p.returncode == 1, p.stdout + p.stderr
+        prior_id = json.loads(p.stdout)["meta"]["run"]
+        meta_disk = json.loads((root / prior_id / "meta.json").read_text())
+        meta_disk["state"] = "cancelled"
+        runner.atomic_json(root / prior_id / "meta.json", meta_disk)
+        prior_lines = [f"Prior-Audit: {prior_id}"]
+    elif case == "non-commit-candidate":
+        packet.write_text(f"Audited-Range: {base}..{prior_cand}\nThreat-Model: synthetic audit\n")
+        env["FAKE_MODE"] = "audit-block"
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", prior_cand, "--repo", repo, "--json")
+        assert p.returncode == 1, p.stdout + p.stderr
+        prior_id = json.loads(p.stdout)["meta"]["run"]
+        meta_disk = json.loads((root / prior_id / "meta.json").read_text())
+        meta_disk["base"] = None
+        runner.atomic_json(root / prior_id / "meta.json", meta_disk)
+        result_disk = json.loads((root / prior_id / "result.json").read_text())
+        result_disk["candidate"] = "a" * 64
+        runner.atomic_json(root / prior_id / "result.json", result_disk)
+        prior_lines = [f"Prior-Audit: {prior_id}"]
 
     env["FAKE_MODE"] = "ok"
     root_existed = root.exists()

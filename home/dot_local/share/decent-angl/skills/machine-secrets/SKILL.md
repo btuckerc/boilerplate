@@ -47,7 +47,7 @@ It signs in with the 1Password account password (no app, no Touch ID),
 writes the item, signs out, and reads it back through that host's service
 account. SOURCE: omitted = hidden prompt, `@PATH` = file, `env:NAME` =
 environment variable, `-` = stdin; never `FIELD=value` (a username too gets a
-prompt): `op-secret add --scope general glkvm-elsie username password`.
+prompt): `op-secret add --scope general opnsense-api username password`.
 `--replace` updates only the named fields
 (creates the item if absent). Agents never run `add`; give the user the
 command. Then re-run each consumer's materializer (for example

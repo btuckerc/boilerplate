@@ -34,9 +34,13 @@ One background shell call per seat (in Claude Code: Bash with
 `run_in_background` and `timeout` of at least 3060000 ms):
 
 ```
-agent-run ask --model <seat> --name <run>-<seat>-rN --repo <run-path>/tree-rN \
+agent-run ask --model <model> --name <run>-<seat>-rN --repo <run-path>/tree-rN \
   --add-dir <run-path> --schema <run-path>/schema.json --brief <run-path>/brief-<seat>-rN.md --timeout 1800
 ```
+
+`<seat>` is the model's name, or for a second seat of the same model in a
+round its name plus a number (`--model neon --name <run>-neon2-rN`, counted as
+`neon2=...`; `council-yield summary` merges it under `neon`).
 
 Round 0: `--name <run>-<seat>-design --schema <run-path>/schema-r0.json`, and
 `--repo <run-path>/tree-r0` only when the question reviews existing code.

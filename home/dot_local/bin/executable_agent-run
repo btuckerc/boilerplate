@@ -98,11 +98,11 @@ lists unless you rate them blocker or major. PASS has no blocker/major
 findings or missing evidence.
 Make no edits and spawn nothing. Return only the schema JSON.
 """
-REAUDIT_CONTRACT = """Re-audit. A prior audit blocked an earlier candidate of this change; its findings follow. The packet
-records how each was repaired or disproved and the repair diff since that candidate. For each prior
-finding, BLOCK if its counterexample still reproduces on this candidate. In the repair diff and what it
-touches, BLOCK on a blocker or major it introduces. Elsewhere in the Audited-Range, BLOCK only on a
-blocker; report a major there as minor.
+REAUDIT_CONTRACT = """Re-audit. A prior audit blocked candidate {prior} of this change; its findings follow. The packet records
+how each was repaired or disproved. The repair diff from {prior} to this candidate, computed by agent-run,
+is {diff_path}. A blocker anywhere in the Audited-Range blocks. A major blocks when it is a prior blocker
+or major whose counterexample still reproduces, or the repair diff introduced it. Report any other major
+as minor with its claim starting "Carried major: ". Prior minors change nothing in the verdict.
 """
 SLOT_POOLS = {"codex": 3, "claude": 2, "agy": 6, "local": 4}
 CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high"),
@@ -2047,12 +2047,12 @@ def legacy_audit_repository(repo):
         return repo.resolve()
 
 
-def audit_prior(root, packet, repo_identity, base):
-    """Validate an optional Prior-Audit: <run id> line and return (run_id, findings)."""
+def audit_prior(root, packet, repo, repo_identity, base, candidate):
+    """Validate an optional Prior-Audit: <run id> line and return (run_id, prior_candidate, findings)."""
     lines = packet.decode().splitlines()
     priors = [line[len("Prior-Audit:"):].strip() for line in lines if line.startswith("Prior-Audit:")]
     if not priors:
-        return None, None
+        return None, None, None
     if len(priors) > 1:
         raise PriorAuditError("packet must contain at most one line starting Prior-Audit:")
     prior_id = priors[0]
@@ -2068,6 +2068,8 @@ def audit_prior(root, packet, repo_identity, base):
                 raise PriorAuditError(f"Prior-Audit run {prior_id} meta.json is not a JSON object")
             if meta.get("lane") != "audit":
                 raise PriorAuditError(f"Prior-Audit run {prior_id} is lane {meta.get('lane')!r}, expected 'audit'")
+            if meta.get("state") != "blockers":
+                raise PriorAuditError(f"Prior-Audit run {prior_id} is in state {meta.get('state')!r}, expected 'blockers'")
             try:
                 receipt = strict_json.decode(read_bytes(prior_run / "result.json").decode())
             except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
@@ -2103,11 +2105,40 @@ def audit_prior(root, packet, repo_identity, base):
                 raise PriorAuditError(
                     f"Prior-Audit run {prior_id} Audited-Range base {prior_range[0]} does not match {base}"
                 )
-            return prior_id, findings
+            receipt_candidate = receipt.get("candidate")
+            meta_base = meta.get("base")
+            if receipt_candidate is not None and meta_base is not None and receipt_candidate != meta_base:
+                raise PriorAuditError(
+                    f"Prior-Audit run {prior_id} candidate {receipt_candidate!r} disagrees with meta base {meta_base!r}"
+                )
+            prior_candidate = receipt_candidate if receipt_candidate is not None else meta_base
+            if not isinstance(prior_candidate, str) or not re.fullmatch(r"[0-9a-f]{40}", prior_candidate):
+                raise PriorAuditError(
+                    f"Prior-Audit run {prior_id} does not record a 40-hex candidate commit (got {prior_candidate!r})"
+                )
     except PriorAuditError:
         raise
     except (OSError, ValueError) as exc:
         raise PriorAuditError(f"Prior-Audit run {prior_id} does not exist under {root}: {exc}") from None
+    try:
+        prior_type = git(repo, "cat-file", "-t", prior_candidate).strip()
+    except RuntimeError as exc:
+        raise PriorAuditError(
+            f"Prior-Audit run {prior_id} candidate {prior_candidate} is not a commit object: {exc}"
+        ) from None
+    if prior_type != b"commit":
+        raise PriorAuditError(f"Prior-Audit run {prior_id} candidate {prior_candidate} is not a commit object")
+    if prior_candidate == candidate:
+        raise PriorAuditError(
+            f"Prior-Audit run {prior_id} candidate {prior_candidate} must be a strict ancestor of {candidate}"
+        )
+    try:
+        git(repo, "merge-base", "--is-ancestor", prior_candidate, candidate)
+    except RuntimeError:
+        raise PriorAuditError(
+            f"Prior-Audit run {prior_id} candidate {prior_candidate} is not an ancestor of {candidate}"
+        ) from None
+    return prior_id, prior_candidate, findings
 
 
 def quota_reset(value):
@@ -2161,8 +2192,8 @@ def prepare(args, root, pool):
         args.audit_packet = refuse_agy_private(args.packet).read_bytes()
         args.candidate, args.audit_base = audit_candidate(repo, args.candidate, args.audit_packet)
         args.repo_identity = str(git_common_dir(repo))
-        args.prior_audit, args.prior_findings = audit_prior(
-            root, args.audit_packet, args.repo_identity, args.audit_base
+        args.prior_audit, args.prior_candidate, args.prior_findings = audit_prior(
+            root, args.audit_packet, repo, args.repo_identity, args.audit_base, args.candidate
         )
     worktree_root = os.environ.get("AGENT_RUN_WORKTREE_ROOT", "~/src/worktrees/agent")
     args.worktree_root = Path(worktree_root).expanduser().resolve()
@@ -2290,6 +2321,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         meta["repo_identity"] = args.repo_identity
         if args.prior_audit is not None:
             meta["prior_audit"] = args.prior_audit
+            meta["prior_candidate"] = args.prior_candidate
     meta["worker_bytes_read"] = 0
     meta["verification"]["attestation_evidence"] = (
         "omp-session-worker-writable" if omp else "transcript" if harness in {"claude", "agy"} else "rollout")
@@ -2351,7 +2383,21 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             cwd.chmod(0o555)
             prompt += AUDIT_CONTRACT
             if args.prior_audit is not None:
-                prompt += "\n" + REAUDIT_CONTRACT + json.dumps(args.prior_findings, indent=2, allow_nan=False) + "\n"
+                repair_diff = run / "repair.diff"
+                atomic_bytes(
+                    repair_diff,
+                    git(
+                        archive_repo, "diff", "--no-color", "--binary", "--full-index",
+                        f"{args.prior_candidate}..{candidate}", "--",
+                    ),
+                )
+                repair_diff.chmod(0o444)
+                prompt += (
+                    "\n"
+                    + REAUDIT_CONTRACT.format(prior=args.prior_candidate, diff_path=repair_diff)
+                    + json.dumps(args.prior_findings, indent=2, allow_nan=False)
+                    + "\n"
+                )
             prompt += f"\nCandidate: {candidate}\nPacket: {packet}\nCandidate files: {cwd}\n"
         else:
             prompt += "\nBrief:\n" + brief.decode()

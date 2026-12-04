@@ -281,15 +281,18 @@ def summary(args: argparse.Namespace) -> int:
         base = (lambda model: model.rsplit(":", 1)[0]) if seat == "local" else _base_model  # drop only :effort
         model = base(rows[-1]["model"])
         rows = [row for row in rows if base(row["model"]) == model]
+        councils = defaultdict(list)
+        for row in rows:
+            councils[(row["date"], row["slug"])].append(row)
         verified = sum(int(row["alone"]) + int(row["shared"]) for row in rows)
         declined = sum(int(row["declined"]) for row in rows)
         known = [float(row["cost_usd"]) for row in rows if row["cost_usd"].strip()]
         unknown = len(rows) - len(known)
         cost = sum(known)
-        recent = sum(int(row["alone"]) for row in rows[-args.last:])
+        recent = sum(int(row["alone"]) for council in list(councils.values())[-args.last:] for row in council)
         share = f"{100 * declined / (verified + declined):.0f}" if verified + declined else "-"
         per = f"{cost / verified:.2f}" if verified and not unknown else "-"
-        print(f"| {seat} | {model} | {len(rows)} | {recent} | {verified} | {share} | {cost:.2f} | {unknown} | {per} |")
+        print(f"| {seat} | {model} | {len(councils)} | {recent} | {verified} | {share} | {cost:.2f} | {unknown} | {per} |")
     return 0
 
 

@@ -418,9 +418,30 @@ def test_summary_merges_numbered_seats_under_base_seat(receipts, capsys):
     capsys.readouterr()
     assert module.main(["summary"]) == 0
     out = capsys.readouterr().out
-    assert "| neon | gemini-4-neon-high | 3 | 4 | 7 | 22 | 0.00 | 3 | - |" in out
-    assert "| fable | claude-fable-5-5 | 2 | 1 | 2 | 0 | 0.50 | 0 | 0.25 |" in out
-    assert "| local | lab-a/DaisyRose | 2 | 1 | 2 | 0 | 0.00 | 2 | - |" in out
+    assert "| neon | gemini-4-neon-high | 1 | 4 | 7 | 22 | 0.00 | 3 | - |" in out
+    assert "| fable | claude-fable-5-5 | 1 | 1 | 2 | 0 | 0.50 | 0 | 0.25 |" in out
+    assert "| local | lab-a/DaisyRose | 1 | 1 | 2 | 0 | 0.00 | 2 | - |" in out
     for numbered in ("neon2", "neon3", "fable2", "local2"):
         assert f"| {numbered} |" not in out
     assert [row["seat"] for row in rows()] == ["neon", "neon2", "neon3", "fable", "fable2", "local", "local2"]
+
+
+@pytest.mark.parametrize("specs", [
+    ("neon=9/0/0", "neon2=1/0/0"),
+    ("neon2=1/0/0", "neon=9/0/0"),
+])
+def test_summary_last_window_groups_by_council_regardless_of_entry_order(receipts, capsys, specs):
+    _, create = receipts
+    create("2026-11-22-demo-neon-r1", harness="agy", model="gemini-4-neon-high", effort="high")
+    create("2026-11-22-demo-neon2-r1", harness="agy", model="gemini-4-neon-high", effort="high")
+    assert module.main(["add", "2026-11-22-demo", "20", *specs]) == 0
+    capsys.readouterr()
+    assert module.main(["summary", "--last", "1"]) == 0
+    assert "| neon | gemini-4-neon-high | 1 | 10 | 10 | 0 | 0.00 | 2 | - |" in capsys.readouterr().out
+    create("2026-11-21-earlier-neon-r1", harness="agy", model="gemini-4-neon-high", effort="high")
+    assert module.main(["add", "2026-11-21-earlier", "15", "neon=4/0/0"]) == 0
+    capsys.readouterr()
+    assert module.main(["summary", "--last", "1"]) == 0
+    assert "| neon | gemini-4-neon-high | 2 | 10 | 14 | 0 | 0.00 | 3 | - |" in capsys.readouterr().out
+    assert module.main(["summary", "--last", "2"]) == 0
+    assert "| neon | gemini-4-neon-high | 2 | 14 | 14 | 0 | 0.00 | 3 | - |" in capsys.readouterr().out

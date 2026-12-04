@@ -764,13 +764,13 @@ check_publish_receipt() {
       and (.candidate | type == "string" and test("^[0-9a-f]{40}$"))
       and (.packet_sha256 | type == "string" and test("^[0-9a-f]{64}$"))' "$receipt" >/dev/null 2>&1 ||
     receipt_refusal "receipt is not an accepted release PASS with candidate and packet_sha256" || return 1
-  # Only Sol audits clear the gate, and the receipt itself must say which: agent-run writes .model;
+  # Only Sol or Astra audits clear the gate, and the receipt itself must say which: agent-run writes .model;
   # omp-audit records its serving models under .identity. Older agent-run receipts name none: re-audit.
   jq -e '([.model // empty] + (.identity.serving_models // [] | if type == "array" then . else [0] end)) as $models
       | ($models | length) > 0
       and all($models[]; type == "string"
-          and test("\\A(gpt-[0-9.]+-sol|openai-codex/gpt-[0-9.]+-sol)\\z"))' "$receipt" >/dev/null ||
-    receipt_refusal "receipt does not name a Sol auditor (receipts from before 2026-12-01 need a fresh audit)" || return 1
+          and test("\\A(gpt-[0-9.]+-(sol|astra)|openai-codex/gpt-[0-9.]+-(sol|astra))\\z"))' "$receipt" >/dev/null ||
+    receipt_refusal "receipt does not name a Sol or Astra auditor (receipts from before 2026-12-01 need a fresh audit)" || return 1
   # An agent-run receipt sits beside its run's meta.json: it must be that finished audit run, not a consult's output.
   meta="$(dirname "$(realpath "$receipt")")/meta.json"
   if [[ -e "$meta" ]]; then

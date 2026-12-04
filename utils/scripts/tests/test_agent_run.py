@@ -1016,7 +1016,7 @@ def test_rollout_verifies_every_turn_and_disallows_delegation(repo, environment,
 
 
 @pytest.mark.parametrize("lane, model, pool", [
-    ("sol", None, "codex"), ("audit", "sol", "codex"), ("local", None, "local"),
+    ("sol", None, "codex"), ("audit", "sol", "codex"), ("audit", "astra", "codex"), ("local", None, "local"),
     ("ask", "sol", "codex"), ("ask", "astra", "codex"), ("ask", "luna", "codex"),
     ("ask", "opus", "claude"), ("ask", "fable", "claude"), ("ask", "neon", "agy"), ("ask", "local", "local"),
 ])
@@ -1169,9 +1169,49 @@ def test_claude_subscription_env_and_persisted_transcript(environment, model):
     assert not any(json.loads(Path(env["FAKE_ENV"]).read_text()).values())
     assert meta["model"] == f"claude-{model}-5-5"
     assert Path(meta["child"]["transcript_path"]).is_file()
-    args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
+    called = json.loads(Path(env["FAKE_CALLED"]).read_text())
+    args = called["args"]
+    prompt = called["prompt"]
     assert "--safe-mode" in args and "--bare" not in args
     assert "--no-session-persistence" not in args
+    assert args[args.index("--disallowedTools") + 1] == "mcp__*,Bash,Edit,Write,NotebookEdit"
+    assert "Run the brief's acceptance check yourself" not in prompt
+    assert "no shell or process execution" in prompt
+    assert "read the check output recorded in the brief or packet" in prompt
+    assert "never claim a check you did not run" in prompt
+    assert "name any check the director should run" in prompt
+
+
+def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment, monkeypatch, mocked_bwrap_probe):
+    env, brief = environment
+    for command in (
+        ("sol", "--repo", repo, "--brief", brief),
+        ("ask", "--model", "sol", "--repo", repo, "--brief", brief),
+        ("ask", "--model", "neon", "--repo", repo, "--brief", brief),
+    ):
+        p = invoke(environment, *command)
+        assert p.returncode == 0, p.stdout + p.stderr
+        called = json.loads(Path(env["FAKE_CALLED"]).read_text())
+        text = called["args"][-1] if command[:3] == ("ask", "--model", "neon") else called["prompt"]
+        assert "Run the brief's acceptance check yourself." in text
+        assert "no shell or process execution" not in text
+
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("HOME", str(repo.parent / "home"))
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    prompts = []
+
+    def inspect(command, cwd, run, *args, **kwargs):
+        prompts.append(runner.read_bytes(run / "prompt.md").decode())
+        raise ValueError("inspected local ask")
+
+    monkeypatch.setattr(runner, "execute", inspect)
+    assert runner.main(["ask", "--model", "local", "--repo", str(repo), "--brief", str(brief)]) == 1
+    assert len(prompts) == 1
+    assert "You cannot execute processes; never claim a check you did not run." in prompts[0]
+    assert "Run the brief's acceptance check yourself" not in prompts[0]
+    assert "no shell or process execution" not in prompts[0]
 
 
 def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
@@ -1195,153 +1235,239 @@ def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
     assert not (run / "packet.md").stat().st_mode & 0o222
 
 
-def test_audit_cap_counts_only_accepted_blocks_until_override_or_pass(repo, environment):
+def test_audit_has_no_cap_and_override_is_gone(repo, environment):
     env, packet = environment
     root = Path(env["AGENT_RUN_HOME"])
     candidate = git(repo, "rev-parse", "HEAD").decode().strip()
     packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
     audit = ("audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--wait", "0")
-    for mode in ("audit-block", "wrong-turn"):
-        env["FAKE_MODE"] = mode
-        p = invoke(environment, *audit)
-        assert p.returncode == 1, p.stdout + p.stderr
-    original = [json.loads(path.read_text()) for path in root.glob("*/result.json")]
-    assert {receipt["verdict"]: receipt["accepted"] for receipt in original} == {"BLOCK": True, "UNVERIFIED": False}
-
-    for run_id, receipt_repo, state, verdict, accepted in (
-        ("cancelled-audit", repo, "cancelled", "BLOCK", True),
-        ("failed-audit", repo, "failed", "BLOCK", True),
-        ("unaccepted-block", repo, "blockers", "BLOCK", False),
-        ("other-repo-pass", repo.with_name("other"), "ok", "PASS", True),
-    ):
-        run = root / run_id
-        run.mkdir()
-        runner.atomic_json(run / "meta.json", {"lane": "audit", "repo": str(receipt_repo), "state": state,
-                                               "ended_at": runner.now()})
-        runner.atomic_json(run / "result.json", {"verdict": verdict, "accepted": accepted})
-        (run / "packet.md").write_bytes(packet.read_bytes())
 
     env["FAKE_MODE"] = "audit-block"
-    second = invoke(environment, *audit, "--json")
-    assert second.returncode == 1, second.stdout + second.stderr
-    receipt = json.loads(second.stdout)["result"]
-    assert receipt["verdict"] == "BLOCK" and receipt["accepted"] is True
-
-    env["FAKE_MODE"] = "ok"
-    alias = repo.with_name("repo-alias")
-    alias.symlink_to(repo, target_is_directory=True)
-    with contextlib.ExitStack() as locks:
-        for _ in range(3):
-            locks.enter_context(runner.acquire_slot(root, "codex"))
-        refused = invoke(environment, *audit, "--repo", alias)
-    assert refused.returncode == 76, refused.stdout + refused.stderr
-    assert "take it to Tucker" in refused.stderr
-    assert receipt["run"] in refused.stderr
-    for prior in original:
-        assert (prior["run"] in refused.stderr) == prior["accepted"]
-    assert Path(env["FAKE_QUOTA_CALLED"]).read_text().splitlines() == ["codex"] * 3
-
-    p = invoke(environment, *audit, "--override", "Tucker approved another audit")
-    assert p.returncode == 0, p.stdout + p.stderr
-    metadata = [json.loads(path.read_text()) for path in root.glob("*/meta.json")]
-    assert [meta["audit_override"] for meta in metadata if "audit_override" in meta] == ["Tucker approved another audit"]
-    p = invoke(environment, *audit)
-    assert p.returncode == 0, p.stdout + p.stderr
-
-
-def test_audit_cap_rechecked_after_quota_probe(repo, environment, tmp_path):
-    env, packet = environment
-    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
-    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
-    audit = ("audit", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo), "--wait", "0")
-    env["FAKE_MODE"] = "audit-block"
-    first = invoke(environment, *audit, "--ignore-quota", "--json")
-    assert first.returncode == 1, first.stdout + first.stderr
-    first_receipt = json.loads(first.stdout)["result"]
-    assert first_receipt["accepted"] is True and first_receipt["verdict"] == "BLOCK"
-
-    gate = tmp_path / "finish-quota-probe"
-    waiting_env = dict(env, FAKE_MODE="ok", FAKE_QUOTA_GATE=str(gate))
-    command = [sys.executable, str(RUN), *audit]
-    with subprocess.Popen(command, env=waiting_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as waiting:
-        try:
-            wait_for_accept_output(Path(env["FAKE_QUOTA_CALLED"]), "codex")
-            second = invoke(environment, *audit, "--ignore-quota", "--json")
-            assert second.returncode == 1, second.stdout + second.stderr
-            second_receipt = json.loads(second.stdout)["result"]
-            assert second_receipt["accepted"] is True and second_receipt["verdict"] == "BLOCK"
-            last_dispatch = Path(env["FAKE_CALLED"]).read_bytes()
-        finally:
-            gate.touch()
-        stdout, stderr = waiting.communicate(timeout=10)
-    assert waiting.returncode == 76, stdout + stderr
-    assert "audit cap reached" in stderr and first_receipt["run"] in stderr and second_receipt["run"] in stderr
-    assert Path(env["FAKE_CALLED"]).read_bytes() == last_dispatch
-
-
-def test_audit_cap_shares_git_common_dir_and_uses_the_packet_base(repo, environment):
-    env, packet = environment
-    base = git(repo, "rev-parse", "HEAD").decode().strip()
-    git(repo, "commit", "--allow-empty", "-qm", "second candidate")
-    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
-    linked = repo.with_name("linked")
-    git(repo, "worktree", "add", "--detach", str(linked), candidate)
-    subdir = repo / "nested"
-    subdir.mkdir()
-
-    def audit(caller, packet_base, revision):
-        packet.write_text(f"Audited-Range: {packet_base}..{revision}\nThreat-Model: synthetic audit\n")
-        return invoke(environment, "audit", "--packet", packet, "--candidate", revision, "--repo", caller,
-                      "--wait", "0", "--json")
-
-    env["FAKE_MODE"] = "audit-block"
-    for caller, revision in ((linked, base), (subdir, candidate)):
-        p = audit(caller, base, revision)
-        assert p.returncode == 1, p.stdout + p.stderr
-        receipt = json.loads(p.stdout)["result"]
-        assert receipt["accepted"] is True, p.stdout + p.stderr
-        run = Path(env["AGENT_RUN_HOME"]) / receipt["run"]
-        assert (run / "tree/keep.txt").read_text() == "original\n"
-        if caller == linked:  # Exercise the path fallback for older receipts.
-            meta = json.loads((run / "meta.json").read_text())
-            del meta["repo_identity"]
-            runner.atomic_json(run / "meta.json", meta)
-    for caller in (repo, subdir, linked):
-        p = audit(caller, base, candidate)
-        assert p.returncode == 76, p.stdout + p.stderr
-
-    env["FAKE_MODE"] = "ok"
-    p = audit(linked, candidate, candidate)
-    assert p.returncode == 0, p.stdout + p.stderr
-    p = audit(linked, base, candidate)
-    assert p.returncode == 76, p.stdout + p.stderr
-
-
-def test_audit_cap_keeps_identity_when_linked_worktree_is_removed(repo, environment):
-    env, packet = environment
-    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
-    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
-    linked = repo.with_name("linked")
-    git(repo, "worktree", "add", "--detach", str(linked), candidate)
-    audit = ("audit", "--packet", packet, "--candidate", candidate, "--wait", "0", "--json")
-    env["FAKE_MODE"] = "audit-block"
-    blocked_runs = []
     for _ in range(2):
-        p = invoke(environment, *audit, "--repo", linked)
+        p = invoke(environment, *audit, "--json")
         assert p.returncode == 1, p.stdout + p.stderr
         receipt = json.loads(p.stdout)["result"]
         assert receipt["accepted"] is True and receipt["verdict"] == "BLOCK"
-        blocked_runs.append(receipt["run"])
-        meta = json.loads((Path(env["AGENT_RUN_HOME"]) / receipt["run"] / "meta.json").read_text())
-        assert meta["repo"] == str(linked) and meta["repo_identity"] == str(repo / ".git")
+
+    # A third audit after two accepted BLOCKs on the same base launches cleanly.
+    env["FAKE_MODE"] = "ok"
+    third = invoke(environment, *audit, "--json")
+    assert third.returncode == 0, third.stdout + third.stderr
+    third_receipt = json.loads(third.stdout)["result"]
+    assert third_receipt["accepted"] is True and third_receipt["verdict"] == "PASS"
+
+    # --override is gone and help/epilog no longer mention the cap or exit 76.
+    rejected = invoke(environment, *audit, "--override", "old flag")
+    assert rejected.returncode == 2 and "--override" in rejected.stderr
+    root_help = invoke(environment, "--help")
+    assert root_help.returncode == 0 and "76" not in root_help.stdout and "audit cap" not in root_help.stdout
+    audit_help = invoke(environment, "audit", "--help")
+    assert audit_help.returncode == 0 and "--override" not in audit_help.stdout
+
+    # Old receipts carrying audit_override still load and display.
+    legacy = root / "20261101T000000-audit-legacy"
+    legacy.mkdir()
+    runner.atomic_json(legacy / "meta.json", {
+        "schema_version": 1, "run": legacy.name, "lane": "audit", "model": "gpt-6.2-sol", "effort": "xhigh",
+        "pool": "codex", "queued_seconds": 0, "sandbox": "read-only", "network": False, "repo": str(repo),
+        "base": candidate, "worktree": None, "host": "test", "started_at": runner.now(), "ended_at": runner.now(),
+        "state": "ok", "exit_code": 0, "tokens": None, "verification": runner.blank_verification(),
+        "audit_override": "legacy override reason",
+    })
+    runner.atomic_json(legacy / "result.json", {
+        "accepted": True, "verdict": "PASS", "release": True, "candidate": candidate,
+        "packet_sha256": "0" * 64, "run": legacy.name, "findings": [], "missing_evidence": [],
+        "summary": "legacy audit ok", "model": "gpt-6.2-sol",
+    })
+    shown = invoke(environment, "show", legacy.name)
+    assert shown.returncode == 0, shown.stdout + shown.stderr
+    assert legacy.name in shown.stdout and "legacy audit ok" in shown.stdout
+    shown_json = invoke(environment, "show", legacy.name, "--json")
+    assert shown_json.returncode == 0, shown_json.stdout + shown_json.stderr
+    assert json.loads(shown_json.stdout)["meta"]["audit_override"] == "legacy override reason"
+    listed = invoke(environment, "list")
+    assert listed.returncode == 0 and legacy.name in listed.stdout
+
+
+def test_audit_prior_audit_valid_appends_reaudit_contract_and_findings(repo, environment):
+    env, packet = environment
+    root = Path(env["AGENT_RUN_HOME"])
+    base = git(repo, "rev-parse", "HEAD").decode().strip()
+    git(repo, "commit", "--allow-empty", "-qm", "candidate 1")
+    cand1 = git(repo, "rev-parse", "HEAD").decode().strip()
+    git(repo, "commit", "--allow-empty", "-qm", "candidate 2")
+    cand2 = git(repo, "rev-parse", "HEAD").decode().strip()
+
+    # Without Prior-Audit, prompt is unchanged and meta has no prior_audit.
+    linked = repo.with_name("linked")
+    git(repo, "worktree", "add", "--detach", str(linked), cand1)
+    packet.write_text(f"Audited-Range: {base}..{cand1}\nThreat-Model: synthetic audit\n")
+    env["FAKE_MODE"] = "audit-block"
+    first = invoke(environment, "audit", "--packet", packet, "--candidate", cand1, "--repo", linked, "--json")
+    assert first.returncode == 1, first.stdout + first.stderr
+    first_payload = json.loads(first.stdout)
+    first_meta, first_result = first_payload["meta"], first_payload["result"]
+    first_run_id = first_meta["run"]
+    assert first_result["accepted"] is True and first_result["verdict"] == "BLOCK"
+    assert "prior_audit" not in first_meta
+    first_prompt = (root / first_run_id / "prompt.md").read_text()
+    assert "Re-audit." not in first_prompt
+
+    # Remove the linked worktree; repo_identity still matches when re-auditing from main repo.
     git(repo, "worktree", "remove", str(linked))
     assert not linked.exists()
 
+    packet.write_text(
+        f"Audited-Range: {base}..{cand2}\n"
+        f"Threat-Model: synthetic audit\n"
+        f"Prior-Audit: {first_run_id}\n"
+        f"Repair diff and dispositions\n"
+    )
     env["FAKE_MODE"] = "ok"
-    p = invoke(environment, *audit, "--repo", repo)
-    assert p.returncode == 76 and "take it to Tucker" in p.stderr
-    assert all(run_id in p.stderr for run_id in blocked_runs)
-    assert Path(env["FAKE_QUOTA_CALLED"]).read_text().splitlines() == ["codex"] * 2
+    second = invoke(environment, "audit", "--packet", packet, "--candidate", cand2, "--repo", repo, "--json")
+    assert second.returncode == 0, second.stdout + second.stderr
+    second_payload = json.loads(second.stdout)
+    second_meta, second_result = second_payload["meta"], second_payload["result"]
+    assert second_result["accepted"] is True and second_result["verdict"] == "PASS"
+    assert second_meta["prior_audit"] == first_run_id
+    second_prompt = (root / second_meta["run"] / "prompt.md").read_text()
+    expected_findings = json.dumps(first_result["findings"], indent=2, allow_nan=False)
+    assert runner.AUDIT_CONTRACT in second_prompt
+    assert runner.REAUDIT_CONTRACT in second_prompt
+    assert expected_findings in second_prompt
+    contract_pos = second_prompt.index(runner.AUDIT_CONTRACT)
+    reaudit_pos = second_prompt.index(runner.REAUDIT_CONTRACT)
+    findings_pos = second_prompt.index(expected_findings)
+    assert contract_pos < reaudit_pos < findings_pos
+
+    # Legacy prior audit without repo_identity falls back to repo path resolution.
+    first_meta_disk = json.loads((root / first_run_id / "meta.json").read_text())
+    del first_meta_disk["repo_identity"]
+    first_meta_disk["repo"] = str(repo)
+    runner.atomic_json(root / first_run_id / "meta.json", first_meta_disk)
+    third = invoke(environment, "audit", "--packet", packet, "--candidate", cand2, "--repo", repo, "--json")
+    assert third.returncode == 0, third.stdout + third.stderr
+    assert json.loads(third.stdout)["meta"]["prior_audit"] == first_run_id
+
+
+@pytest.mark.parametrize("case", [
+    "missing-root", "missing-run", "empty", "bad-id", "non-audit",
+    "pass", "unverified", "unaccepted-block", "other-repo", "other-base", "two-lines",
+])
+def test_audit_prior_audit_refuses_invalid_before_queueing(repo, environment, tmp_path, case):
+    env, packet = environment
+    root = Path(env["AGENT_RUN_HOME"])
+    base = git(repo, "rev-parse", "HEAD").decode().strip()
+    git(repo, "commit", "--allow-empty", "-qm", "candidate")
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+
+    prior_lines = []
+    if case == "missing-root":
+        prior_lines = ["Prior-Audit: 20261201T000000-audit-none"]
+    elif case == "missing-run":
+        root.mkdir(parents=True, exist_ok=True)
+        prior_lines = ["Prior-Audit: 20261201T000000-audit-missing"]
+    elif case == "empty":
+        prior_lines = ["Prior-Audit:   "]
+    elif case == "bad-id":
+        prior_lines = ["Prior-Audit: ../escape"]
+    elif case == "non-audit":
+        p = invoke(environment, "sol", "--repo", repo, "--brief", packet)
+        assert p.returncode == 0, p.stdout + p.stderr
+        _, sol_meta = last_run(environment)
+        prior_lines = [f"Prior-Audit: {sol_meta['run']}"]
+    elif case == "pass":
+        packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
+        assert p.returncode == 0, p.stdout + p.stderr
+        prior_lines = [f"Prior-Audit: {json.loads(p.stdout)['meta']['run']}"]
+    elif case == "unverified":
+        packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+        env["FAKE_MODE"] = "wrong-turn"
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
+        assert p.returncode == 1, p.stdout + p.stderr
+        prior_lines = [f"Prior-Audit: {json.loads(p.stdout)['meta']['run']}"]
+    elif case == "unaccepted-block":
+        run = root / "20261201T000000-audit-unacc"
+        run.mkdir(parents=True)
+        runner.atomic_json(run / "meta.json", {"lane": "audit", "repo": str(repo), "repo_identity": str(repo / ".git")})
+        runner.atomic_json(run / "result.json", {"verdict": "BLOCK", "accepted": False, "findings": []})
+        (run / "packet.md").write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+        prior_lines = [f"Prior-Audit: {run.name}"]
+    elif case == "other-repo":
+        other_repo = tmp_path / "other-repo"
+        subprocess.check_call(["git", "clone", "-q", str(repo), str(other_repo)])
+        packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+        env["FAKE_MODE"] = "audit-block"
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", other_repo, "--json")
+        assert p.returncode == 1, p.stdout + p.stderr
+        prior_lines = [f"Prior-Audit: {json.loads(p.stdout)['meta']['run']}"]
+    elif case == "other-base":
+        packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
+        env["FAKE_MODE"] = "audit-block"
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
+        assert p.returncode == 1, p.stdout + p.stderr
+        prior_lines = [f"Prior-Audit: {json.loads(p.stdout)['meta']['run']}"]
+    elif case == "two-lines":
+        packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+        env["FAKE_MODE"] = "audit-block"
+        p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
+        assert p.returncode == 1, p.stdout + p.stderr
+        prior_id = json.loads(p.stdout)["meta"]["run"]
+        prior_lines = [f"Prior-Audit: {prior_id}", f"Prior-Audit: {prior_id}"]
+
+    env["FAKE_MODE"] = "ok"
+    root_existed = root.exists()
+    runs_before = sorted(p.name for p in root.iterdir() if p.is_dir() and p.name != ".slots") if root_existed else []
+    quota_before = Path(env["FAKE_QUOTA_CALLED"]).read_text() if Path(env["FAKE_QUOTA_CALLED"]).exists() else ""
+    called_before = Path(env["FAKE_CALLED"]).read_bytes() if Path(env["FAKE_CALLED"]).exists() else None
+
+    packet.write_text(
+        f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n" + "\n".join(prior_lines) + "\n"
+    )
+    with contextlib.ExitStack() as locks:
+        if root_existed:  # fill all codex slots to prove refusal happens before queueing
+            for _ in range(3):
+                locks.enter_context(runner.acquire_slot(root, "codex"))
+        refused = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo, "--wait", "0")
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert "Prior-Audit" in refused.stderr
+    if not root_existed:
+        assert not root.exists()
+    else:
+        runs_after = sorted(p.name for p in root.iterdir() if p.is_dir() and p.name != ".slots")
+        assert runs_after == runs_before
+    quota_after = Path(env["FAKE_QUOTA_CALLED"]).read_text() if Path(env["FAKE_QUOTA_CALLED"]).exists() else ""
+    assert quota_after == quota_before
+    called_after = Path(env["FAKE_CALLED"]).read_bytes() if Path(env["FAKE_CALLED"]).exists() else None
+    assert called_after == called_before
+
+
+def test_audit_astra_model_and_help(repo, environment):
+    env, packet = environment
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
+    p = invoke(environment, "audit", "--model", "astra", "--packet", packet, "--candidate", candidate, "--repo", repo, "--json")
+    assert p.returncode == 0, p.stdout + p.stderr
+    payload = json.loads(p.stdout)
+    meta, result = payload["meta"], payload["result"]
+    assert (meta["model"], meta["effort"]) == runner.CODEX_MODELS["astra"] == ("gpt-6.2-astra", "high")
+    assert meta["pool"] == "codex" and meta["sandbox"] == "read-only"
+    assert meta["verification"]["model_ok"] is True
+    assert meta["verification"]["effort_ok"] is True
+    assert meta["verification"]["sandbox_ok"] is True
+    assert result["model"] == "gpt-6.2-astra" and result["accepted"] is True and result["verdict"] == "PASS"
+    args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
+    assert args[args.index("-m") + 1] == "gpt-6.2-astra"
+    assert 'model_reasoning_effort="high"' in args
+    assert args[args.index("-s") + 1] == "read-only"
+
+    help_proc = invoke(environment, "audit", "--help")
+    assert help_proc.returncode == 0
+    normalized = " ".join(help_proc.stdout.split())
+    assert "audit model: sol; astra after a Sol provider safety refusal survives one neutral reword" in normalized
+    bad = invoke(environment, "audit", "--model", "opus", "--packet", packet, "--candidate", candidate, "--repo", repo)
+    assert bad.returncode == 2
 
 
 @pytest.mark.parametrize("base_kind", ["missing", "blob", "descendant"])
@@ -1716,7 +1842,7 @@ def write_records(path, records):
     path.write_text("".join(json.dumps(record) + "\n" for record in records))
 
 
-@pytest.mark.parametrize("bad", ["missing", "empty", "zero", "later-model", "Task", "mcp__x", None])
+@pytest.mark.parametrize("bad", ["missing", "empty", "zero", "later-model", "Bash", "Task", "mcp__x", None])
 def test_claude_transcript_is_authority(tmp_path, monkeypatch, bad):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     run = tmp_path / "run"
@@ -1730,7 +1856,7 @@ def test_claude_transcript_is_authority(tmp_path, monkeypatch, bad):
         {"type": "attachment", "attachment": {"type": "prompt_snapshot", "tools": [{"name": "Read"}]}}]
     if bad == "later-model":
         records.append({"type": "assistant", "message": {"model": "wrong", "content": []}})
-    elif bad in {"Task", "mcp__x"}:
+    elif bad in {"Bash", "Task", "mcp__x"}:
         records[-1]["message"]["content"][0]["name"] = bad
     elif bad == "empty":
         records = []
@@ -1745,8 +1871,8 @@ def test_claude_transcript_is_authority(tmp_path, monkeypatch, bad):
     verification = runner.verify_claude(run, meta, tmp_path)
     assert bool(verification["issues"]) == (bad is not None)
     assert verification["effort_ok"] == (bad not in {"missing", "empty", "zero"})
-    assert verification["sandbox_ok"] == (bad not in {"Task", "mcp__x", "missing", "empty", "zero"})
-    assert verification["tools_ok"] == (bad not in {"Task", "mcp__x", "missing", "empty", "zero"})
+    assert verification["sandbox_ok"] == (bad not in {"Bash", "Task", "mcp__x", "missing", "empty", "zero"})
+    assert verification["tools_ok"] == (bad not in {"Bash", "Task", "mcp__x", "missing", "empty", "zero"})
 
 
 @pytest.mark.parametrize("name,args,bad", [

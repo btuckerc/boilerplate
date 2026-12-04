@@ -46,7 +46,9 @@ The user runs, in their own terminal on any enrolled host:
 It signs in with the 1Password account password (no app, no Touch ID),
 writes the item, signs out, and reads it back through that host's service
 account. SOURCE: omitted = hidden prompt, `@PATH` = file, `env:NAME` =
-environment variable, `-` = stdin. `--replace` updates only the named fields
+environment variable, `-` = stdin; never `FIELD=value` (a username too gets a
+prompt): `op-secret add --scope general glkvm-elsie username password`.
+`--replace` updates only the named fields
 (creates the item if absent). Agents never run `add`; give the user the
 command. Then re-run each consumer's materializer (for example
 `opnsense-api sync`, `omp-env`, `restic-local-password sync`).

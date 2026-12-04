@@ -355,3 +355,72 @@ def test_seat_name_in_a_model_namespace_does_not_match(receipts, capsys):
     create("2026-11-08-demo-sol-r1", model="sol-lab/gpt-6.2-astra", effort="high")
     assert module.main(["add", "2026-11-08-demo", "0", "sol=0/0/0", "--dry-run"]) == 1
     assert "served sol-lab/gpt-6.2-astra:high" in capsys.readouterr().err
+
+
+def test_numbered_seat_reads_exact_receipts_and_writes_exact_row(receipts, capsys):
+    _, create = receipts
+    create("2026-11-22-demo-neon-r1", score=7.0, seconds=25, model="gemini-4-neon-high", effort="high", harness="agy")
+    create("2026-11-22-demo-neon2-r1", score=8.0, seconds=30, model="gemini-4-neon-high", effort="high", harness="agy")
+    create("2026-11-22-demo-neon2-r1-bounce", score=9.0, seconds=15, model="gemini-4-neon-high", effort="high", harness="agy")
+    create("2026-11-22-demo-neon2-r2", score=9.5, seconds=45, model="gemini-4-neon-high", effort="high", harness="agy")
+    assert module.main(["add", "2026-11-22-demo", "50", "neon2=1/2/0"]) == 0
+    out = capsys.readouterr().out
+    assert "| neon2 | gemini-4-neon-high:high | 9.0 · 0m45s · $? | 9.5 · 0m45s · $? | 1m30s · $? |" in out
+    assert rows() == [{
+        "date": "2026-11-22", "slug": "demo", "seat": "neon2", "model": "gemini-4-neon-high:high",
+        "lines": "50", "rounds": "2", "alone": "1", "shared": "2", "declined": "0",
+        "cost_usd": "", "active_s": "90",
+    }]
+    # Duplicate-row check works per exact name: neon is distinct from neon2, but a second neon2 is refused.
+    assert module.main(["add", "2026-11-22-demo", "50", "neon=2/0/1"]) == 0
+    capsys.readouterr()
+    assert [row["seat"] for row in rows()] == ["neon2", "neon"]
+    assert module.main(["add", "2026-11-22-demo", "50", "neon2=0/0/0"]) == 1
+    assert "2026-11-22 demo neon2 already has a row" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("harness", "model", "expected"), [
+    ("codex", "gemini-4-neon-high", "a neon2 seat run must use the agy harness, not codex"),
+    ("agy", "gemini-4-pro-high", "a neon2 seat run served gemini-4-pro-high:high"),
+])
+def test_numbered_seat_validates_base_harness_and_model(receipts, capsys, harness, model, expected):
+    _, create = receipts
+    create("2026-11-22-demo-neon2-r1", harness=harness, model=model, effort="high")
+    assert module.main(["add", "2026-11-22-demo", "10", "neon2=1/0/0"]) == 1
+    assert expected in capsys.readouterr().err
+    assert not module.YIELD.exists()
+
+
+@pytest.mark.parametrize("spec", ["neon0=1/0/0", "neon01=1/0/0", "foo2=1/0/0", "Neon2=1/0/0", "neon-2=1/0/0"])
+def test_invalid_numbered_seats_are_refused(receipts, capsys, spec):
+    _, create = receipts
+    create("2026-11-22-demo-neon2-r1", harness="agy", model="gemini-4-neon-high", effort="high")
+    assert module.main(["add", "2026-11-22-demo", "10", spec]) == 1
+    assert "positive integer" in capsys.readouterr().err
+    assert not module.YIELD.exists()
+
+
+def test_summary_merges_numbered_seats_under_base_seat(receipts, capsys):
+    _, create = receipts
+    create("2026-11-22-demo-neon-r1", harness="agy", model="gemini-4-neon-high", effort="high")
+    create("2026-11-22-demo-neon2-r1", harness="agy", model="gemini-4-neon-high", effort="high")
+    create("2026-11-22-demo-neon3-r1", harness="agy", model="gemini-4-neon-high", effort="high")
+    create("2026-11-22-demo-fable-r1", harness="claude", cost=0.20)
+    create("2026-11-22-demo-fable2-r1", harness="claude", cost=0.30)
+    create("2026-11-22-demo-local-r1", harness="omp", model="lab-a/DaisyRose", effort="medium")
+    create("2026-11-22-demo-local2-r1", harness="omp", model="lab-a/DaisyRose", effort="medium")
+    assert module.main([
+        "add", "2026-11-22-demo", "40",
+        "neon=1/1/1", "neon2=1/2/0", "neon3=2/0/1",
+        "fable=1/0/0", "fable2=0/1/0",
+        "local=1/0/0", "local2=0/1/0",
+    ]) == 0
+    capsys.readouterr()
+    assert module.main(["summary"]) == 0
+    out = capsys.readouterr().out
+    assert "| neon | gemini-4-neon-high | 3 | 4 | 7 | 22 | 0.00 | 3 | - |" in out
+    assert "| fable | claude-fable-5-5 | 2 | 1 | 2 | 0 | 0.50 | 0 | 0.25 |" in out
+    assert "| local | lab-a/DaisyRose | 2 | 1 | 2 | 0 | 0.00 | 2 | - |" in out
+    for numbered in ("neon2", "neon3", "fable2", "local2"):
+        assert f"| {numbered} |" not in out
+    assert [row["seat"] for row in rows()] == ["neon", "neon2", "neon3", "fable", "fable2", "local", "local2"]

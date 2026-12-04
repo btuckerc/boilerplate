@@ -427,7 +427,7 @@ echo apply >>"$HOME/live-apply.log"
         elsewhere.mkdir()
         (elsewhere / "result.json").symlink_to(result)
         self.env["DECENT_ANGL_PUBLISH_RECEIPT"] = str(elsewhere / "result.json")
-        self.assertIn("Sol auditor", self.run_sync("publish", success=False).stderr)
+        self.assertIn("Sol or Astra auditor", self.run_sync("publish", success=False).stderr)
         self.assertEqual(self.remote_head(), self.initial)
 
     def test_receipt_gate_accepts_an_omp_audit_receipt(self):
@@ -436,6 +436,21 @@ echo apply >>"$HOME/live-apply.log"
         revision = self.git("rev-parse", "HEAD").stdout.strip()
         result, _ = self.receipt(revision, model=None, identity={"serving_models": ["openai-codex/gpt-6.1-sol"]})
         self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
+
+    def test_receipt_gate_accepts_an_astra_audit_receipt(self):
+        self.write("home/example", "reviewed\n")
+        self.commit("reviewed")
+        revision = self.git("rev-parse", "HEAD").stdout.strip()
+        result, _ = self.receipt(revision, model="gpt-6.2-astra")
+        self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
+
+    def test_receipt_gate_refuses_a_luna_audit_receipt(self):
+        self.write("home/example", "reviewed\n")
+        self.commit("reviewed")
+        revision = self.git("rev-parse", "HEAD").stdout.strip()
+        self.receipt(revision, model="gpt-6-luna")
+        self.assertIn("Sol or Astra auditor", self.run_sync("publish", success=False).stderr)
+        self.assertEqual(self.remote_head(), self.initial)
 
     def test_receipt_gate_reads_meta_json_for_a_bare_receipt_name(self):
         self.write("home/example", "reviewed\n")
@@ -446,7 +461,7 @@ echo apply >>"$HOME/live-apply.log"
         self.env["DECENT_ANGL_PUBLISH_RECEIPT"] = "result.json"
         result = self.command("bash", str(SCRIPT), "publish", check=False, cwd=self.root)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Sol auditor", result.stderr)
+        self.assertIn("Sol or Astra auditor", result.stderr)
         self.assertEqual(self.remote_head(), self.initial)
 
     def test_receipt_gate_binds_the_outgoing_history(self):

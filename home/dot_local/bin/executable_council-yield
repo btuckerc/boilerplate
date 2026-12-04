@@ -2,12 +2,14 @@
 """Council accounting from agent-run receipts.
 
 add RUN LINES SEAT=ALONE/SHARED/DECLINED ... [NAME ...] [--dry-run]
-    RUN is <YYYY-MM-DD>-<slug>. Counted seats are sol, fable, astra, opus, local or neon;
-    named ask runs <run>-<seat>-rN (and -bounce) supply rounds and scores.
+    RUN is <YYYY-MM-DD>-<slug>. Counted seats are sol, fable, astra, opus, local or neon,
+    optionally followed by a positive integer (e.g. neon2); named ask runs
+    <run>-<seat>-rN (and -bounce) supply rounds and scores.
     Bare NAMEs identify unscored ask runs. Append one yield.tsv row per seat.
 summary [--last N]
-    Per seat on its current model: scored runs, verified findings alone in the
-    last N runs, cost per verified finding and declined share.
+    Per base seat on its current model (aggregating numbered duplicate seats such as
+    neon2 under neon): scored runs, verified findings alone in the last N runs,
+    cost per verified finding and declined share.
 """
 from __future__ import annotations
 
@@ -28,6 +30,8 @@ COUNCIL_DIR = Path.home() / ".local/state/council"
 YIELD = COUNCIL_DIR / "yield.tsv"
 HEADER = ["date", "slug", "seat", "model", "lines", "rounds", "alone", "shared", "declined", "cost_usd", "active_s"]
 SEATS = {"sol", "fable", "astra", "opus", "local", "neon"}
+SEAT_NAME = re.compile(r"^(?P<base>" + "|".join(sorted(SEATS)) + r")(?:[1-9][0-9]*)?$")
+SEAT_ERROR = "counted seat must be sol, fable, astra, opus, local or neon (optionally followed by a positive integer, e.g. neon2)"
 HARNESS = {"sol": "codex", "astra": "codex", "fable": "claude", "opus": "claude", "local": "omp", "neon": "agy"}
 COUNTS = re.compile(r"^(?P<seat>[^=]+)=(?P<alone>\d+)/(?P<shared>\d+)/(?P<declined>\d+)$")
 RUN = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})-(?P<slug>[A-Za-z0-9][A-Za-z0-9_-]*)$")
@@ -111,16 +115,24 @@ def _receipt(path: Path) -> dict:
         raise ReceiptError(f"{path.name}: invalid agent-run receipt: {exc}") from exc
 
 
+def _base_seat(seat: str) -> str | None:
+    match = SEAT_NAME.fullmatch(seat)
+    return match["base"] if match else None
+
+
 def read_seat(home: Path, slug: str, seat: str) -> dict:
+    base = _base_seat(seat)
+    if base is None:
+        raise ReceiptError(f"{seat}: {SEAT_ERROR}")
     pattern = re.compile(r"^\d{8}T\d{6}-ask-" + re.escape(f"{slug}-{seat}") + r"-r(?P<round>\d+)(?P<bounce>-bounce)?$")
     grouped = defaultdict(list)
     for path in sorted(home.iterdir()) if home.is_dir() else []:
         match = pattern.search(path.name)
         if match and path.is_dir():
             receipt = _receipt(path)
-            problem = (f"must use the {HARNESS[seat]} harness, not {receipt['harness']}"
-                       if seat in HARNESS and receipt["harness"] != HARNESS[seat] else
-                       f"served {receipt['model']}" if seat != "local" and seat not in _base_model(receipt["model"]).lower()
+            problem = (f"must use the {HARNESS[base]} harness, not {receipt['harness']}"
+                       if base in HARNESS and receipt["harness"] != HARNESS[base] else
+                       f"served {receipt['model']}" if base != "local" and base not in _base_model(receipt["model"]).lower()
                        else None)
             if problem and receipt["score"] is not None:
                 raise ReceiptError(f"{path.name}: a {seat} seat run {problem}")
@@ -220,8 +232,8 @@ def add(args: argparse.Namespace) -> int:
             if name in named:
                 raise ReceiptError(f"{name}: duplicate entry")
             if match:
-                if name not in SEATS:
-                    raise ReceiptError(f"{name}: counted seat must be sol, fable, astra, opus, local or neon")
+                if _base_seat(name) is None:
+                    raise ReceiptError(f"{name}: {SEAT_ERROR}")
                 counted[name] = match
                 named[name] = read_seat(home, args.run, name)
             else:
@@ -259,7 +271,8 @@ def _base_model(model: str) -> str:
 def summary(args: argparse.Namespace) -> int:
     by_seat = defaultdict(list)
     for row in sorted(_rows(), key=lambda row: row["date"]):
-        by_seat[row["seat"].lower()].append(row)
+        seat = row["seat"].lower()
+        by_seat[_base_seat(seat) or seat].append(row)
     print(f"| seat | model | scored runs | alone, last {args.last} | verified | declined % | cost $ | unknown costs | $ per verified |")
     print("|---|---|---|---|---|---|---|---|---|")
     for seat, rows in sorted(by_seat.items()):

@@ -4,8 +4,9 @@ Tucker's starting point on nous for ideas, new projects and stack questions.
 
 - New project: `new-project <name>` creates `src/<name>` with a bare
   `git/<name>.git` remote named `nous`. Create repos nowhere else.
-- An idea or question with no project yet: a short note in
-  `inbox/YYYY-MM-DD-slug.md`.
+- An idea or question with no project yet, or a shortlist or recommendation
+  Tucker will want later: a short note in `inbox/YYYY-MM-DD-slug.md`, named in
+  the reply.
 - Give a project an `AGENTS.md` only for practices an agent cannot infer from
   the code (commands, non-standard conventions), in a few lines. No overviews.
 - Repos under `src/` are canonical; the MacBook `~/src` copies are frozen

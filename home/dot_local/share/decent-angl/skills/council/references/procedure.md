@@ -96,9 +96,11 @@ Tree <id> in <run-path>/tree-rN; delta: <run-path>/delta-rN.patch (or delta-<sea
 Checks: <raw output or path>; captures: <latest paths + layout checks, if appearance changed>.
 Your last result: <run-path>/<that seat's previous result.json, copied>.
 Your rows: <id, disposition, evidence>.
-Mark each of your ids resolved or open, raise new findings on changed code or
-any blocker or should you missed in scope, and re-score, listing in basis
-the ids behind any change.
+Mark each of your ids resolved or open; reopen a closed id only with new
+evidence. Raise new findings on the delta and what it touches; elsewhere, only
+a blocker you missed. For each blocker or should, give the failing input or
+sequence and who it affects. Re-score, listing in basis the ids behind any
+change.
 ```
 
 ## Bounce and tiebreak

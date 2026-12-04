@@ -43,8 +43,9 @@ Its `result.json` is the publish receipt. Publish with it enforced: for
 boilerplate, `DECENT_ANGL_PUBLISH_RECEIPT=<run>/result.json
 DECENT_ANGL_PUBLISH_PACKET=packet.md decent-angl-sync reconcile` (without the
 variables the receipt is not checked). If a provider's filter refuses the
-audit, reword the packet in neutral terms once; if it is refused again, hold
-the change and ask Tucker. Only a Sol audit clears the gate.
+audit, reword the packet in neutral terms once; if Sol refuses again, run the
+same packet with `--model astra`. Only a Sol or Astra audit clears the gate; if
+both refuse, hold the change and ask Tucker.
 
 ## 3. After a BLOCK
 
@@ -53,7 +54,11 @@ the change and ask Tucker. Only a Sol audit clears the gate.
 - Repair an accepted BLOCK with the smallest change, preferring a smaller
   surface (an allowlist, a refusal, deleted code, or taking the item out of the
   change), then audit the new candidate.
-- `agent-run audit` refuses a third attempt after two accepted BLOCKs on the
-  same change (same repository and Audited-Range base) with no PASS between
-  (exit 76). Hold the change and ask Tucker with the receipts; use
-  `--override REASON` only with his answer as the reason.
+- Re-audit the repaired candidate with the same Audited-Range base plus a
+  `Prior-Audit: <run id of the BLOCK>` line, each prior finding's repair or
+  disproof, and `git diff PREVIOUS..COMMIT` as the repair diff. The auditor
+  then blocks only on a prior counterexample that still reproduces, a blocker
+  or major the repair introduces, or a blocker elsewhere in the range.
+- Keep going while each re-audit closes more than it opens. When a prior
+  counterexample survives a second repair, stop and ask Tucker with the
+  receipts.

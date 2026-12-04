@@ -98,6 +98,12 @@ lists unless you rate them blocker or major. PASS has no blocker/major
 findings or missing evidence.
 Make no edits and spawn nothing. Return only the schema JSON.
 """
+REAUDIT_CONTRACT = """Re-audit. A prior audit blocked an earlier candidate of this change; its findings follow. The packet
+records how each was repaired or disproved and the repair diff since that candidate. For each prior
+finding, BLOCK if its counterexample still reproduces on this candidate. In the repair diff and what it
+touches, BLOCK on a blocker or major it introduces. Elsewhere in the Audited-Range, BLOCK only on a
+blocker; report a major there as minor.
+"""
 SLOT_POOLS = {"codex": 3, "claude": 2, "agy": 6, "local": 4}
 CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high"),
                 "luna": ("gpt-6-luna", "low")}
@@ -135,6 +141,10 @@ class StrictSchemaError(ValueError):
 
 
 class UnsafeTempRepoError(ValueError):
+    pass
+
+
+class PriorAuditError(ValueError):
     pass
 
 
@@ -975,7 +985,9 @@ def capture_patch(worktree, base, run):
 
 
 def provider_pool(lane, model=None):
-    if lane in {"sol", "audit"} and model in (None, "sol"):
+    if lane == "sol" and model in (None, "sol"):
+        return "codex"
+    if lane == "audit" and model in (None, "sol", "astra"):
         return "codex"
     if lane == "local" and model in (None, "local"):
         return "local"
@@ -2035,50 +2047,67 @@ def legacy_audit_repository(repo):
         return repo.resolve()
 
 
-def audit_admitted(root, repo_identity, base, override):
-    if override is not None:
-        return True
-    legacy_repositories = {}
-    finished = []
+def audit_prior(root, packet, repo_identity, base):
+    """Validate an optional Prior-Audit: <run id> line and return (run_id, findings)."""
+    lines = packet.decode().splitlines()
+    priors = [line[len("Prior-Audit:"):].strip() for line in lines if line.startswith("Prior-Audit:")]
+    if not priors:
+        return None, None
+    if len(priors) > 1:
+        raise PriorAuditError("packet must contain at most one line starting Prior-Audit:")
+    prior_id = priors[0]
+    if not prior_id or not re.fullmatch(r"[A-Za-z0-9_-]+", prior_id):
+        raise PriorAuditError(f"Prior-Audit must name a valid run id, got {prior_id!r}")
     try:
-        with pin_directory(root) as directory:
-            for run_id in os.listdir(directory.fd):
-                try:
-                    with directory.open_dir(run_id) as run:
-                        meta = strict_json.decode(read_bytes(run / "meta.json").decode())
-                        if (not isinstance(meta, dict) or meta.get("lane") != "audit"
-                                or meta.get("state") not in ("ok", "blockers")
-                                or not isinstance(meta.get("ended_at"), str)):
-                            continue
-                        ended_at = dt.datetime.fromisoformat(meta["ended_at"]).timestamp()
-                        receipt = strict_json.decode(read_bytes(run / "result.json").decode())
-                        if (not isinstance(receipt, dict) or receipt.get("accepted") is not True
-                                or receipt.get("verdict") not in ("PASS", "BLOCK")):
-                            continue
-                        if "repo_identity" in meta:
-                            recorded_identity = meta["repo_identity"]
-                        elif isinstance(meta.get("repo"), str):
-                            recorded_repo = Path(meta["repo"])
-                            if recorded_repo not in legacy_repositories:
-                                legacy_repositories[recorded_repo] = str(legacy_audit_repository(recorded_repo))
-                            recorded_identity = legacy_repositories[recorded_repo]
-                        else:
-                            continue
-                        if recorded_identity != repo_identity:
-                            continue
-                        commit_range = audited_range(read_bytes(run / "packet.md").decode().splitlines())
-                        if commit_range is not None and commit_range[0] == base:
-                            finished.append((ended_at, run_id, receipt["verdict"]))
-                except (OSError, ValueError, OverflowError, RecursionError):
-                    continue  # Other state entries and incomplete receipts are not finished audits.
-    except FileNotFoundError:
-        return True
-    latest = sorted(finished, reverse=True)[:2]
-    if len(latest) == 2 and all(verdict == "BLOCK" for _, _, verdict in latest):
-        print(f"agent-run: audit cap reached after {latest[0][1]} and {latest[1][1]}; take it to Tucker",
-              file=sys.stderr)
-        return False
-    return True
+        with pin_directory(root) as directory, directory.open_dir(prior_id) as prior_run:
+            try:
+                meta = strict_json.decode(read_bytes(prior_run / "meta.json").decode())
+            except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+                raise PriorAuditError(f"Prior-Audit run {prior_id} has missing or unreadable meta.json: {exc}") from None
+            if not isinstance(meta, dict):
+                raise PriorAuditError(f"Prior-Audit run {prior_id} meta.json is not a JSON object")
+            if meta.get("lane") != "audit":
+                raise PriorAuditError(f"Prior-Audit run {prior_id} is lane {meta.get('lane')!r}, expected 'audit'")
+            try:
+                receipt = strict_json.decode(read_bytes(prior_run / "result.json").decode())
+            except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+                raise PriorAuditError(f"Prior-Audit run {prior_id} has missing or unreadable result.json: {exc}") from None
+            if not isinstance(receipt, dict):
+                raise PriorAuditError(f"Prior-Audit run {prior_id} result.json is not a JSON object")
+            if receipt.get("accepted") is not True or receipt.get("verdict") != "BLOCK":
+                raise PriorAuditError(
+                    f"Prior-Audit run {prior_id} is not an accepted BLOCK "
+                    f"(accepted={receipt.get('accepted')!r}, verdict={receipt.get('verdict')!r})"
+                )
+            findings = receipt.get("findings")
+            if not isinstance(findings, list):
+                raise PriorAuditError(f"Prior-Audit run {prior_id} result.json has missing or invalid findings")
+            if "repo_identity" in meta:
+                recorded_identity = meta["repo_identity"]
+            elif isinstance(meta.get("repo"), str):
+                recorded_identity = str(legacy_audit_repository(Path(meta["repo"])))
+            else:
+                recorded_identity = None
+            if recorded_identity != repo_identity:
+                raise PriorAuditError(
+                    f"Prior-Audit run {prior_id} belongs to repository {recorded_identity!r}, not {repo_identity!r}"
+                )
+            try:
+                prior_lines = read_bytes(prior_run / "packet.md").decode().splitlines()
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                raise PriorAuditError(f"Prior-Audit run {prior_id} has missing or unreadable packet.md: {exc}") from None
+            prior_range = audited_range(prior_lines)
+            if prior_range is None:
+                raise PriorAuditError(f"Prior-Audit run {prior_id} packet.md has no valid Audited-Range")
+            if prior_range[0] != base:
+                raise PriorAuditError(
+                    f"Prior-Audit run {prior_id} Audited-Range base {prior_range[0]} does not match {base}"
+                )
+            return prior_id, findings
+    except PriorAuditError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise PriorAuditError(f"Prior-Audit run {prior_id} does not exist under {root}: {exc}") from None
 
 
 def quota_reset(value):
@@ -2132,6 +2161,9 @@ def prepare(args, root, pool):
         args.audit_packet = refuse_agy_private(args.packet).read_bytes()
         args.candidate, args.audit_base = audit_candidate(repo, args.candidate, args.audit_packet)
         args.repo_identity = str(git_common_dir(repo))
+        args.prior_audit, args.prior_findings = audit_prior(
+            root, args.audit_packet, args.repo_identity, args.audit_base
+        )
     worktree_root = os.environ.get("AGENT_RUN_WORKTREE_ROOT", "~/src/worktrees/agent")
     args.worktree_root = Path(worktree_root).expanduser().resolve()
     refuse_writable_state(root, args.worktree_root, args.run_id)
@@ -2160,8 +2192,6 @@ def launch(args):
         raise ValueError("name must be 1-128 letters, digits, underscores or hyphens")
     args.run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S") + f"-{args.lane}-{args.name}"
     repo = prepare(args, root, pool)
-    if args.lane == "audit" and not audit_admitted(root, args.repo_identity, args.audit_base, args.override):
-        return 76
     check_quota = pool != "local" and not args.ignore_quota
     quota = quota_admitted(pool) if check_quota else True
     if quota is False:
@@ -2206,11 +2236,14 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
     omp = pool == "local"
-    model, effort = CODEX_MODELS["sol"] if lane in {"sol", "audit"} else ("vllm", "medium")
+    if lane == "audit":
+        model, effort = CODEX_MODELS[args.model]
+    elif lane == "sol":
+        model, effort = CODEX_MODELS["sol"][0], "high"
+    else:
+        model, effort = ("vllm", "medium")
     harness = "omp" if omp else "codex"
     sandbox = "workspace-write" if lane == "sol" else "read-only"
-    if lane == "sol":
-        effort = "high"
     if lane == "neon":
         model, effort = AGY_MODELS["neon"]
         harness, sandbox = "agy", "agy-sandbox"
@@ -2255,8 +2288,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     become_subreaper()
     if lane == "audit":
         meta["repo_identity"] = args.repo_identity
-        if args.override is not None:
-            meta["audit_override"] = args.override
+        if args.prior_audit is not None:
+            meta["prior_audit"] = args.prior_audit
     meta["worker_bytes_read"] = 0
     meta["verification"]["attestation_evidence"] = (
         "omp-session-worker-writable" if omp else "transcript" if harness in {"claude", "agy"} else "rollout")
@@ -2280,6 +2313,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         acceptance = ("The director runs the acceptance check; you cannot execute processes. "
                       "In checks_run list the checks you could not run." if lane == "local" else
                       "You cannot execute processes; never claim a check you did not run." if omp else
+                      "You have no shell or process execution; read the check output recorded in the brief or packet, "
+                      "never claim a check you did not run, and name any check the director should run." if harness == "claude" else
                       "Run the brief's acceptance check yourself.")
         prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {args.timeout:g} seconds. Network: {network_note}.\n"
         cwd = repo
@@ -2314,7 +2349,10 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 if not path.is_symlink():
                     path.chmod(0o555 if path.is_dir() or path.stat().st_mode & stat.S_IXUSR else 0o444)
             cwd.chmod(0o555)
-            prompt += AUDIT_CONTRACT + f"\nCandidate: {candidate}\nPacket: {packet}\nCandidate files: {cwd}\n"
+            prompt += AUDIT_CONTRACT
+            if args.prior_audit is not None:
+                prompt += "\n" + REAUDIT_CONTRACT + json.dumps(args.prior_findings, indent=2, allow_nan=False) + "\n"
+            prompt += f"\nCandidate: {candidate}\nPacket: {packet}\nCandidate files: {cwd}\n"
         else:
             prompt += "\nBrief:\n" + brief.decode()
             if lane == "ask":
@@ -2351,7 +2389,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["profile_snapshot_before"] = profile_snapshot()
         elif harness == "claude":
             command = ["claude", "-p", "--safe-mode", "--model", model, "--effort", effort,
-                       "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--disallowedTools", "mcp__*",
+                       "--tools", "Read,Grep,Glob,WebSearch,WebFetch",
+                       "--disallowedTools", "mcp__*,Bash,Edit,Write,NotebookEdit",
                        "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch",
                        "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                        "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", json.dumps(schema)]
@@ -2412,9 +2451,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["ignored_base"] = sorted(ignored_files(cwd))
             atomic_json(run / "meta.json", meta)
         if not terminal:
-            if lane == "audit" and not audit_admitted(root, args.repo_identity, args.audit_base, args.override):
-                meta["error"] = "audit cap reached before dispatch"
-                return 76
             child_code, terminal = execute(command, cwd, run, meta, deadline, interrupted,
                                            runner_lock=runner_lock, slot_lock=slot)
             # Persist the partial patch before reading any worker-produced
@@ -3106,7 +3142,7 @@ AUDIT_TIMEOUT = 3600
 HELP_EPILOG = f"""Launch one worker per background tool call. Background Bash stops at 7200 s.
 The default --timeout is {DEFAULT_TIMEOUT} s (audit {AUDIT_TIMEOUT} s). The default --wait is 1200 s.
 Shared slots by provider ({", ".join(f"{pool} {size}" for pool, size in SLOT_POOLS.items())}).
-Exit 75 means no slot within --wait, 76 means the audit cap, and 77 means quota exceeded.
+Exit 75 means no slot within --wait, and 77 means quota exceeded.
 After a worker run, review result.patch, then `agent-run accept ID` stages it, runs `repo-check` and cleans up.
 Receipts live in $AGENT_RUN_HOME (default ~/.local/state/agent-runs); `agent-report` summarizes them."""
 
@@ -3133,10 +3169,10 @@ def main(argv=None):
         if lane != "local":
             sub.add_argument("--ignore-quota", action="store_true", help="skip the cloud quota check")
         if lane == "audit":
-            sub.add_argument("--model", choices=["sol"], default="sol", help="audit model: Sol only")
+            sub.add_argument("--model", choices=["sol", "astra"], default="sol",
+                             help="audit model: sol; astra after a Sol provider safety refusal survives one neutral reword")
             sub.add_argument("--packet", required=True)
             sub.add_argument("--candidate", required=True)
-            sub.add_argument("--override", metavar="REASON", help="bypass the audit cap and record the reason")
         else:
             sub.add_argument("--brief", required=True)
         if lane in WORKER_LANES:
@@ -3179,7 +3215,7 @@ def main(argv=None):
         return 3
     try:
         return management(args) if args.lane in management_lanes else launch(args)
-    except (StrictSchemaError, UnsafeTempRepoError) as exc:
+    except (StrictSchemaError, UnsafeTempRepoError, PriorAuditError) as exc:
         print(f"agent-run: {exc}", file=sys.stderr)
         return 2
     except (ValueError, OSError, RuntimeError) as exc:

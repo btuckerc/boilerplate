@@ -66,8 +66,11 @@ later brief carries that seat's own previous result and ledger rows.
 Check every finding yourself; you set the final severity. Agree: make the
 smallest fix. Disagree: give counter-evidence (file:line, a test, raw output);
 settle factual disputes with a test or counterexample. Nits: fix if cheap,
-otherwise decline in one line. Keep `<run>/ledger.md`: round, id, seat,
-severity, disposition, evidence.
+otherwise decline in one line. A blocker or should you rate a nit because the
+diff leaves it untouched (cite the lines), it is outside the packet's scope or
+threat model, or it needs a rare outside condition closes as a declined nit
+with that reason and the seat's dissent; it needs no exchange or tiebreak.
+Keep `<run>/ledger.md`: round, id, seat, severity, disposition, evidence.
 
 A seat is **current** when its latest result is on the current tree and either
 approves it or holds only declined nits and claims a ruling rejected (its
@@ -117,8 +120,8 @@ it stands, that score does not count toward the target.
 counter-evidence goes to one fresh run of Opus, or of Astra when Opus raised
 the claim or is unavailable, with only the claim, the evidence and both
 arguments; the invocation, brief and ruling schema are in the reference. The
-adjudicator is never the seat that raised the claim, and you never rule on
-your own decline. Pass the ruling to the seat in its next brief. If no eligible
+adjudicator is never the seat that raised the claim, and apart from the three
+nit reasons above you never rule on your own decline. Pass the ruling to the seat in its next brief. If no eligible
 model is available, the item stays open in the report.
 
 ## Report

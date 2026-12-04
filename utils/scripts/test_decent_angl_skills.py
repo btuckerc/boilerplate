@@ -431,7 +431,9 @@ def test_every_skill_frontmatter_parses_as_yaml():
         if yaml is not None:
             data = yaml.safe_load(frontmatter)
             assert isinstance(data.get("description"), str) and data["description"], skill
+        # Without PyYAML, require a safe plain scalar: what every description here uses.
         description = re.search(r"^description: (.*)$", frontmatter, re.M).group(1)
-        if not description.startswith(("'", '"')):
-            assert ": " not in description and " #" not in description, skill
-            assert description[0] not in "-?:,[]{}#&*!|>%@`", skill
+        assert ": " not in description and " #" not in description, skill
+        assert description[0] not in "-?:,[]{}#&*!|>%@`'\"", skill
+        assert description.lower() not in {"true", "false", "yes", "no", "on", "off", "null", "~"}, skill
+        assert not re.fullmatch(r"[-+]?[0-9.]+", description), skill

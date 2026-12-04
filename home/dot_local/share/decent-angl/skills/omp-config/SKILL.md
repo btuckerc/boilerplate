@@ -47,10 +47,10 @@ description: Change the shared OMP baseline - upgrades, omp-baseline, provider/m
   Escalation is scoped child delegation, not a parent-model switch. When to
   escalate, consult or audit is the RULES.md policy; this section covers only
   the mechanics.
-- The director's consult follows RULES.md (`architect` at xhigh, or `astra`) (the "Sol xhigh council"
+- The director's consult follows RULES.md: `architect` at xhigh (the "Sol xhigh council"
   in records from 2026-10-14 on; "Sol high council" now triggers a one-seat
-  `council`). The release `auditor` (read-only, strict
-  verdict schema) is the same model and effort: both use `@plan:xhigh`, because the
+  `council`), or `astra`. The release `auditor` (read-only, strict
+  verdict schema) is the same model and effort as `architect`: both use `@plan:xhigh`, because the
   `plan` role's `:high` suffix beats a frontmatter `thinkingLevel`. Run release
   audits through `/review` or `omp-audit NAME PACKET CANDIDATE`, never a plain
   `task` call: an ordinary child inherits MCP servers and the xd:// write

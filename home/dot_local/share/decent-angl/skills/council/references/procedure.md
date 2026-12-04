@@ -12,7 +12,7 @@ exists, pick another slug.
   ```sh
   # The index lives in the run folder, never the user's; a failed step leaves tree empty.
   tree=$(GIT_INDEX_FILE=<run-path>/index-rN sh -c 'git read-tree HEAD && git add -- "$@" && git write-tree' sh <paths>) \
-    || { echo "tree build failed: do not export" >&2; tree=; }
+    || { echo "tree build failed: do not export" >&2; tree=; false; }
   ```
 
 - Export per round, from the repository root (a subdirectory archives only its subtree):
@@ -115,7 +115,7 @@ Tiebreak: write `<run-path>/tiebreak-K.md` with only the claim, the evidence
 ```
 
 ```
-agent-run ask --model opus --name <run>-tiebreak-K --repo <run-path>/tree-rN \
+agent-run ask --model <opus, or astra when Opus raised the claim or is unavailable> --name <run>-tiebreak-K --repo <run-path>/tree-rN \
   --add-dir <run-path> --schema <run-path>/schema-ruling.json --brief <run-path>/tiebreak-K.md --timeout 1800
 ```
 

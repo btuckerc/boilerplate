@@ -53,10 +53,9 @@ escalation, because it spreads load.
    level for every number; vendor tables mix efforts.
 4. **Quota fit.** Run `agent-quota`. A lane that exhausts its pool before the
    weekly reset loses to a slightly weaker model on a pool with headroom.
-5. **Smoke.** Confirm the exact served model first: `codex exec -m CANDIDATE`
-   (rollout `turn_context.model`), `claude -p --model CANDIDATE
-   --output-format json` (`modelUsage`), or for an OMP role
-   `omp -p --mode json --no-session --model CANDIDATE "Reply OK"`. Then test
+5. **Smoke.** For an `agent-run` lane, the scratch receipt below confirms the
+   exact served model (never start `codex` or `claude -p` yourself); for an OMP
+   role, `omp -p --mode json --no-session --model CANDIDATE "Reply OK"`. Test
    the named lane itself at its intended effort: for an `agent-run` lane, a
    scratch copy of `agent-run` with only that model-map entry changed (run it
    with `AGENT_RUN_HOME` set to a scratch directory); for an OMP role, a scratch
@@ -86,7 +85,10 @@ escalation, because it spreads load.
    seat) and do not count toward the current model's runs.
 6. **Decide.** Write a one-line verdict per lane (adopt / trial / reject) with
    the deciding number. Then adopt: an `agent-run` lane is its model map
-   (`CODEX_MODELS`, `AGY_MODELS` and the Claude ids in `executable_agent-run`) plus the
+   (`CODEX_MODELS`, `AGY_MODELS` and the Claude ids in `executable_agent-run`; one
+   entry can serve several lanes, e.g. `sol` serves the implementation
+   fallback, consults and the release audit, so pass the admission check of
+   every lane an entry serves before changing it, or add a separate entry) plus the
    lane text in `director-rules.md` (rendered to `~/.claude/CLAUDE.md` and
    `~/.gemini/GEMINI.md`) and the council seat table; confirm with
    one `agent-run ask` whose receipt shows no verification issue. The Local

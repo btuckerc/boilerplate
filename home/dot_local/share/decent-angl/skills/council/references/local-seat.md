@@ -1,11 +1,10 @@
 # Local seat: trial and measurements
 
-Local (whatever nous serves through the local OMP profile) sits on trial. After
-five scored councils on the current local model, put its `council-yield
-summary` row (verified findings it alone found, declined rate) to Tucker for
-keep or drop, with the councils that skipped it and why (`agent-run list`
-shows each `-local-` run's state). A new local model reruns the admission pair
-and restarts the trial.
+Local (whatever nous serves through the local OMP profile) left the default
+seats on 2026-12-04 after its trial: 0.1 verified unique findings per run, 44%
+declined, 15 active minutes (14 scored runs, `council-yield summary`). It sits
+only when named or under `AGENT_LOCAL_ONLY`. A new local model reruns the
+admission pair and may be proposed for re-admission through `model-eval`.
 
 Measured 2026-11-30 (`~/.local/state/council/measure-2026-11-30/numbers.md`):
 

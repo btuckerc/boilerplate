@@ -1,6 +1,6 @@
 ---
 name: local-workers
-description: OMP only: route checkable coding, research or log work to Luna or nous workers.
+description: OMP and native Codex directors only. Route checkable coding, research or log work to Luna or nous workers with a fresh brief.
 ---
 
 # Local workers

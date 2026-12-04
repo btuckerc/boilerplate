@@ -1,6 +1,6 @@
 ---
 name: chandelier-print
-description: Tucker's chandelier frame print kit in Bambu Studio: progress, missing or broken pieces, reprints, next plate, reset. Not other prints, nor "next" in unrelated repos.
+description: Tucker's chandelier frame print kit in Bambu Studio - progress, bed cleared, missing or broken pieces, reprints, next plate, reset. Not other prints, nor "next" in unrelated repos.
 argument-hint: "[next | status | reset | natural-language update]"
 ---
 

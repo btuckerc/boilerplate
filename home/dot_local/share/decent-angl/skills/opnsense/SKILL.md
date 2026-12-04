@@ -1,6 +1,6 @@
 ---
 name: opnsense
-description: Home network sites (clt, elsie): OPNsense routers, Wi-Fi APs, switch, firewall, DHCP, DNS, firmware, router Tailscale, LAN traffic. Not workstation networking.
+description: Home network sites (clt, elsie) - OPNsense routers, Wi-Fi APs, switch, firewall, DHCP, DNS, firmware, router Tailscale, LAN traffic. Not workstation networking.
 ---
 
 # OPNsense

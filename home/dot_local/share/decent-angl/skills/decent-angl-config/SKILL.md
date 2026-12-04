@@ -1,6 +1,6 @@
 ---
 name: decent-angl-config
-description: Any change to the shared config in ~/src/boilerplate (agent rules, skills, dotfiles): worktree, land, reconcile and sync status across hosts. Not application repos.
+description: The land and sync workflow for any change to the shared config in ~/src/boilerplate (worktree, land, reconcile, status across hosts). Skill validation is shared-skills; OMP and Codex baselines are omp-config and codex-config. Not application repos.
 ---
 
 # Decent Angl config

@@ -1,6 +1,6 @@
 ---
 name: omp-config
-description: Change the shared OMP baseline: upgrades, omp-baseline, provider/model defaults, auth-broker login. Explicit requests only.
+description: Change the shared OMP baseline - upgrades, omp-baseline, provider/model defaults, auth-broker login. Explicit requests only.
 ---
 
 # OMP config

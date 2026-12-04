@@ -1,6 +1,6 @@
 ---
 name: tucker-voice
-description: /tucker-voice or $tucker-voice, or when Tucker asks for his voice: draft or revise prose in his conversational style.
+description: Explicit /tucker-voice or $tucker-voice, or when Tucker asks for his voice. Draft or revise prose in his conversational style.
 argument-hint: "[draft or subject, audience, and format]"
 disable-model-invocation: true
 ---

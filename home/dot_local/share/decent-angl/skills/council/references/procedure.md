@@ -10,15 +10,17 @@ exists, pick another slug.
   without touching the user's index:
 
   ```sh
-  tmp=$(mktemp -d); export GIT_INDEX_FILE="$tmp/index"
-  git read-tree HEAD && git add <paths> && tree=$(git write-tree)
-  unset GIT_INDEX_FILE; rm -rf "$tmp"
+  tree=; tmp=$(mktemp -d)
+  GIT_INDEX_FILE="$tmp/index" sh -c 'git read-tree HEAD && git add -- "$@" && git write-tree' sh <paths> > "$tmp/tree" \
+    && tree=$(cat "$tmp/tree"); rm -rf "$tmp"
+  [ -n "$tree" ] || echo "tree build failed: do not export" >&2
   ```
 
 - Export per round: `mkdir <run-path>/tree-rN && git archive <tree> | tar -x -C <run-path>/tree-rN`.
-- Round 1: `git diff <base> <tree> > diff-r1.patch`. Later rounds:
-  `git diff <previous tree> <tree> > delta-rN.patch`; a seat returning from
-  sitting out gets `git diff <tree it last reviewed> <tree>`.
+- Round 1: `git diff <base> <tree> > <run-path>/diff-r1.patch`. Later rounds:
+  `git diff <previous tree> <tree> > <run-path>/delta-rN.patch`; a seat whose
+  last reviewed tree is older gets its own
+  `git diff <tree it last reviewed> <tree> > <run-path>/delta-<seat>-rN.patch`.
 - Captures (visual work): render from the frozen tree into
   `<run-path>/captures-rN/<tree7>-<viewport>-<state>.png` (never burn labels
   onto the image) and list paths, tree id, viewport and state in `packet.md`
@@ -29,7 +31,7 @@ exists, pick another slug.
 ## Launch
 
 One background shell call per seat (in Claude Code: Bash with
-`run_in_background` and `timeout` >= 3600000):
+`run_in_background` and `timeout` of at least 3060000 ms):
 
 ```
 agent-run ask --model <seat> --name <run>-<seat>-rN --repo <run-path>/tree-rN \
@@ -53,7 +55,7 @@ concrete findings beats no answer.`
 
 Round-0 brief: the packet path, the seat's emphasis, and "Answer with your
 best approach, strongest objection, and what (if anything) to simplify or cut
-while keeping requested capabilities (\"none\" if nothing)."
+while keeping requested capabilities ("none" if nothing)."
 
 `schema.json`:
 
@@ -90,7 +92,7 @@ scale, or send other seats' findings or any target):
 ```
 Council seat, round N. Review only. Packet: <run-path>/packet.md.
 Emphasis: <emphasis>. Still cover correctness, scope and user outcome.
-Tree <id> in <run-path>/tree-rN; delta: <run-path>/delta-rN.patch.
+Tree <id> in <run-path>/tree-rN; delta: <run-path>/delta-rN.patch (or delta-<seat>-rN.patch).
 Checks: <raw output or path>; captures: <latest paths + layout checks, if appearance changed>.
 Your last result: <run-path>/<that seat's previous result.json, copied>.
 Your rows: <id, disposition, evidence>.
@@ -98,6 +100,27 @@ Mark each of your ids resolved or open, raise new findings on changed code or
 any blocker or should you missed in scope, and re-score, listing in basis
 the ids behind any change.
 ```
+
+## Bounce and tiebreak
+
+Bounce (targeted councils only): rerun the seat as `<run>-<seat>-rN-bounce`
+with its result, the mismatch in one line, and the same schema.
+
+Tiebreak: write `<run-path>/tiebreak-K.md` with only the claim, the evidence
+(file:line, test output) and both arguments, and
+`<run-path>/schema-ruling.json`:
+
+```json
+{"type":"object","additionalProperties":false,"required":["ruling","reason"],"properties":{"ruling":{"type":"string","enum":["upheld","rejected"]},"reason":{"type":"string"}}}
+```
+
+```
+agent-run ask --model opus --name <run>-tiebreak-K --repo <run-path>/tree-rN \
+  --add-dir <run-path> --schema <run-path>/schema-ruling.json --brief <run-path>/tiebreak-K.md --timeout 1800
+```
+
+Record the ruling in `ledger.md` against the item and pass it to the seat in
+its next brief.
 
 ## Yield
 

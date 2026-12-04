@@ -1,6 +1,6 @@
 ---
 name: draft
-description: /draft or $draft only: turn a request into an executable handoff with a model, effort and worker recommendation, without implementing it.
+description: Explicit /draft or $draft only. Turn a request into an executable handoff with a model, effort and worker recommendation, without implementing it.
 argument-hint: "[request or draft to develop]"
 disable-model-invocation: true
 ---

@@ -15,5 +15,5 @@ Tucker's starting point on nous for ideas, new projects and stack questions.
   `src/boilerplate` itself.
 - `sudo -n` works for anything on nous (passwordless); don't hand root steps to
   Tucker.
-- Zero-cloud work starts in `omp-local`. Mac GUI work: the `mac` MCP
-  (Peekaboo).
+- Zero-cloud work starts in `omp-local`. Mac GUI work from nous: the `mac`
+  MCP (Peekaboo). New models: invoke the `model-eval` skill.

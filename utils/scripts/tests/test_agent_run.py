@@ -1790,7 +1790,7 @@ def test_nonstrict_schema_rejected_before_run(environment):
 def test_council_schemas_are_strict():
     text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
     schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', text)]
-    assert len(schemas) == 2
+    assert len(schemas) == 3  # round 0, scored rounds, tiebreak ruling
     for schema in schemas:
         runner.strict_schema(schema)
 

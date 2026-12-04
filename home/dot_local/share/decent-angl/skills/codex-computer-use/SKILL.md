@@ -1,6 +1,6 @@
 ---
 name: codex-computer-use
-description: macOS only: operate desktop apps through Codex Computer Use (`codex-cu`) for any host UI task.
+description: macOS only. Operate desktop apps on this Mac through Codex Computer Use (`codex-cu`) for multi-step app flows.
 ---
 
 # Codex Computer Use

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """decent-angl-skills treats failed output-producing probes as errors."""
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -415,3 +416,14 @@ exec "$REAL_READLINK" "$@"''')
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_every_skill_frontmatter_parses_as_yaml():
+    yaml = __import__("pytest").importorskip("yaml")
+    root = Path(__file__).resolve().parents[2] / "home/dot_local/share/decent-angl/skills"
+    for skill in sorted(root.glob("*/SKILL.md*")):
+        frontmatter = skill.read_text().split("---")[1]
+        if "{{" in frontmatter:  # chezmoi templates render first
+            frontmatter = re.sub(r"\{\{.*?\}\}", "", frontmatter)
+        data = yaml.safe_load(frontmatter)
+        assert isinstance(data.get("description"), str) and data["description"], skill

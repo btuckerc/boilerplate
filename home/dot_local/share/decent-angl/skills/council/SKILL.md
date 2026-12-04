@@ -28,15 +28,16 @@ If the user did not say "council", stop: your own consult is one
 | Local | `local` | Fact-check: compare what the change says with what its code does |
 
 - `council` seats Astra, Sol, Neon and Opus, plus Fable when the work is
-  visual or interactive (the packet has captures). `full council` seats all
+  visual or interactive (UI design, or a packet with captures). `full council` seats all
   five cloud seats. "Sol high council" seats Sol alone; named seats replace
   the set. Local sits only when named or under `AGENT_LOCAL_ONLY` (then it is
   the only seat); see [references/local-seat.md](references/local-seat.md).
 - Seats are read-only and `agent-run` fixes model, effort and sandbox. A usable
   receipt has `model_ok`, `effort_ok` and `sandbox_ok` true.
-- A seat `agent-run` refuses (quota, exit 75 after its wait) or whose receipt
-  fails is reported with its reset time from `agent-quota --json`, never
-  substituted; the council continues incomplete.
+- Exit 75 (no slot within `--wait`): relaunch the seat (Local: a skip). Exit
+  77 (quota), a timeout or a failed receipt: report the seat with its reset
+  time from `agent-quota --json`, never substitute it; the council continues
+  incomplete.
 
 ## Packet
 
@@ -66,15 +67,26 @@ settle factual disputes with a test or counterexample. Nits: fix if cheap,
 otherwise decline in one line. Keep `<run>/ledger.md`: round, id, seat,
 severity, disposition, evidence.
 
-**Next round** seats only the seats with an open blocker or should, a fix to
-confirm, or (with a target) a score below it whose raise you accepted; a
-returning seat gets the delta from the tree it last reviewed. Nit and wording
-fixes need no round.
+Then decide, in order, after each scored round:
 
-**Stop** when a scored round adds no verified blocker or should and any target
-is met, or at the cap: 3 scored rounds, 4 with a target, confirmation included.
-The last round re-seats every seat that has not approved the final tree. Stop
-early when a fix oscillates (a behavior returns after a fix meant to keep
+1. **Fix** every verified blocker and should (nits: fix if cheap or decline).
+2. **Settle disputes.** A seat whose blocker or should you dispute gets your
+   counter-evidence in the next round; if it still holds after that one
+   exchange, take it to the tiebreak.
+3. **Stop** if the round added no verified blocker or should, no fix or
+   dispute is pending, every seat has approved the current tree (or holds only
+   declined nits or ruled items) and any target is met: the council is done.
+4. **Stop incomplete** if a target is unmet but no seat has an open item or an
+   accepted raise: nothing left can move a score, so report the gap.
+5. **Next round** otherwise, within the cap of 3 scored rounds (4 with a
+   target). It seats every seat with an open item, a fix or ruling to confirm,
+   or an accepted raise; in the last round allowed, it seats every seat that
+   has not approved the current tree. A returning seat gets the delta from the
+   tree it last reviewed. Nit and wording fixes need no round.
+6. **At the cap**, fix what was verified in the last round and report any
+   change no seat confirmed, open item or unmet target as incomplete.
+
+Stop early when a fix oscillates (a behavior returns after a fix meant to keep
 both): report both sides. If review grew the diff, cut first. Never agree just
 to end the loop.
 
@@ -82,13 +94,16 @@ to end the loop.
 needs every seat 0.2 above its own round-1 score (capped at 10). Seats never
 learn that a target exists. A fix, evidence the seat accepts, or a ruling moves
 a score; persuasion does not. With a target only, a score outside the band its
-own open findings set goes back to the seat once (`<run>-<seat>-rN-bounce`).
+own open findings set, APPROVE with a blocker or should open, or a score change
+with no ids in basis goes back to the seat once (`<run>-<seat>-rN-bounce`); if
+it stands, that score does not count toward the target.
 
 **Tiebreak.** A blocker or should still disputed after one exchange of
-counter-evidence goes to one fresh `agent-run ask --model opus --name
-<run>-tiebreak-K` (Astra if Opus is unavailable) with only the claim, the
-evidence and both arguments. You never rule on your own decline. If no model
-is available, the item stays open in the report.
+counter-evidence goes to one fresh Opus run (Astra if Opus is unavailable)
+with only the claim, the evidence and both arguments; the invocation, brief and
+ruling schema are in the reference. You never rule on your own decline. A
+ruling closes the item; pass it to the seat in its next brief. If no model is
+available, the item stays open in the report.
 
 ## Report
 

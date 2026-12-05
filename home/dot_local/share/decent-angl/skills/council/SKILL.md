@@ -33,7 +33,8 @@ If the user did not say "council", stop: your own consult is one
   the set. `council` and `full council` also seat Local as a non-voting probe
   when the change is code that runs on Linux (not a design question, prose-only
   work or code for another platform). The probe's verdict and score never count;
-  only its reproduced findings do, after the director reruns each repro. It never
+  only its reproduced findings do, after the director reruns each repro in a
+  sandbox. It never
   holds a round, and it never counts toward current, done, incomplete or a
   target. Local is a regular seat only when named or under `AGENT_LOCAL_ONLY`
   (then it is the only seat). See [references/local-seat.md](references/local-seat.md).

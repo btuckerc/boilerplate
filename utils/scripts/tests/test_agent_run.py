@@ -86,7 +86,7 @@ def mocked_bwrap_probe(monkeypatch):
 
     def probe(command, *args, **kwargs):
         if command[0] == "/fake/bwrap":
-            assert command[-1] == "true"
+            assert command[-1] == "/bin/true"
             return subprocess.CompletedProcess(command, 0)
         return run(command, *args, **kwargs)
 
@@ -5618,3 +5618,53 @@ def test_real_shell_sandbox_with_relay_passes_its_probe(audit_sandbox):
     caller, _, run, _ = audit_sandbox
     command = runner.local_sandbox(None, run, caller, endpoint="http://127.0.0.1:9", shell=True)
     assert command[-3:] == ["--export", str(runner.LOCAL_EXPORT_FD), str(run / "child")]
+
+
+def test_real_shell_sandbox_hides_run_metadata_and_input_sockets(audit_sandbox, monkeypatch):
+    import socket
+    caller, _, run, _ = audit_sandbox
+    (run / "meta.json").write_text('{"parent": {"session_id": "secret-session"}}')
+    (run / "prompt.md").write_text("brief")
+    monkeypatch.chdir(caller)
+    server = socket.socket(socket.AF_UNIX)
+    server.bind("svc.sock")  # relative: /proc/net/unix does not resolve it
+    server.listen(1)
+    try:
+        sandbox_child_cmd = runner.local_sandbox(None, run, caller, shell=True)
+        script = caller / "probe.py"
+        script.write_text("import socket, os\n"
+                          f"assert not os.path.exists({str(run / 'meta.json')!r})\n"
+                          f"assert open({str(run / 'prompt.md')!r}).read() == 'brief'\n"
+                          "c = socket.socket(socket.AF_UNIX)\n"
+                          "try:\n"
+                          f"    c.connect({str(caller / 'svc.sock')!r}); raise SystemExit('connected to a host socket')\n"
+                          "except OSError:\n    pass\n")
+        result = subprocess.run(sandbox_child_cmd + [sys.executable, "-I", str(script)], env=runner.child_env(),
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+    finally:
+        server.close()
+
+
+def test_extract_child_export_counts_directories_and_depth(tmp_path, monkeypatch):
+    archive = tmp_path / "x.tar"
+    deep = "/".join(f"d{i}" for i in range(20)) + "/f"
+    _tar(archive, [(deep, "file", b"x")])
+    target = tmp_path / "child"
+    target.mkdir()
+    assert "skipped" in (runner.extract_child_export(archive, target) or "")
+    assert not (target / "d0").exists()
+    monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_ENTRIES", 10)
+    _tar(archive, [("/".join(f"a{j}" for j in range(8)) + "/f", "file", b"x"),
+                   ("/".join(f"b{j}" for j in range(8)) + "/f", "file", b"x")])
+    target2 = tmp_path / "child2"
+    target2.mkdir()
+    assert runner.extract_child_export(archive, target2) == "Local output exceeded its entry budget"
+
+
+def test_json_depth_bounds_local_results():
+    nested = [0]
+    for _ in range(100):
+        nested = [nested]
+    assert runner.json_depth({"a": [1, {"b": 2}]}) == 4
+    assert runner.json_depth(nested) > runner.LOCAL_RESULT_DEPTH

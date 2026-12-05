@@ -504,6 +504,26 @@ def model_relay(endpoint):
     return path
 
 
+LOCAL_INPUT_SCAN_LIMIT = 500_000
+
+
+def input_sockets(roots):
+    """Socket files inside the consult's readable inputs (a service may bind them by relative path,
+    which /proc/net/unix does not resolve). Refuses inputs too large to scan."""
+    found, seen = [], 0
+    for root in roots:
+        for top, dirs, files in os.walk(root):
+            for name in dirs + files:
+                seen += 1
+                if seen > LOCAL_INPUT_SCAN_LIMIT:
+                    raise ValueError(f"Local inputs hold more than {LOCAL_INPUT_SCAN_LIMIT} entries; pass a smaller directory")
+                path = Path(top, name)
+                with contextlib.suppress(OSError):
+                    if stat.S_ISSOCK(os.lstat(path).st_mode):
+                        found.append(path)
+    return found
+
+
 def host_unix_sockets():
     """Resolved paths of pathname Unix sockets bound in this network namespace, outside private roots."""
     found = set()
@@ -604,7 +624,15 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     _, run = local_path("local run", run)
     child = run / "child"
     child.mkdir(exist_ok=True)
-    bind("local run", run)
+    if shell:
+        # Commands must not read run metadata (meta.json names the director's session): an empty
+        # tmpfs stands in for the run directory, with only the files OMP reads bound read-only.
+        command += ["--tmpfs", str(run)]
+        for name in ("prompt.md", "local.yml"):
+            if (run / name).is_file():
+                bind("local run input", run / name)
+    else:
+        bind("local run", run)
     if shell:
         # Private and size-capped, gone with the sandbox: exported over a pipe (see LAUNCHER).
         command += ["--size", str(LOCAL_CHILD_TMPFS_BYTES), "--tmpfs", str(child)]
@@ -676,6 +704,9 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     # covered with /dev/null, so nothing in the sandbox can connect to a host service.
     # Abstract sockets belong to the network namespace, which is private.
     # Only sockets inside a tree the sandbox shows; masking others would recreate their paths.
+    if shell:
+        for socket_path in input_sockets(inputs.values()):
+            bind("input socket mask", "/dev/null", socket_path, allow_private=True)
     for socket_path in sorted(host_unix_sockets()):
         if any(socket_path.is_relative_to(tree) for tree in shown):
             bind("host socket mask", "/dev/null", socket_path, allow_private=True)
@@ -687,9 +718,11 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
         command += [str(python), "-I", "-c", LAUNCHER, str(RELAY_PORT), RELAY_INSIDE]
         if shell:
             command += ["--export", str(LOCAL_EXPORT_FD), str(child)]
-    probe = subprocess.run(command + ["true"], env=child_env(), capture_output=True, text=True, cwd="/")
+    # Absolute: a "true" on PATH could be the reviewed project's own executable.
+    probe = subprocess.run(command + ["/bin/true"], env=child_env(), capture_output=True, text=True, cwd="/",
+                           timeout=60)
     if probe.returncode:
-        raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr.strip())
+        raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr[-2000:].strip())
     return command
 
 
@@ -1797,8 +1830,33 @@ def verify_local(run, meta):
                     continue
                 text = rest
                 break
-    atomic_json(run / "result.json", strict_json.decode(text))
+    # The answer is worker-written: bound its size and nesting before re-serializing it.
+    if len(text) > LOCAL_RESULT_BYTES:
+        raise ValueError("Local result size limit exceeded")
+    result = strict_json.decode(text)
+    if json_depth(result) > LOCAL_RESULT_DEPTH:
+        raise ValueError("Local result nesting limit exceeded")
+    atomic_json(run / "result.json", result)
     return verification
+
+
+LOCAL_RESULT_BYTES = 1024 * 1024
+LOCAL_RESULT_DEPTH = 32
+
+
+def json_depth(value):
+    """Nesting depth of a decoded JSON value, without recursion."""
+    deepest, stack = 0, [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        deepest = max(deepest, depth)
+        if depth > LOCAL_RESULT_DEPTH:
+            return depth
+        if isinstance(item, dict):
+            stack.extend((v, depth + 1) for v in item.values())
+        elif isinstance(item, list):
+            stack.extend((v, depth + 1) for v in item)
+    return deepest
 
 
 def audit_receipt(result, candidate, digest, run, verification, packet, child_ok):
@@ -1921,6 +1979,7 @@ def extract_child_export(archive, target):
     import tarfile
     issue = None
     size = entries = 0
+    made = set()
     try:
         with open_read(archive) as source, tarfile.open(fileobj=source, mode="r|") as tar:
             for member in tar:
@@ -1928,7 +1987,7 @@ def extract_child_export(archive, target):
                 if entries > LOCAL_CHILD_BUDGET_ENTRIES:
                     return "Local output exceeded its entry budget"
                 parts = Path(member.name).parts
-                if (not member.isfile() or not parts or Path(member.name).is_absolute()
+                if (not member.isfile() or not parts or len(parts) > 16 or Path(member.name).is_absolute()
                         or any(part in ("", ".", "..") for part in parts)):
                     issue = issue or f"Local output entry skipped: {member.name[:80]!r}"
                     continue
@@ -1936,9 +1995,14 @@ def extract_child_export(archive, target):
                 if size > LOCAL_CHILD_BUDGET_BYTES:
                     return "Local output exceeded its byte budget"
                 dest = target
-                for part in parts[:-1]:
+                for depth, part in enumerate(parts[:-1], 1):
                     dest = dest / part
-                    dest.mkdir(exist_ok=True)
+                    if parts[:depth] not in made:
+                        made.add(parts[:depth])
+                        entries += 1  # directories the host creates count against the budget too
+                        if entries > LOCAL_CHILD_BUDGET_ENTRIES:
+                            return "Local output exceeded its entry budget"
+                        dest.mkdir(exist_ok=True)
                 reader = tar.extractfile(member)
                 fd = open_fd(dest / parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL)
                 try:

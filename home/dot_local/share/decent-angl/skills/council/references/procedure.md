@@ -54,8 +54,8 @@ a blocker or should only with the exact command you ran and its observed
 output; anything you could not run is a nit. Your score and verdict are not
 counted.` Launch it with the cloud seats; do not wait for it to close a round.
 Verify each repro before adopting a finding: read the command, then rerun it in
-a sandbox (a Local consult whose brief is that command, or a Sol worker), never
-directly on the host, since it runs the reviewed code. Record it in the ledger
+a Local consult whose brief is that command (same sandbox and limits), never
+directly on the host or in a worker, since it runs the reviewed code. Record it in the ledger
 under seat `local` with disposition `probe-verified`, `probe-false` or
 `probe-unverifiable`.
 

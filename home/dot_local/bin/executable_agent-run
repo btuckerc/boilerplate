@@ -384,14 +384,16 @@ if sys.argv[3] != "--export":
 export_fd, export_dir, command = int(sys.argv[4]), sys.argv[5], sys.argv[6:]
 try:
     os.set_inheritable(export_fd, False)
-except OSError:  # no export pipe (the runner's sandbox probe): run the command alone
-    os.execvp(command[0], command)
+except OSError:  # no export pipe (the runner's sandbox probe): run the command, export nothing
+    export_fd = None
 child = os.fork()
 if child == 0:
     os.execvp(command[0], command)
 status = os.waitpid(child, 0)[1]
 import tarfile
 try:
+    if export_fd is None:
+        raise OSError("no export pipe")
     with os.fdopen(export_fd, "wb") as sink, tarfile.open(fileobj=sink, mode="w|") as tar:
         for top, dirs, files in os.walk(export_dir):
             for name in files:
@@ -504,22 +506,44 @@ def model_relay(endpoint):
     return path
 
 
-LOCAL_INPUT_SCAN_LIMIT = 500_000
+LOCAL_INPUT_SCAN_LIMIT = 2_000_000
 
 
-def input_sockets(roots):
-    """Socket files inside the consult's readable inputs (a service may bind them by relative path,
-    which /proc/net/unix does not resolve). Refuses inputs too large to scan."""
+def visible_channels(roots, strict=()):
+    """Socket and FIFO files in every tree a shell sandbox shows (host channels a command could
+    write to; a socket bound by relative path is not in /proc/net/unix). A directory it can search
+    but not list is refused inside the consult's inputs (strict), and elsewhere unless root owns
+    it and we cannot write it (then only root placed anything inside); one it cannot search hides
+    nothing reachable. Refuses trees too large to scan."""
     found, seen = [], 0
+    strict = [Path(p) for p in strict]
+
+    def unlistable(error):
+        path = Path(error.filename)
+        with contextlib.suppress(OSError):
+            if not os.access(path, os.X_OK):
+                return  # not searchable either: nothing inside is reachable from the sandbox
+            if (not any(path.is_relative_to(p) for p in strict)
+                    and os.stat(path).st_uid == 0 and not os.access(path, os.W_OK)):
+                return
+        raise ValueError(f"Local sandbox path {path} cannot be listed; refusing to start") from error
+
     for root in roots:
-        for top, dirs, files in os.walk(root):
+        with contextlib.suppress(OSError):
+            mode = os.lstat(root).st_mode
+            if not stat.S_ISDIR(mode):  # a single runtime file
+                if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
+                    found.append(Path(root))
+                continue
+        for top, dirs, files in os.walk(root, onerror=unlistable):
             for name in dirs + files:
                 seen += 1
                 if seen > LOCAL_INPUT_SCAN_LIMIT:
-                    raise ValueError(f"Local inputs hold more than {LOCAL_INPUT_SCAN_LIMIT} entries; pass a smaller directory")
+                    raise ValueError(f"Local sandbox trees hold more than {LOCAL_INPUT_SCAN_LIMIT} entries; pass a smaller input")
                 path = Path(top, name)
                 with contextlib.suppress(OSError):
-                    if stat.S_ISSOCK(os.lstat(path).st_mode):
+                    mode = os.lstat(path).st_mode
+                    if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
                         found.append(path)
     return found
 
@@ -705,8 +729,19 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     # Abstract sockets belong to the network namespace, which is private.
     # Only sockets inside a tree the sandbox shows; masking others would recreate their paths.
     if shell:
-        for socket_path in input_sockets(inputs.values()):
-            bind("input socket mask", "/dev/null", socket_path, allow_private=True)
+        home_state = state_home()
+        for path in inputs.values():
+            if home_state.is_relative_to(path) or path.is_relative_to(home_state):
+                raise ValueError(f"agent-run state {home_state} overlaps Local input {path}; "
+                                 "its receipts name director sessions")
+        # The Local profile keeps the director's own sessions and logs: commands see empty ones.
+        for name in ("agent/sessions", "agent/custom-session-files", "logs", "run", "cache"):
+            if (profile / name).is_dir() and not (profile / name).is_symlink():
+                command += ["--tmpfs", str(profile / name)]
+        trees = [*system_binds, *(Path(r).resolve() for r in runtimes),
+                 *(p.resolve() for p in (profile, home / ".omp/natives")), *inputs.values()]
+        for channel in visible_channels(dict.fromkeys(trees), strict=inputs.values()):
+            bind("channel mask", "/dev/null", channel, allow_private=True)
     for socket_path in sorted(host_unix_sockets()):
         if any(socket_path.is_relative_to(tree) for tree in shown):
             bind("host socket mask", "/dev/null", socket_path, allow_private=True)
@@ -1811,6 +1846,8 @@ def verify_local(run, meta):
         issues.append("local worker did not finish normally")
     final = last
     text = "\n".join(p.get("text", "") for p in final.get("content", []) if p.get("type") == "text").strip()
+    if len(text.encode()) > 4 * LOCAL_RESULT_BYTES:
+        raise ValueError("Local reply size limit exceeded")
     # Master's extraction (a whole fence, a raw object, else the last fenced
     # block) plus one case seen in real replies: no fence, prose, then the raw
     # answer: the first line from which the rest of the reply is one JSON value.
@@ -1822,7 +1859,7 @@ def verify_local(run, meta):
             text = fenced[-1].strip()
         elif "```" not in text:
             lines = text.split("\n")
-            for start in range(1, len(lines)):
+            for start in range(max(1, len(lines) - 400), len(lines)):  # the answer ends the reply
                 rest = "\n".join(lines[start:])
                 try:
                     strict_json.decode(rest)
@@ -1831,7 +1868,7 @@ def verify_local(run, meta):
                 text = rest
                 break
     # The answer is worker-written: bound its size and nesting before re-serializing it.
-    if len(text) > LOCAL_RESULT_BYTES:
+    if len(text.encode()) > LOCAL_RESULT_BYTES:
         raise ValueError("Local result size limit exceeded")
     result = strict_json.decode(text)
     if json_depth(result) > LOCAL_RESULT_DEPTH:

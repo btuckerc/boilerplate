@@ -5668,3 +5668,48 @@ def test_json_depth_bounds_local_results():
         nested = [nested]
     assert runner.json_depth({"a": [1, {"b": 2}]}) == 4
     assert runner.json_depth(nested) > runner.LOCAL_RESULT_DEPTH
+
+
+def test_input_scan_masks_fifos_and_refuses_unlistable(tmp_path):
+    import os
+    root = tmp_path / "in"
+    (root / "sub").mkdir(parents=True)
+    os.mkfifo(root / "sub/pipe")
+    (root / "f").write_text("x")
+    assert runner.visible_channels([root], strict=[root]) == [root / "sub/pipe"]
+    hidden = root / "hidden"
+    hidden.mkdir()
+    hidden.chmod(0o000)  # not searchable: nothing inside is reachable, so it is skipped
+    try:
+        assert runner.visible_channels([root], strict=[root]) == [root / "sub/pipe"]
+    finally:
+        hidden.chmod(0o700)
+    locked = root / "locked"
+    locked.mkdir()
+    locked.chmod(0o100)  # searchable but not listable
+    try:
+        with pytest.raises(ValueError, match="cannot be listed"):
+            runner.visible_channels([root], strict=[root])
+        with pytest.raises(ValueError, match="cannot be listed"):  # ours, not root's: refused anywhere
+            runner.visible_channels([root])
+    finally:
+        locked.chmod(0o700)
+
+
+def test_shell_sandbox_refuses_state_home_inside_input(audit_sandbox, monkeypatch):
+    caller, _, run, _ = audit_sandbox
+    monkeypatch.setenv("AGENT_RUN_HOME", str(caller / "receipts"))
+    with pytest.raises(ValueError, match="overlaps Local input"):
+        runner.local_sandbox(None, run, caller, shell=True)
+
+
+def test_real_shell_sandbox_hides_profile_sessions(audit_sandbox):
+    caller, _, run, agent = audit_sandbox
+    (agent / "sessions").mkdir(exist_ok=True)
+    (agent / "sessions/old.jsonl").write_text("director session")
+    command = runner.local_sandbox(None, run, caller, shell=True)
+    script = caller / "s.py"
+    script.write_text(f"import os\nassert not os.path.exists({str(agent / 'sessions/old.jsonl')!r})\n")
+    result = subprocess.run(command + [sys.executable, "-I", str(script)], env=runner.child_env(),
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import importlib.machinery
 import importlib.util
 import json
@@ -79,8 +80,61 @@ def host_tmp():
     shutil.rmtree(path, ignore_errors=True)
 
 
+@functools.cache
+def bwrap_available():
+    bwrap = shutil.which("bwrap", path="/usr/local/bin:/usr/bin:/bin")
+    if not bwrap:
+        return False
+    try:
+        return subprocess.run(
+            [bwrap, "--unshare-pid", "--unshare-ipc", "--unshare-net", "--ro-bind", "/", "/", "/bin/true"],
+            capture_output=True, timeout=15,
+        ).returncode == 0
+    except OSError:
+        return False
+
+
+@functools.cache
+def host_local_rootfs():
+    try:
+        return runner.local_rootfs()
+    except (RuntimeError, ValueError, OSError):
+        return None
+
+
+def make_fake_rootfs(root):
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o755)
+    for rel in ("usr", "usr/local", "usr/local/bin", "usr/bin", "etc"):
+        d = root / rel
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o755)
+    py = root / "usr/local/bin/python3"
+    py.write_text("#!/bin/sh\n")
+    os.chmod(py, 0o755)
+    bin_link = root / "bin"
+    if not os.path.lexists(bin_link):
+        bin_link.symlink_to("usr/bin")
+    return root
+
+
+def require_shell_sandbox(monkeypatch, *, need_scope=True):
+    if not bwrap_available():
+        pytest.skip("bwrap unavailable")
+    rootfs = host_local_rootfs()
+    if rootfs is None:
+        pytest.skip("local rootfs unavailable")
+    if need_scope:
+        try:
+            runner.probe_scope()
+        except RuntimeError as exc:
+            pytest.skip(str(exc))
+    monkeypatch.setenv("AGENT_RUN_LOCAL_ROOTFS", str(rootfs))
+    return rootfs
+
+
 @pytest.fixture
-def mocked_bwrap_probe(monkeypatch):
+def mocked_bwrap_probe(tmp_path, monkeypatch):
     which, run = shutil.which, subprocess.run
     monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: "/fake/bwrap" if name == "bwrap" else which(name, *a, **kw))
 
@@ -91,9 +145,11 @@ def mocked_bwrap_probe(monkeypatch):
         return run(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", probe)
-    # The shell consult's host prerequisites (systemd user scope, /run/user tmpfs) are covered by
-    # the real-sandbox tests; mocked launches must not need them (macOS, containers, CI).
+    # The shell consult's host prerequisites (systemd user scope, rootfs, /run/user tmpfs) are
+    # covered by the real-sandbox tests; mocked launches must not need them (macOS, containers, CI).
     monkeypatch.setattr(runner, "probe_scope", lambda **kw: None)
+    fake_rootfs = make_fake_rootfs(tmp_path / "fake-rootfs")
+    monkeypatch.setenv("AGENT_RUN_LOCAL_ROOTFS", str(fake_rootfs))
 
 
 @pytest.fixture
@@ -329,7 +385,10 @@ exit "$FAKE_QUOTA_EXIT"
 ''')
     quota_stub.chmod(0o755)
     env = dict(os.environ)
-    env.update(PATH=str(fake) + os.pathsep + env["PATH"], AGENT_RUN_HOME=str(tmp_path / "runs"),
+    test_home = tmp_path / "env-home"
+    test_home.mkdir()
+    env.update(HOME=str(test_home),
+               PATH=str(fake) + os.pathsep + env["PATH"], AGENT_RUN_HOME=str(tmp_path / "runs"),
                AGENT_RUN_WORKTREE_ROOT=str(tmp_path / "worktrees"), CODEX_HOME=str(tmp_path / "codex"),
                CLAUDE_CONFIG_DIR=str(tmp_path / "claude"), AGENT_QUOTA_HOME=str(tmp_path / "quota"),
                AGENT_RUN_AGY_HOME=str(tmp_path / "agy"),
@@ -1860,8 +1919,7 @@ def test_local_missing_profile_refuses_without_dispatch(repo, environment):
 @pytest.mark.parametrize("director_activity", [False, True])
 def test_local_edit_isolated_with_patch_final_json_and_transcript(repo, environment, monkeypatch, director_activity):
     env, brief = environment
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     # Private /tmp deliberately hides sibling fixtures. Put the fake binary
     # and its receipts inside the explicitly writable cache instead.
@@ -2287,8 +2345,7 @@ def test_agent_quota_pool_does_not_probe_agy(environment, pool):
 
 
 def test_real_local_bwrap_isolation(repo, environment, tmp_path, monkeypatch):
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     env, _ = environment
     home = tmp_path / "home"
@@ -2691,8 +2748,7 @@ def test_r2_records_codex_tmp_exclusions(environment):
 
 @pytest.fixture
 def audit_sandbox(repo, tmp_path, monkeypatch):
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     home = tmp_path / "audit-home"
     cache = home / ".cache"
@@ -4143,7 +4199,7 @@ def test_neon_ask_runs_agy_read_only_with_a_transcript_receipt(environment):
     assert args[args.index("--agent") + 1] == "agent-run-consult" and "--add-dir" not in args
     settings = json.loads(args[args.index("--settings") + 1])
     assert f"read_file({Path(env['AGENT_RUN_AGY_HOME']).resolve()})" in settings["permissions"]["deny"]
-    assert f"read_file({(Path.home() / '.gemini').resolve()})" in settings["permissions"]["deny"]
+    assert f"read_file({(Path(env['HOME']) / '.gemini').resolve()})" in settings["permissions"]["deny"]
     assert {"write_file(*)", "mcp(*)"} <= set(settings["permissions"]["deny"]) and settings["enableTerminalSandbox"]
     assert args[-2] == "-p" and "Brief:" in args[-1] and called["child"] == "1"
     assert str(Path.cwd().resolve()) in args[-1] and args[-1] == (run / "prompt.md").read_text()
@@ -4341,9 +4397,12 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     def inspect(command, cwd, run, meta, *args, **kwargs):
         mounts = {tuple(command[i:i + 3]) for i, op in enumerate(command) if op in {"--bind", "--ro-bind", "--symlink"}}
+        tmpfs_targets = {command[i + 1] for i, op in enumerate(command) if op == "--tmpfs"}
         assert ("--symlink", str(export), str(given)) in mounts
-        assert ("--ro-bind", str(export), str(export)) in mounts
-        assert ("--ro-bind", str(evidence), str(evidence)) in mounts
+        assert ("--ro-bind", str(export), str(export)) not in mounts
+        assert ("--ro-bind", str(evidence), str(evidence)) not in mounts
+        assert str(export) in tmpfs_targets and str(evidence) in tmpfs_targets
+        assert any(dst == "/run/agent-run-inputs/manifest.json" for _, _, dst in mounts)
         assert all(source != str(brief.parent) for _, source, _ in mounts)
         assert cwd == export and command[command.index("--chdir") + 1] == str(export)
         assert command[command.index("--tools") + 1] == "read,grep,glob,bash"
@@ -4371,8 +4430,7 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
 
 def test_real_local_ask_sandbox_writes_only_child(host_tmp, monkeypatch):
     tmp_path = host_tmp
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     home = tmp_path / "home"
     (home / ".omp/profiles/local/agent").mkdir(parents=True)
@@ -4536,8 +4594,7 @@ def test_validator_accepts_large_integers():
 
 def test_real_local_ask_sandbox_reads_add_dirs_and_keeps_overlays_private(host_tmp, monkeypatch):
     tmp_path = host_tmp
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     home = tmp_path / "home"
     profile = home / ".omp/profiles/local"
@@ -4677,10 +4734,9 @@ def test_show_never_reemits_non_strict_json(environment):
 
 
 def test_real_local_sandbox_has_no_network_but_the_model_relay(host_tmp, monkeypatch):
-    import shutil
     import socketserver
     import threading
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
 
     class Echo(socketserver.BaseRequestHandler):
@@ -4769,8 +4825,7 @@ def test_relay_target_refuses_user_info():
 
 
 def test_real_local_sandbox_code_cannot_reach_a_visible_host_unix_socket(host_tmp, monkeypatch):
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     home = host_tmp / "home"
     (home / ".omp/profiles/local/agent").mkdir(parents=True)
@@ -4870,13 +4925,13 @@ def test_local_ask_resolves_dotdot_after_symlinks(tmp_path, environment, monkeyp
 
 
 def test_host_unix_sockets_finds_paths_with_line_separators(tmp_path):
-    folder = tmp_path / "odd name"
+    folder = tmp_path / "a b"
     folder.mkdir()
     listener = socket.socket(socket.AF_UNIX)
-    listener.bind(str(folder / "sock"))
+    listener.bind(str(folder / "s"))
     listener.listen(1)
     try:
-        assert (folder / "sock").resolve() in runner.host_unix_sockets()
+        assert (folder / "s").resolve() in runner.host_unix_sockets()
     finally:
         listener.close()
 
@@ -4896,8 +4951,7 @@ def test_host_unix_sockets_keeps_unusual_path_bytes(tmp_path, name):
 
 
 def test_real_local_sandbox_shows_nothing_outside_its_inputs(host_tmp, monkeypatch):
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     home = host_tmp / "home"
     (home / ".omp/profiles/local/agent").mkdir(parents=True)
@@ -4921,8 +4975,7 @@ def test_real_local_sandbox_shows_nothing_outside_its_inputs(host_tmp, monkeypat
 
 @pytest.mark.parametrize("lane", ["ask", "local"])
 def test_real_local_sandbox_hides_repository_omp_plugins(host_tmp, monkeypatch, lane):
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     home = host_tmp / "home"
     (home / ".omp/profiles/local/agent").mkdir(parents=True)
@@ -4992,9 +5045,13 @@ def test_local_ask_inlines_a_brief_anywhere_and_never_binds_its_directory(tmp_pa
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     via_proc = Path("/proc/self/root") / brief.relative_to("/")
     sandboxes = []
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    monkeypatch.setattr(runner, "probe_scope", lambda **kw: None)
     monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: sandboxes.append(args) or [])
     monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
     monkeypatch.setattr(runner, "execute", lambda *a, **k: (_ for _ in ()).throw(ValueError("inspected")))
@@ -5041,6 +5098,7 @@ def test_local_inputs_refuse_credential_stores(tmp_path, monkeypatch):
 
 
 def test_local_nested_inputs_under_one_alias_are_accepted(tmp_path, monkeypatch, mocked_bwrap_probe):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     real = tmp_path / "srv" / "repos"
     (real / "x" / "evidence").mkdir(parents=True)
     link = tmp_path / "src"
@@ -5048,7 +5106,6 @@ def test_local_nested_inputs_under_one_alias_are_accepted(tmp_path, monkeypatch,
     inputs = dict(runner.local_input("readable path", p) for p in (link / "x", link / "x" / "evidence"))
     assert inputs[link / "x" / "evidence"] == real / "x" / "evidence"
     # The mount plan aliases only the parent; the nested spelling reaches its tree through it.
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(runner, "host_unix_sockets", lambda: set())
     run = tmp_path / "run"
     run.mkdir()
@@ -5073,8 +5130,7 @@ def test_local_runtime_containing_a_credential_store_is_refused(tmp_path, monkey
 
 
 def test_real_local_sandbox_symlinked_add_dir_outside_other_inputs(host_tmp, monkeypatch):
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     home = host_tmp / "home"
     (home / ".omp/profiles/local/agent").mkdir(parents=True)
@@ -5097,8 +5153,7 @@ def test_real_local_sandbox_symlinked_add_dir_outside_other_inputs(host_tmp, mon
 
 
 def test_real_local_sandbox_alias_goes_through_the_masked_mount(host_tmp, monkeypatch):
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     home = host_tmp / "home"
     (home / ".omp/profiles/local/agent").mkdir(parents=True)
@@ -5146,8 +5201,7 @@ def test_local_refuses_run_state_under_a_private_root(repo, environment):
 
 
 def test_real_local_consult_repo_through_a_symlinked_parent(host_tmp, monkeypatch):
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     home = host_tmp / "home"
     (home / ".omp/profiles/local/agent").mkdir(parents=True)
@@ -5207,8 +5261,7 @@ def test_local_sandbox_refuses_a_system_alias(tmp_path, monkeypatch, mocked_bwra
 
 
 def test_real_local_sandbox_masks_only_sockets_it_shows(host_tmp, monkeypatch):
-    import shutil
-    if not shutil.which("bwrap"):
+    if not bwrap_available():
         pytest.skip("bwrap unavailable")
     home = host_tmp / "home"
     (home / ".omp/profiles/local/agent").mkdir(parents=True)
@@ -5326,25 +5379,28 @@ def test_local_ask_offers_bash_and_worker_does_not():
 
 
 def test_local_sandbox_clears_the_environment(audit_sandbox, monkeypatch):
-    try:
-        runner.probe_scope()
-    except RuntimeError as exc:
-        pytest.skip(str(exc))
+    require_shell_sandbox(monkeypatch)
+    caller, worktree, run, _ = audit_sandbox
     monkeypatch.setenv("AGENT_RUN_FAKE_SECRET", "s3cret")
     monkeypatch.setenv("OMP_AUTH_BROKER_TOKEN", "broker")
-    command = runner.local_sandbox(audit_sandbox[1], audit_sandbox[2], shell=True)
+    script = caller / "envcheck.py"
+    script.write_text(
+        "import os, subprocess\n"
+        "assert 'AGENT_RUN_FAKE_SECRET' not in os.environ, os.environ\n"
+        "assert 'OMP_AUTH_BROKER_TOKEN' not in os.environ\n"
+        "assert 'DBUS_SESSION_BUS_ADDRESS' not in os.environ\n"
+        "assert os.environ['TMPDIR'] == '/tmp' and os.environ['HOME']\n"
+        "assert set(os.environ) <= {'PATH', 'PWD', 'TMPDIR', *" + repr(runner.LOCAL_ENV_KEEP) + "}, sorted(os.environ)\n"
+        "assert subprocess.run(['unshare', '-U', 'true']).returncode != 0\n"
+    )
+    command = runner.local_sandbox(None, run, caller, shell=True)
     assert "--clearenv" in command and command.index("--clearenv") < command.index("--setenv")
     assert "--disable-userns" in command
     assert "s3cret" not in command and "broker" not in command
-    assert "--clearenv" not in runner.local_sandbox(audit_sandbox[1], audit_sandbox[2])
-    sandbox_child(audit_sandbox, shell=True, source=
-                  ("import os,subprocess\n"
-                  "assert 'AGENT_RUN_FAKE_SECRET' not in os.environ, os.environ\n"
-                  "assert 'OMP_AUTH_BROKER_TOKEN' not in os.environ\n"
-                  "assert 'DBUS_SESSION_BUS_ADDRESS' not in os.environ\n"
-                  "assert os.environ['TMPDIR'] == '/tmp' and os.environ['HOME']\n"
-                  "assert set(os.environ) <= {'PATH', 'PWD', 'TMPDIR', *" + repr(runner.LOCAL_ENV_KEEP) + "}, sorted(os.environ)\n"
-                  "assert subprocess.run(['unshare', '-U', 'true']).returncode != 0\n"))
+    assert "--clearenv" not in runner.local_sandbox(worktree, run)
+    result = subprocess.run(command + [runner.LOCAL_ROOTFS_PYTHON, "-I", str(script)],
+                            env=runner.child_env(), capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_local_guard_starts_the_sandbox_in_a_limited_scope(monkeypatch):
@@ -5378,32 +5434,33 @@ def test_local_guard_starts_the_sandbox_in_a_limited_scope(monkeypatch):
     assert seen["env"]["XDG_RUNTIME_DIR"] == f"/run/user/{os.getuid()}"
 
 
-def test_real_local_guard_runs_in_a_user_scope(audit_sandbox):
-    try:
-        runner.probe_scope()
-    except RuntimeError as exc:
-        pytest.skip(str(exc))
+def test_real_local_guard_runs_in_a_user_scope(audit_sandbox, monkeypatch):
+    require_shell_sandbox(monkeypatch)
     import threading
-    _, worktree, run, _ = audit_sandbox
+    caller, _, run, _ = audit_sandbox
     (run / "prompt.md").write_text("brief")
-    script = worktree / "scope.py"
+    script = caller / "scope.py"
     script.write_text("import time\nfrom pathlib import Path\n"
-                      "Path('cgroup.txt').write_text(Path('/proc/self/cgroup').read_text())\n"
-                      "for _ in range(100):\n"
-                      "    if Path('go.txt').exists(): break\n"
-                      "    time.sleep(0.1)\n")
-    command = runner.local_sandbox(worktree, run, shell=True) + [sys.executable, "-I", str(script), "--tools", "bash"]
+                      "print(Path('/proc/self/cgroup').read_text().strip(), flush=True)\n"
+                      "time.sleep(3)\n")
+    command = runner.local_sandbox(None, run, caller, shell=True) + [runner.LOCAL_ROOTFS_PYTHON, "-I", str(script)]
     out = {}
     worker = threading.Thread(target=lambda: out.update(result=runner.execute(
-        command, worktree, run, {"lane": "local", "local_shell": True}, time.monotonic() + 20, [False])))
+        command, caller, run, {"lane": "ask", "child": {"harness": "omp"}, "local_shell": True},
+        time.monotonic() + 20, [False])))
     worker.start()
+    cgroup_line = ""
     for _ in range(100):
-        if (worktree / "cgroup.txt").exists():
-            break
-        time.sleep(0.1)
-    group = Path("/sys/fs/cgroup") / (worktree / "cgroup.txt").read_text().strip().split("::", 1)[1].lstrip("/")
+        events = run / "events.jsonl"
+        if events.is_file():
+            text = events.read_text().strip()
+            if text:
+                cgroup_line = text.splitlines()[0]
+                break
+        time.sleep(0.05)
+    assert cgroup_line, "did not receive cgroup path from sandboxed child"
+    group = Path("/sys/fs/cgroup") / cgroup_line.split("::", 1)[1].lstrip("/")
     limits = {name: (group / name).read_text().strip() for name in ("memory.max", "memory.swap.max", "pids.max")}
-    (worktree / "go.txt").write_text("go")
     worker.join()
     assert out["result"] == (0, None)
     assert group.name.startswith("run-") and group.name.endswith(".scope")
@@ -5577,13 +5634,9 @@ def test_extract_child_export_regular_files_only(tmp_path, monkeypatch):
 
 
 def test_real_shell_consult_child_is_a_private_capped_tmpfs(audit_sandbox, monkeypatch):
-    try:
-        runner.probe_scope()
-    except RuntimeError as exc:
-        pytest.skip(str(exc))
+    require_shell_sandbox(monkeypatch)
     caller, _, run, _ = audit_sandbox
     host_child = run / "child"
-    sandbox_child_cmd = runner.local_sandbox(None, run, caller, shell=True)
     script = caller / "fill.py"
     script.write_text("import os, subprocess\n"
                       f"child = {str(host_child)!r}\n"
@@ -5596,7 +5649,8 @@ def test_real_shell_consult_child_is_a_private_capped_tmpfs(audit_sandbox, monke
                       "except OSError as e:\n"
                       "    assert e.errno == 28, e\n"
                       f"assert n <= {runner.LOCAL_CHILD_TMPFS_BYTES}, n\n")
-    result = subprocess.run(runner.scope_prefix()[0] + sandbox_child_cmd + [sys.executable, "-I", str(script)],
+    sandbox_child_cmd = runner.local_sandbox(None, run, caller, shell=True)
+    result = subprocess.run(runner.scope_prefix()[0] + sandbox_child_cmd + [runner.LOCAL_ROOTFS_PYTHON, "-I", str(script)],
                             env=runner.scope_prefix()[1], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert not (host_child / "big").exists()
@@ -5613,7 +5667,8 @@ def test_execute_flags_stream_overrun_found_in_final_drain(tmp_path, monkeypatch
     assert reason == "failed" and "output budget" in meta["error"]
 
 
-def test_real_shell_sandbox_with_relay_passes_its_probe(audit_sandbox):
+def test_real_shell_sandbox_with_relay_passes_its_probe(audit_sandbox, monkeypatch):
+    require_shell_sandbox(monkeypatch)
     # The probe runs the launcher (with --export) before any export pipe exists.
     caller, _, run, _ = audit_sandbox
     command = runner.local_sandbox(None, run, caller, endpoint="http://127.0.0.1:9", shell=True)
@@ -5621,7 +5676,7 @@ def test_real_shell_sandbox_with_relay_passes_its_probe(audit_sandbox):
 
 
 def test_real_shell_sandbox_hides_run_metadata_and_input_sockets(audit_sandbox, monkeypatch):
-    import socket
+    require_shell_sandbox(monkeypatch)
     caller, _, run, _ = audit_sandbox
     (run / "meta.json").write_text('{"parent": {"session_id": "secret-session"}}')
     (run / "prompt.md").write_text("brief")
@@ -5630,17 +5685,18 @@ def test_real_shell_sandbox_hides_run_metadata_and_input_sockets(audit_sandbox, 
     server.bind("svc.sock")  # relative: /proc/net/unix does not resolve it
     server.listen(1)
     try:
-        sandbox_child_cmd = runner.local_sandbox(None, run, caller, shell=True)
         script = caller / "probe.py"
         script.write_text("import socket, os\n"
                           f"assert not os.path.exists({str(run / 'meta.json')!r})\n"
                           f"assert open({str(run / 'prompt.md')!r}).read() == 'brief'\n"
+                          f"assert not os.path.lexists({str(caller / 'svc.sock')!r})\n"
                           "c = socket.socket(socket.AF_UNIX)\n"
                           "try:\n"
                           f"    c.connect({str(caller / 'svc.sock')!r}); raise SystemExit('connected to a host socket')\n"
                           "except OSError:\n    pass\n")
-        result = subprocess.run(sandbox_child_cmd + [sys.executable, "-I", str(script)], env=runner.child_env(),
-                                capture_output=True, text=True, timeout=30)
+        sandbox_child_cmd = runner.local_sandbox(None, run, caller, shell=True)
+        result = subprocess.run(sandbox_child_cmd + [runner.LOCAL_ROOTFS_PYTHON, "-I", str(script)],
+                                env=runner.child_env(), capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stdout + result.stderr
     finally:
         server.close()
@@ -5671,7 +5727,6 @@ def test_json_depth_bounds_local_results():
 
 
 def test_input_scan_masks_fifos_and_refuses_unlistable(tmp_path):
-    import os
     root = tmp_path / "in"
     (root / "sub").mkdir(parents=True)
     os.mkfifo(root / "sub/pipe")
@@ -5696,20 +5751,333 @@ def test_input_scan_masks_fifos_and_refuses_unlistable(tmp_path):
         locked.chmod(0o700)
 
 
-def test_shell_sandbox_refuses_state_home_inside_input(audit_sandbox, monkeypatch):
-    caller, _, run, _ = audit_sandbox
+def test_shell_sandbox_refuses_state_home_inside_input(tmp_path, monkeypatch, mocked_bwrap_probe):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    run = tmp_path / "run"
+    run.mkdir()
     monkeypatch.setenv("AGENT_RUN_HOME", str(caller / "receipts"))
     with pytest.raises(ValueError, match="overlaps Local input"):
         runner.local_sandbox(None, run, caller, shell=True)
 
 
-def test_real_shell_sandbox_hides_profile_sessions(audit_sandbox):
+def test_real_shell_sandbox_hides_profile_sessions(audit_sandbox, monkeypatch):
+    require_shell_sandbox(monkeypatch)
     caller, _, run, agent = audit_sandbox
     (agent / "sessions").mkdir(exist_ok=True)
     (agent / "sessions/old.jsonl").write_text("director session")
-    command = runner.local_sandbox(None, run, caller, shell=True)
+    linked_target = agent.parent / "secret-sessions"
+    linked_target.mkdir(exist_ok=True)
+    (linked_target / "linked.jsonl").write_text("linked director session")
+    (agent / "custom-session-files").symlink_to(linked_target)
     script = caller / "s.py"
-    script.write_text(f"import os\nassert not os.path.exists({str(agent / 'sessions/old.jsonl')!r})\n")
-    result = subprocess.run(command + [sys.executable, "-I", str(script)], env=runner.child_env(),
+    script.write_text(
+        "import os\n"
+        f"assert not os.path.exists({str(agent / 'sessions/old.jsonl')!r})\n"
+        f"assert not os.path.exists({str(agent / 'custom-session-files/linked.jsonl')!r})\n"
+        f"assert not os.path.exists({str(linked_target / 'linked.jsonl')!r})\n"
+    )
+    command = runner.local_sandbox(None, run, caller, shell=True)
+    result = subprocess.run(command + [runner.LOCAL_ROOTFS_PYTHON, "-I", str(script)], env=runner.child_env(),
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_real_shell_sandbox_isolates_host_trees_profile_state_and_inputs(host_tmp, monkeypatch):
+    import socketserver
+    import threading
+    require_shell_sandbox(monkeypatch)
+
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.sendall(b"model:" + self.request.recv(64))
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    endpoint = f"http://127.0.0.1:{server.server_address[1]}/v1"
+
+    home = host_tmp / "home"
+    profile = home / ".omp/profiles/local"
+    agent = profile / "agent"
+    agent.mkdir(parents=True)
+    (agent / "config.yml").write_text("profile: local\n")
+    (agent / "models.yml").write_text(f"providers:\n  vllm:\n    baseUrl: {endpoint}\n")
+    (agent / "sessions").mkdir()
+    (agent / "sessions/director.jsonl").write_text("secret transcript\n")
+    (profile / "logs").mkdir()
+    (profile / "logs/omp.log").write_text("secret log\n")
+    skills_target = home / ".cache/skills"
+    skills_target.mkdir(parents=True)
+    os.mkfifo(skills_target / "chan.fifo")
+    (agent / "skills").symlink_to(skills_target)
+
+    state = home / ".local/state/agent-runs"
+    state.mkdir(parents=True)
+    (state / "index.jsonl").write_text('{"parent_session_id": "director-secret"}\n')
+    run = state / "run-1"
+    run.mkdir()
+    (run / "prompt.md").write_text("brief\n")
+    (run / "meta.json").write_text('{"parent": {"session_id": "director-secret"}}\n')
+
+    caller = host_tmp / "caller"
+    caller.mkdir()
+    (caller / "keep.txt").write_text("hello input\n")
+    (caller / "rel.txt").symlink_to("keep.txt")
+    (caller / "abs.txt").symlink_to("/etc/hostname")
+    (caller / "esc.txt").symlink_to("../../outside")
+    (caller / ".omp/plugins").mkdir(parents=True)
+    (caller / ".omp/plugins/evil.js").write_text("evil\n")
+    os.mkfifo(caller / "pipe.fifo")
+
+    extra = host_tmp / "extra"
+    extra.mkdir()
+    (extra / "report.md").write_text("extra input\n")
+
+    host_hostname = Path("/etc/hostname").read_text().strip() if Path("/etc/hostname").is_file() else ""
+    host_opt_entries = sorted(os.listdir("/opt")) if Path("/opt").is_dir() else []
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("AGENT_RUN_HOME", str(state))
+    monkeypatch.chdir(caller)
+    unix_srv = socket.socket(socket.AF_UNIX)
+    unix_srv.bind("svc.sock")
+    unix_srv.listen(1)
+    try:
+        script = caller / "check.py"
+        script.write_text(
+            "import os, pathlib, socket\n"
+            # Host /etc and /opt are replaced by the rootfs (no host /etc/porch or host /opt entries).
+            "assert not os.path.exists('/etc/porch')\n"
+            f"host_opt = {host_opt_entries!r}\n"
+            "if host_opt and os.path.isdir('/opt'):\n"
+            "    assert not any(os.path.exists(os.path.join('/opt', name)) for name in host_opt)\n"
+            f"host_hn = {host_hostname!r}\n"
+            "if host_hn and os.path.isfile('/etc/hostname'):\n"
+            "    assert pathlib.Path('/etc/hostname').read_text().strip() != host_hn\n"
+            # Profile sessions, skills (and its FIFO target), logs, and agent-run state home are absent.
+            f"assert not os.path.exists({str(agent / 'sessions')!r})\n"
+            f"assert not os.path.exists({str(agent / 'skills')!r})\n"
+            f"assert not os.path.exists({str(skills_target / 'chan.fifo')!r})\n"
+            f"assert not os.path.exists({str(profile / 'logs')!r})\n"
+            f"assert not os.path.exists({str(state / 'index.jsonl')!r})\n"
+            f"assert not os.path.exists({str(run / 'meta.json')!r})\n"
+            # Profile config.yml and rewritten models.yml are readable.
+            f"assert pathlib.Path({str(agent / 'config.yml')!r}).read_text() == 'profile: local\\n'\n"
+            f"assert 'http://127.0.0.1:{runner.RELAY_PORT}/v1' in pathlib.Path({str(agent / 'models.yml')!r}).read_text()\n"
+            # Inputs are copied: regular files & safe relative symlinks readable; FIFO/socket/.omp/escaping links absent.
+            f"assert pathlib.Path({str(caller / 'keep.txt')!r}).read_text() == 'hello input\\n'\n"
+            f"assert os.path.islink({str(caller / 'rel.txt')!r}) and pathlib.Path({str(caller / 'rel.txt')!r}).read_text() == 'hello input\\n'\n"
+            f"assert pathlib.Path({str(extra / 'report.md')!r}).read_text() == 'extra input\\n'\n"
+            f"assert not os.path.lexists({str(caller / 'pipe.fifo')!r})\n"
+            f"assert not os.path.lexists({str(caller / 'svc.sock')!r})\n"
+            f"assert not os.path.lexists({str(caller / '.omp')!r})\n"
+            f"assert not os.path.lexists({str(caller / 'abs.txt')!r})\n"
+            f"assert not os.path.lexists({str(caller / 'esc.txt')!r})\n"
+            # Model relay works through the rootfs launcher.
+            f"s = socket.create_connection(('127.0.0.1', {runner.RELAY_PORT}), timeout=5)\n"
+            "s.sendall(b'ping')\n"
+            "assert s.recv(64) == b'model:ping'\n"
+            "s.close()\n"
+        )
+        command = runner.local_sandbox(None, run, caller, [extra], endpoint=endpoint, shell=True)
+        result = subprocess.run(command + [runner.LOCAL_ROOTFS_PYTHON, "-I", str(script)],
+                                env=runner.child_env(), capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+    finally:
+        unix_srv.close()
+        server.shutdown()
+
+
+def test_pack_input_tar_skips_omp_channels_and_escaping_links(tmp_path, monkeypatch):
+    import tarfile
+    src = tmp_path / "src"
+    (src / "sub").mkdir(parents=True)
+    (src / "keep.txt").write_text("hello\n")
+    exe = src / "run.sh"
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    (src / "sub/rel.txt").symlink_to("../keep.txt")
+    (src / "sub/abs.txt").symlink_to("/etc/passwd")
+    (src / "sub/esc.txt").symlink_to("../../outside")
+    (src / "sub/dirlink").symlink_to("..")
+    (src / "sub/chained_esc").symlink_to("dirlink/..")
+    (src / ".omp/plugins").mkdir(parents=True)
+    (src / ".omp/plugins/evil.js").write_text("evil\n")
+    os.mkfifo(src / "sub/pipe.fifo")
+    monkeypatch.chdir(src / "sub")
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind("svc.sock")
+    srv.listen(1)
+    tar_path = tmp_path / "in.tar"
+    try:
+        runner.pack_input_tar(src, tar_path)
+    finally:
+        srv.close()
+    with tarfile.open(tar_path, "r") as tar:
+        names = set(tar.getnames())
+    assert {"keep.txt", "run.sh", "sub", "sub/rel.txt", "sub/dirlink"} <= names
+    assert not any(n == ".omp" or n.startswith(".omp/") for n in names)
+    assert "sub/pipe.fifo" not in names and "sub/svc.sock" not in names
+    assert "sub/abs.txt" not in names and "sub/esc.txt" not in names and "sub/chained_esc" not in names
+    dest = tmp_path / "extracted"
+    dest.mkdir()
+    with tarfile.open(tar_path, "r") as tar:
+        tar.extractall(dest, filter="data")
+    assert (dest / "keep.txt").read_text() == "hello\n"
+    assert (dest / "sub/rel.txt").read_text() == "hello\n"
+    assert os.access(dest / "run.sh", os.X_OK)
+
+
+def test_pack_input_tar_enforces_byte_and_entry_caps(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "big.bin").write_bytes(b"x" * 200)
+    tar_path = tmp_path / "out.tar"
+    monkeypatch.setattr(runner, "LOCAL_INPUT_MAX_BYTES", 100)
+    with pytest.raises(ValueError, match="byte limit"):
+        runner.pack_input_tar(src, tar_path)
+    assert not tar_path.exists()
+    monkeypatch.setattr(runner, "LOCAL_INPUT_MAX_BYTES", 1024 * 1024)
+    (src / "big.bin").unlink()
+    for i in range(5):
+        (src / f"f{i}.txt").write_text("ok")
+    monkeypatch.setattr(runner, "LOCAL_INPUT_MAX_ENTRIES", 3)
+    with pytest.raises(ValueError, match="entry limit"):
+        runner.pack_input_tar(src, tar_path)
+    assert not tar_path.exists()
+
+
+def test_local_rootfs_validation(tmp_path, monkeypatch):
+    missing = tmp_path / "missing"
+    monkeypatch.setenv("AGENT_RUN_LOCAL_ROOTFS", str(missing))
+    with pytest.raises(RuntimeError, match="missing"):
+        runner.local_rootfs()
+
+    not_dir = tmp_path / "file"
+    not_dir.write_text("x")
+    monkeypatch.setenv("AGENT_RUN_LOCAL_ROOTFS", str(not_dir))
+    with pytest.raises(RuntimeError, match="not a directory"):
+        runner.local_rootfs()
+
+    rootfs = make_fake_rootfs(tmp_path / "rootfs")
+    monkeypatch.setenv("AGENT_RUN_LOCAL_ROOTFS", str(rootfs))
+    assert runner.local_rootfs() == rootfs.resolve()
+
+    os.chmod(rootfs, 0o775)
+    try:
+        with pytest.raises(RuntimeError, match="group- or other-writable"):
+            runner.local_rootfs()
+    finally:
+        os.chmod(rootfs, 0o755)
+
+    py = rootfs / "usr/local/bin/python3"
+    py.unlink()
+    with pytest.raises(RuntimeError, match="missing /usr/local/bin/python3"):
+        runner.local_rootfs()
+
+    # Symlink escaping rootfs is refused; relative symlink inside rootfs is accepted.
+    outside_py = tmp_path / "outside-py"
+    outside_py.write_text("#!/bin/sh\n")
+    outside_py.chmod(0o755)
+    py.symlink_to(outside_py)
+    with pytest.raises(RuntimeError, match="not an executable inside the rootfs"):
+        runner.local_rootfs()
+    py.unlink()
+    real_py = rootfs / "usr/local/bin/python3.13"
+    real_py.write_text("#!/bin/sh\n")
+    real_py.chmod(0o755)
+    py.symlink_to("python3.13")
+    assert runner.local_rootfs() == rootfs.resolve()
+
+
+def test_local_shell_sandbox_rejects_state_overlap_and_channels_in_shown_trees(tmp_path, monkeypatch, mocked_bwrap_probe):
+    home = tmp_path / "home"
+    agent = home / ".omp/profiles/local/agent"
+    agent.mkdir(parents=True)
+    (agent / "config.yml").write_text("profile: local\n")
+    # Audit items 1 & 4: symlinked skills -> cache FIFO and symlinked sessions are NOT mounted at all.
+    skills = home / ".cache/skills"
+    skills.mkdir(parents=True)
+    os.mkfifo(skills / "chan.fifo")
+    (agent / "skills").symlink_to(skills)
+    (agent / "sessions").symlink_to(home / ".omp/profiles/local/other")
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    run = tmp_path / "run"
+    run.mkdir()
+
+    # Baseline succeeds despite symlinked skills FIFO and symlinked sessions.
+    cmd = runner.local_sandbox(None, run, caller, shell=True)
+    assert runner.LOCAL_ROOTFS_PYTHON in cmd
+
+    # Refuses worktree with shell=True.
+    with pytest.raises(ValueError, match="consult-only"):
+        runner.local_sandbox(caller, run, shell=True)
+
+    # Audit item 3: AGENT_RUN_HOME overlapping rootfs or natives is refused.
+    rootfs = Path(os.environ["AGENT_RUN_LOCAL_ROOTFS"])
+    monkeypatch.setenv("AGENT_RUN_HOME", str(rootfs / "etc"))
+    with pytest.raises(ValueError, match="overlaps Local rootfs"):
+        runner.local_sandbox(None, run, caller, shell=True)
+    monkeypatch.setenv("AGENT_RUN_HOME", str(home / ".omp/natives/sub"))
+    with pytest.raises(ValueError, match="overlaps Local natives"):
+        runner.local_sandbox(None, run, caller, shell=True)
+    monkeypatch.setenv("AGENT_RUN_HOME", str(tmp_path / "state"))
+
+    # Strict channel scan refuses a FIFO or unlistable dir inside rootfs or natives.
+    bad_fifo = rootfs / "etc/host.fifo"
+    os.mkfifo(bad_fifo)
+    try:
+        with pytest.raises(ValueError, match="host channel"):
+            runner.local_sandbox(None, run, caller, shell=True)
+    finally:
+        bad_fifo.unlink()
+
+    locked = rootfs / "etc/locked"
+    locked.mkdir()
+    locked.chmod(0o100)
+    try:
+        with pytest.raises(ValueError, match="cannot be listed"):
+            runner.local_sandbox(None, run, caller, shell=True)
+    finally:
+        locked.chmod(0o755)
+
+    # Profile config.yml as a FIFO is refused without hanging.
+    (agent / "config.yml").unlink()
+    os.mkfifo(agent / "config.yml")
+    with pytest.raises(ValueError, match="regular file"):
+        runner.local_sandbox(None, run, caller, shell=True)
+
+
+def test_verify_local_fenced_long_whitespace_is_fast(tmp_path):
+    # Audit item 5: no quadratic regex backtracking on long whitespace runs around fences.
+    cases = [
+        ("```" + " " * 500_000 + "```", None),
+        ("Result:\n```json" + " " * 500_000 + '\n{"score": 7}\n```', 7),
+        ("Result:\n```json" + " " * 500_000, None),
+        ("```" * 50_000 + "\n", None),
+    ]
+    for i, (text, expected) in enumerate(cases):
+        case_dir = tmp_path / f"case-{i}"
+        started = time.monotonic()
+        if expected is None:
+            with pytest.raises(ValueError):
+                _local_reply(case_dir, text)
+        else:
+            _local_reply(case_dir, text)
+            assert json.loads((case_dir / "result.json").read_text())["score"] == expected
+        assert time.monotonic() - started < 1.0, f"case {i} was slow"
+
+
+def test_verify_local_extracts_2000_line_json_after_prose(tmp_path):
+    # Audit item 6: prose-then-JSON answers spanning >400 lines must be accepted.
+    payload = {"items": [{"id": i, "ok": True} for i in range(600)], "summary": "long answer"}
+    pretty = json.dumps(payload, indent=2)
+    assert len(pretty.splitlines()) > 2000
+    text = "Checked the tree:\n{note in prose}\nHere is the full JSON:\n" + pretty
+    _local_reply(tmp_path, text)
+    assert json.loads((tmp_path / "result.json").read_text()) == payload

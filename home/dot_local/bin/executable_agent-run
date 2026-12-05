@@ -335,7 +335,16 @@ OMP_CAPABILITY_PROVIDERS = ("native", "agents", "agents-md", "agent-plugins", "b
                             "github", "mcp-json", "omp-managed", "omp-plugins", "opencode", "skillshare", "ssh-json",
                             "vscode", "windsurf")
 RELAY_INSIDE = "/run/agent-run-model.sock"
-# Runs first inside the sandbox, as: python3 -I -c LAUNCHER <port> <socket> <command...>:
+LOCAL_ROOTFS_PYTHON = "/usr/local/bin/python3"
+# Top-level rootfs entries never bound from the rootfs image: pseudo-filesystems, private
+# scratch/runtime mounts, host user mounts, and /var (so /var/run and inputs under /var/tmp
+# stay on bwrap's root tmpfs).
+LOCAL_ROOTFS_SKIP = frozenset({
+    "dev", "proc", "sys", "tmp", "run", "home", "root", "mnt", "media", "srv", "boot", "var",
+})
+LOCAL_INPUT_MAX_BYTES = 512 * 1024 * 1024
+LOCAL_INPUT_MAX_ENTRIES = 100_000
+# Runs first inside the non-shell sandbox, as: python3 -I -c LAUNCHER <port> <socket> <command...>:
 # listen on 127.0.0.1:<port>, detach a forwarder (reparented away from OMP and made
 # non-dumpable, so nothing in the sandbox can ptrace it or write its memory) that relays
 # each connection to the runner's socket, then exec the command (OMP).
@@ -378,19 +387,82 @@ if pid == 0:
         threading.Thread(target=relay, args=(server.accept()[0],), daemon=True).start()
 os.waitpid(pid, 0)
 server.close()
-if sys.argv[3] != "--export":
-    os.execvp(sys.argv[3], sys.argv[3:])
-# Shell consult: run the command, then stream the private run/child tree to the export pipe.
-export_fd, export_dir, command = int(sys.argv[4]), sys.argv[5], sys.argv[6:]
+os.execvp(sys.argv[3], sys.argv[3:])
+"""
+# Runs first inside the shell consult sandbox (under the rootfs python):
+# /usr/local/bin/python3 -I -c SHELL_LAUNCHER <port|-> <socket> <manifest> --export <fd> <dir> <command...>
+# Extracts copied input tars into their tmpfs mounts with filter="data", optionally starts
+# the detached non-dumpable model relay, runs the command, then streams regular files from
+# run/child over the export pipe.
+SHELL_LAUNCHER = """
+import ctypes, json, os, socket, sys, tarfile, threading
+relay_port, relay_sock, manifest_path = sys.argv[1], sys.argv[2], sys.argv[3]
+if sys.argv[4] != "--export":
+    raise SystemExit("missing --export")
+export_fd, export_dir, command = int(sys.argv[5]), sys.argv[6], sys.argv[7:]
+with open(manifest_path, "r") as f:
+    for item in json.load(f):
+        with tarfile.open(item["tar"], "r") as tar:
+            tar.extractall(item["dest"], filter="data")
+libc = ctypes.CDLL(None, use_errno=True)
+if relay_port != "-":
+    def pump(src, dst):
+        try:
+            while data := src.recv(65536):
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+    def relay(conn):
+        upstream = socket.socket(socket.AF_UNIX)
+        try:
+            upstream.connect(relay_sock)
+        except OSError:
+            conn.close()
+            return
+        back = threading.Thread(target=pump, args=(upstream, conn), daemon=True)
+        back.start()
+        pump(conn, upstream)
+        back.join()
+        conn.close()
+        upstream.close()
+    server = socket.socket()
+    server.bind(("127.0.0.1", int(relay_port)))
+    server.listen(16)
+    pid = os.fork()
+    if pid == 0:
+        if os.fork():
+            os._exit(0)
+        libc.prctl(4, 0, 0, 0, 0)
+        try:
+            os.close(export_fd)
+        except OSError:
+            pass
+        try:
+            devnull = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(devnull, fd)
+            if devnull > 2:
+                os.close(devnull)
+        except OSError:
+            pass
+        while True:
+            threading.Thread(target=relay, args=(server.accept()[0],), daemon=True).start()
+    os.waitpid(pid, 0)
+    server.close()
 try:
     os.set_inheritable(export_fd, False)
 except OSError:  # no export pipe (the runner's sandbox probe): run the command, export nothing
     export_fd = None
+libc.prctl(4, 0, 0, 0, 0)
 child = os.fork()
 if child == 0:
     os.execvp(command[0], command)
 status = os.waitpid(child, 0)[1]
-import tarfile
 try:
     if export_fd is None:
         raise OSError("no export pipe")
@@ -428,8 +500,8 @@ def relay_target(endpoint):
 def model_relay(endpoint):
     """Serve a private Unix socket that relays to the local model endpoint (daemon threads)."""
     host, port = relay_target(endpoint)
-    folder = Path(tempfile.mkdtemp(prefix="agent-run-", dir=os.environ.get("XDG_RUNTIME_DIR") or None))
-    path = folder / "model.sock"
+    folder = Path(tempfile.mkdtemp(prefix="ar-", dir=os.environ.get("XDG_RUNTIME_DIR") or None))
+    path = folder / "m.sock"
     server = socket.socket(socket.AF_UNIX)
     server.bind(str(path))
     server.listen(16)
@@ -568,8 +640,456 @@ SYSTEM_DIRS = ("usr", "etc", "opt", "bin", "sbin", "lib", "lib32", "lib64", "lib
 RELAY_PORT = 8080  # unprivileged loopback port inside the sandbox's own network namespace
 
 
+def local_rootfs():
+    """Validated path to the Local shell consult's own root filesystem."""
+    override = os.environ.get("AGENT_RUN_LOCAL_ROOTFS")
+    if override:
+        raw = Path(override).expanduser()
+    else:
+        xdg_data = os.environ.get("XDG_DATA_HOME")
+        base = Path(xdg_data).expanduser() if xdg_data else Path.home() / ".local/share"
+        raw = base / "agent-run/local-rootfs/current"
+    try:
+        resolved = raw.resolve(strict=True)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Local rootfs {raw} is missing (build it with agent-run-local-rootfs): {exc}"
+        ) from exc
+    _, resolved = local_path("local rootfs", resolved)
+    info = os.lstat(resolved)
+    if not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError(f"Local rootfs {resolved} is not a directory")
+    if info.st_uid != os.getuid():
+        raise RuntimeError(f"Local rootfs {resolved} must be owned by uid {os.getuid()}")
+    if info.st_mode & 0o022:
+        raise RuntimeError(f"Local rootfs {resolved} must not be group- or other-writable")
+    python = resolved / LOCAL_ROOTFS_PYTHON.lstrip("/")
+    try:
+        py_real = python.resolve(strict=True)
+        py_info = os.lstat(py_real)
+    except OSError as exc:
+        raise RuntimeError(f"Local rootfs {resolved} is missing {LOCAL_ROOTFS_PYTHON}: {exc}") from exc
+    if not py_real.is_relative_to(resolved) or not stat.S_ISREG(py_info.st_mode) or not os.access(py_real, os.X_OK):
+        raise RuntimeError(f"Local rootfs {resolved} {LOCAL_ROOTFS_PYTHON} is not an executable inside the rootfs")
+    return resolved
+
+
+def pack_input_tar(root, tar_path, *, skip_omp_roots=None, budget=None):
+    """Pack regular files, directories and safe relative symlinks from root into tar_path.
+
+    Skips sockets, FIFOs, device nodes, absolute/escaping symlinks, and any .omp entry
+    at the top level of skip_omp_roots (defaults to {root}). Enforces LOCAL_INPUT_MAX_BYTES
+    and LOCAL_INPUT_MAX_ENTRIES across budget. Returns estimated tmpfs bytes needed.
+    """
+    root = Path(root).resolve()
+    if not root.is_dir():
+        raise ValueError(f"Local input is not a directory: {root}")
+    skip_omp = {root} if skip_omp_roots is None else {Path(p).resolve() for p in skip_omp_roots}
+    if budget is None:
+        budget = {"bytes": 0, "entries": 0}
+    estimated = 0
+
+    def walk_error(error):
+        raise ValueError(f"Local input directory {error.filename} cannot be listed") from error
+
+    def add_symlink(tar, dirpath, rel_dir, dirfd, name, st):
+        nonlocal estimated
+        target = os.readlink(name, dir_fd=dirfd)
+        if os.path.isabs(target):
+            return
+        parent_rel = "" if rel_dir == Path(".") else str(rel_dir)
+        norm = os.path.normpath(os.path.join(parent_rel, target))
+        if norm == ".." or norm.startswith("../"):
+            return
+        resolved_target = Path(os.path.realpath(os.path.join(dirpath, target)))
+        if not resolved_target.is_relative_to(root):
+            return
+        budget["entries"] += 1
+        if budget["entries"] > LOCAL_INPUT_MAX_ENTRIES:
+            raise ValueError(f"Local inputs exceed the {LOCAL_INPUT_MAX_ENTRIES} entry limit")
+        arcname = name if rel_dir == Path(".") else str(rel_dir / name)
+        info = tarfile.TarInfo(arcname)
+        info.type = tarfile.SYMTYPE
+        info.linkname = target
+        info.mtime = int(st.st_mtime)
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        tar.addfile(info)
+        estimated += 4096
+
+    with file_parent(tar_path) as (directory_fd, out_name):
+        tmp = "." + out_name + "." + secrets.token_hex(8)
+        out_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+        try:
+            with os.fdopen(out_fd, "wb") as sink, tarfile.open(fileobj=sink, mode="w") as tar:
+                for dirpath, dirnames, filenames, dirfd in os.fwalk(
+                        root, topdown=True, follow_symlinks=False, onerror=walk_error):
+                    cur = Path(dirpath)
+                    rel_dir = cur.relative_to(root)
+                    if cur in skip_omp:
+                        if ".omp" in dirnames:
+                            dirnames.remove(".omp")
+                        if ".omp" in filenames:
+                            filenames.remove(".omp")
+                    dirnames.sort()
+                    filenames.sort()
+                    dir_links = []
+                    keep_dirs = []
+                    for name in dirnames:
+                        try:
+                            st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISLNK(st.st_mode):
+                            dir_links.append((name, st))
+                        elif stat.S_ISDIR(st.st_mode):
+                            budget["entries"] += 1
+                            if budget["entries"] > LOCAL_INPUT_MAX_ENTRIES:
+                                raise ValueError(f"Local inputs exceed the {LOCAL_INPUT_MAX_ENTRIES} entry limit")
+                            arcname = name if rel_dir == Path(".") else str(rel_dir / name)
+                            info = tarfile.TarInfo(arcname)
+                            info.type = tarfile.DIRTYPE
+                            info.mode = 0o755
+                            info.mtime = int(st.st_mtime)
+                            info.uid = info.gid = 0
+                            info.uname = info.gname = ""
+                            tar.addfile(info)
+                            estimated += 4096
+                            keep_dirs.append(name)
+                    dirnames[:] = keep_dirs
+                    for name, st in dir_links:
+                        add_symlink(tar, dirpath, rel_dir, dirfd, name, st)
+                    for name in filenames:
+                        try:
+                            st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISLNK(st.st_mode):
+                            add_symlink(tar, dirpath, rel_dir, dirfd, name, st)
+                        elif stat.S_ISREG(st.st_mode):
+                            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+                            try:
+                                fst = os.fstat(fd)
+                                if not stat.S_ISREG(fst.st_mode):
+                                    continue
+                                budget["entries"] += 1
+                                if budget["entries"] > LOCAL_INPUT_MAX_ENTRIES:
+                                    raise ValueError(f"Local inputs exceed the {LOCAL_INPUT_MAX_ENTRIES} entry limit")
+                                budget["bytes"] += fst.st_size
+                                if budget["bytes"] > LOCAL_INPUT_MAX_BYTES:
+                                    raise ValueError(f"Local inputs exceed the {LOCAL_INPUT_MAX_BYTES} byte limit")
+                                os.set_blocking(fd, True)
+                                arcname = name if rel_dir == Path(".") else str(rel_dir / name)
+                                info = tarfile.TarInfo(arcname)
+                                info.type = tarfile.REGTYPE
+                                info.size = fst.st_size
+                                info.mode = 0o755 if (fst.st_mode & stat.S_IXUSR) else 0o644
+                                info.mtime = int(fst.st_mtime)
+                                info.uid = info.gid = 0
+                                info.uname = info.gname = ""
+                                with os.fdopen(fd, "rb", closefd=False) as src:
+                                    tar.addfile(info, src)
+                                estimated += ((fst.st_size + 4095) // 4096) * 4096 + 4096
+                            finally:
+                                os.close(fd)
+                        # Sockets, FIFOs, and device nodes are skipped.
+            os.replace(tmp, out_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp, dir_fd=directory_fd)
+    return estimated
+
+
+def local_shell_sandbox(run, consult, readable=(), endpoint=None):
+    """Build a structurally isolated sandbox for a Local shell consult.
+
+    Shows only a closed set: the local-rootfs image, OMP's binary directory and omp-local
+    wrapper, ~/.omp/natives overlay, config.yml/models.yml inside a fresh profile tmpfs,
+    prompt.md/local.yml/child tmpfs, optional model relay socket, and copied input tars
+    extracted into size-capped tmpfs mounts. No host /usr, /etc, /opt, HOME, profile
+    sessions/skills, or state home exist inside.
+    """
+    search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
+    bwrap = shutil.which("bwrap", path="/usr/local/bin:/usr/bin:/bin")
+    if not bwrap:
+        raise RuntimeError("the nous model requires bwrap; refusing unsandboxed execution")
+    rootfs = local_rootfs()
+    home_given, home = local_path("HOME", Path.home())
+    _, run = local_path("local run", run)
+    home_state = state_home()
+    inputs = dict(local_input("readable path", p) for p in [consult, *readable])
+    cwd = next(iter(inputs.values()))
+
+    rootfs_dirs = []
+    rootfs_symlinks = []
+    rootfs_mounts = []
+    for name in sorted(os.listdir(rootfs)):
+        if name in LOCAL_ROOTFS_SKIP:
+            continue
+        entry = rootfs / name
+        info = os.lstat(entry)
+        if stat.S_ISLNK(info.st_mode):
+            rootfs_symlinks.append((name, os.readlink(entry)))
+            rootfs_mounts.append(Path("/", name))
+        elif stat.S_ISDIR(info.st_mode):
+            if info.st_uid != os.getuid() or (info.st_mode & 0o022):
+                raise RuntimeError(f"Local rootfs directory {entry} must be owned by us and not group/other-writable")
+            rootfs_dirs.append((name, entry))
+            rootfs_mounts.append(Path("/", name))
+        elif stat.S_ISSOCK(info.st_mode) or stat.S_ISFIFO(info.st_mode):
+            raise ValueError(f"Local rootfs contains a host channel: {entry}")
+
+    if overlaps(home_state, rootfs):
+        raise ValueError(f"agent-run state {home_state} overlaps Local rootfs {rootfs}")
+    if overlaps(run, rootfs):
+        raise ValueError(f"local run {run} overlaps Local rootfs {rootfs}")
+    if any(overlaps(home, m) for m in rootfs_mounts):
+        raise ValueError(f"HOME {home} overlaps sandbox system path")
+    if any(overlaps(run, m) for m in rootfs_mounts):
+        raise ValueError(f"local run {run} overlaps sandbox system path")
+
+    for path in inputs.values():
+        if not path.is_dir():
+            raise ValueError(f"Local input is not a directory: {path}")
+        if overlaps(home_state, path):
+            raise ValueError(f"agent-run state {home_state} overlaps Local input {path}; "
+                             "its receipts name director sessions")
+        if overlaps(run, path):
+            raise ValueError(f"local run {run} overlaps Local input {path}")
+        if overlaps(rootfs, path):
+            raise ValueError(f"local rootfs {rootfs} overlaps Local input {path}")
+        if any(overlaps(path, m) for m in rootfs_mounts):
+            raise ValueError(f"Local input {path} overlaps sandbox system path; copy it elsewhere")
+        for parent in (path, *path.parents):
+            if parent == home:
+                break
+            if parent.name == ".omp":
+                raise ValueError(f"Local inputs cannot be inside {parent}; OMP would load plugins from it")
+
+    omp_local_src = omp_local_dst = None
+    found = shutil.which("omp-local", path=search)
+    if found and Path(found).exists():
+        given_wrapper, real_wrapper = local_path("omp-local wrapper", found)
+        if not stat.S_ISREG(os.lstat(real_wrapper).st_mode):
+            raise RuntimeError(f"omp-local wrapper {real_wrapper} is not a regular file")
+        if home.is_relative_to(real_wrapper) or any(overlaps(real_wrapper, home / name) for name in LOCAL_SECRET_PATHS):
+            raise RuntimeError(f"Local runtime {real_wrapper} contains HOME or a credential store under it")
+        if overlaps(home_state, real_wrapper):
+            raise ValueError(f"agent-run state {home_state} overlaps Local runtime {real_wrapper}")
+        omp_local_src = real_wrapper
+        if any(overlaps(given_wrapper, m) for m in rootfs_mounts):
+            omp_local_dst = Path("/run/agent-run-bin/omp-local")
+        elif home_given != home and given_wrapper.is_relative_to(home_given):
+            omp_local_dst = home / given_wrapper.relative_to(home_given)
+        else:
+            omp_local_dst = given_wrapper
+
+    omp_home = next((Path(os.path.realpath(Path(f) / "omp")).parent for f in search.split(os.pathsep)
+                     if f and (Path(f) / "omp").is_file() and Path(os.path.realpath(Path(f) / "omp")).name != "mise"),
+                    None)
+    omp_home_src = omp_home_dst = None
+    if omp_home is not None:
+        _, omp_home = local_path("omp runtime", omp_home)
+        if home.is_relative_to(omp_home) or any(overlaps(omp_home, home / name) for name in LOCAL_SECRET_PATHS):
+            raise RuntimeError(f"Local runtime {omp_home} contains HOME or a credential store under it; "
+                               "install OMP elsewhere")
+        if overlaps(home_state, omp_home):
+            raise ValueError(f"agent-run state {home_state} overlaps Local runtime {omp_home}")
+        if any(overlaps(omp_home, m) for m in rootfs_mounts):
+            omp_bin = (omp_home / "omp").resolve()
+            if not stat.S_ISREG(os.lstat(omp_bin).st_mode):
+                raise RuntimeError(f"omp binary {omp_bin} is not a regular file")
+            omp_home_src = omp_bin
+            omp_home_dst = Path("/run/agent-run-omp/omp")
+        else:
+            omp_home_src = omp_home
+            omp_home_dst = omp_home
+        for path in inputs.values():
+            if overlaps(omp_home_src, path):
+                raise ValueError(f"Local input {path} overlaps Local runtime {omp_home_src}")
+
+    _, natives = local_path("local overlay source", home / ".omp/natives")
+    if overlaps(home_state, natives):
+        raise ValueError(f"agent-run state {home_state} overlaps Local natives {natives}")
+    natives.mkdir(parents=True, exist_ok=True)
+
+    # Strict channel scan over every host tree/file still shown (no root-owned exemption).
+    scan_roots = [entry for _, entry in rootfs_dirs]
+    if omp_home_src is not None:
+        scan_roots.append(omp_home_src)
+    if omp_local_src is not None:
+        scan_roots.append(omp_local_src)
+    scan_roots.append(natives)
+    channels = visible_channels(dict.fromkeys(scan_roots), strict=scan_roots)
+    if channels:
+        raise ValueError(f"Local sandbox tree contains a host channel (socket or FIFO): {channels[0]}")
+
+    socket_path = loopback = None
+    if endpoint:
+        socket_path = model_relay(endpoint)
+        loopback = urllib.parse.urlparse(endpoint)._replace(netloc=f"127.0.0.1:{RELAY_PORT}").geturl()
+
+    profile_inside = home / ".omp/profiles/local"
+    profile_host = Path.home() / ".omp/profiles/local"
+    profile_binds = []
+    for name in ("models.yml", "config.yml"):
+        src = profile_host / "agent" / name
+        if os.path.lexists(src):
+            _, resolved_cfg = local_path("local profile input", src)
+            if resolved_cfg.exists():
+                if overlaps(home_state, resolved_cfg):
+                    raise ValueError(f"agent-run state {home_state} overlaps local profile input {resolved_cfg}")
+                try:
+                    raw = read_bytes(resolved_cfg)
+                except ValueError as exc:
+                    raise ValueError(f"local profile input {src} must be a regular file: {exc}") from exc
+                if endpoint and endpoint.encode() in raw:
+                    rewritten = run / f"profile-{name}"
+                    atomic_bytes(rewritten, raw.decode().replace(endpoint, loopback).encode())
+                    bind_src = rewritten
+                else:
+                    bind_src = resolved_cfg
+                profile_binds.append((bind_src, profile_inside / "agent" / name))
+
+    # Copy maximal input trees into tarballs in run; the launcher extracts them into tmpfs mounts.
+    roots = sorted(set(inputs.values()))
+    top_roots = [r for r in roots if not any(r != other and r.is_relative_to(other) for other in roots)]
+    skip_omp_roots = set(roots)
+    for parent in (cwd, *cwd.parents):
+        if parent == home:
+            break
+        skip_omp_roots.add(parent)
+    budget = {"bytes": 0, "entries": 0}
+    manifest = []
+    input_mounts = []
+    created_files = []
+    try:
+        for i, root in enumerate(top_roots):
+            tar_host = run / f"input-{i}.tar"
+            tar_inside = f"/run/agent-run-inputs/input-{i}.tar"
+            estimated = pack_input_tar(root, tar_host, skip_omp_roots=skip_omp_roots, budget=budget)
+            created_files.append(tar_host)
+            tmpfs_size = max(16 * 1024 * 1024, estimated + 16 * 1024 * 1024)
+            manifest.append({"tar": tar_inside, "dest": str(root)})
+            input_mounts.append((tar_host, tar_inside, root, tmpfs_size))
+        manifest_host = run / "inputs.json"
+        manifest_inside = "/run/agent-run-inputs/manifest.json"
+        atomic_json(manifest_host, manifest)
+        created_files.append(manifest_host)
+
+        command = [
+            bwrap, "--die-with-parent", "--new-session",
+            "--unshare-pid", "--unshare-ipc", "--unshare-net",
+            "--unshare-user", "--disable-userns",
+            "--clearenv", "--setenv", "TMPDIR", "/tmp",
+        ]
+        env = child_env()
+        for key in LOCAL_ENV_KEEP:
+            if key in env:
+                command += ["--setenv", key, env[key]]
+        if "HOME" not in env:
+            command += ["--setenv", "HOME", str(home_given)]
+
+        for name, entry in rootfs_dirs:
+            command += ["--ro-bind", str(entry), f"/{name}"]
+        for name, target in rootfs_symlinks:
+            command += ["--symlink", target, f"/{name}"]
+        command += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
+                    "--symlink", "../run", "/var/run"]
+        command += ["--tmpfs", str(home)]
+        if home_given != home:
+            command += ["--symlink", str(home), str(home_given)]
+        command += ["--tmpfs", str(home / ".cache")]
+        command += ["--overlay-src", str(natives), "--tmp-overlay", str(home / ".omp/natives")]
+        command += ["--tmpfs", str(profile_inside)]
+        for src, dst in profile_binds:
+            command += ["--ro-bind", str(src), str(dst)]
+        if omp_home_src is not None:
+            command += ["--ro-bind", str(omp_home_src), str(omp_home_dst)]
+        if omp_local_src is not None:
+            command += ["--ro-bind", str(omp_local_src), str(omp_local_dst)]
+
+        child = run / "child"
+        child.mkdir(exist_ok=True)
+        for name in ("prompt.md", "local.yml"):
+            if (run / name).is_file():
+                command += ["--ro-bind", str(run / name), str(run / name)]
+        command += ["--size", str(LOCAL_CHILD_TMPFS_BYTES), "--tmpfs", str(child)]
+        if socket_path is not None:
+            command += ["--ro-bind", str(socket_path), RELAY_INSIDE]
+
+        command += ["--ro-bind", str(manifest_host), manifest_inside]
+        for tar_host, tar_inside, dest, tmpfs_size in input_mounts:
+            command += ["--ro-bind", str(tar_host), tar_inside]
+            command += ["--size", str(tmpfs_size), "--tmpfs", str(dest)]
+        if cwd not in top_roots:
+            command += ["--dir", str(cwd)]
+        command += ["--chdir", str(cwd)]
+
+        alias_roots = [
+            *rootfs_mounts, Path("/var/run"), home / ".cache", profile_inside,
+            home / ".omp/natives", run, *top_roots,
+        ]
+        if omp_home_dst is not None:
+            alias_roots.append(omp_home_dst)
+        if omp_local_dst is not None:
+            alias_roots.append(omp_local_dst)
+        for given, path in inputs.items():
+            if given == path:
+                continue
+            if home_given != home and given.is_relative_to(home_given) and home / given.relative_to(home_given) == path:
+                continue
+            if any(given != other and given.is_relative_to(other) and inputs[other] / given.relative_to(other) == path
+                   for other in inputs):
+                continue
+            if any(given.is_relative_to(other) for other in alias_roots) or any(
+                    given != other and given.is_relative_to(other) for other in inputs):
+                raise ValueError(f"input {given} cannot be aliased inside another input or system directory; pass {path}")
+            command += ["--symlink", str(path), str(given)]
+
+        path_dirs = []
+        if omp_home_dst is not None:
+            path_dirs.append(str(omp_home_dst if omp_home_src.is_dir() else omp_home_dst.parent))
+        if omp_local_dst is not None:
+            path_dirs.append(str(omp_local_dst.parent))
+        path_dirs.extend(("/usr/local/bin", "/usr/bin", "/bin"))
+        command += ["--setenv", "PATH", os.pathsep.join(dict.fromkeys(path_dirs))]
+
+        bound_names = {name for name, _ in rootfs_dirs}
+        ssh_targets = set()
+        for name in ("ssh", "scp", "sftp", "sshfs"):
+            for rel in ("usr/local/bin", "usr/bin", "bin"):
+                if rel.split("/")[0] in bound_names and os.path.lexists(rootfs / rel / name):
+                    ssh_targets.add(f"/{rel}/{name}")
+            if omp_home_src is not None and omp_home_src.is_dir() and os.path.lexists(omp_home_src / name):
+                ssh_targets.add(str(omp_home_dst / name))
+        for target in sorted(ssh_targets):
+            command += ["--ro-bind", "/dev/null", target]
+
+        command += ["--remount-ro", "/"]
+        command += [
+            LOCAL_ROOTFS_PYTHON, "-I", "-c", SHELL_LAUNCHER,
+            str(RELAY_PORT) if endpoint else "-", RELAY_INSIDE, manifest_inside,
+            "--export", str(LOCAL_EXPORT_FD), str(child),
+        ]
+        probe = subprocess.run(command + ["/bin/true"], env=child_env(), capture_output=True, text=True, cwd="/",
+                               timeout=60)
+        if probe.returncode:
+            raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr[-2000:].strip())
+        return command
+    except BaseException:
+        for created in created_files:
+            with contextlib.suppress(OSError):
+                created.unlink()
+        raise
+
+
 def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, shell=False):
     """Mount worker output or read-only consult inputs, plus private OMP overlays."""
+    if shell:
+        if worktree is not None:
+            raise ValueError("Local shell sandbox is consult-only (no writable worktree)")
+        return local_shell_sandbox(run, consult, readable, endpoint)
     # Only absolute PATH entries: a relative one would resolve against the director's cwd.
     search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
     # bwrap runs on the host before any isolation: only from system locations, never a PATH entry
@@ -582,14 +1102,6 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     # host socket, FIFO or file outside those trees can be reached. No host network either:
     # the only way out is the model relay below.
     command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net"]
-    if shell:
-        # Commands start from an empty environment (no director credentials or session identity)
-        # and cannot create nested user namespaces.
-        command += ["--unshare-user", "--disable-userns", "--clearenv", "--setenv", "TMPDIR", "/tmp"]
-        env = child_env()
-        for key in LOCAL_ENV_KEEP:
-            if key in env:
-                command += ["--setenv", key, env[key]]
     shown = set()
 
     def bind(label, source, target=None, *, flag="--ro-bind", allow_private=False):
@@ -648,20 +1160,8 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     _, run = local_path("local run", run)
     child = run / "child"
     child.mkdir(exist_ok=True)
-    if shell:
-        # Commands must not read run metadata (meta.json names the director's session): an empty
-        # tmpfs stands in for the run directory, with only the files OMP reads bound read-only.
-        command += ["--tmpfs", str(run)]
-        for name in ("prompt.md", "local.yml"):
-            if (run / name).is_file():
-                bind("local run input", run / name)
-    else:
-        bind("local run", run)
-    if shell:
-        # Private and size-capped, gone with the sandbox: exported over a pipe (see LAUNCHER).
-        command += ["--size", str(LOCAL_CHILD_TMPFS_BYTES), "--tmpfs", str(child)]
-    else:
-        bind("local child directory", child, flag="--bind")
+    bind("local run", run)
+    bind("local child directory", child, flag="--bind")
     if worktree is None:
         cwd = next(iter(inputs.values()))
     else:
@@ -728,20 +1228,6 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     # covered with /dev/null, so nothing in the sandbox can connect to a host service.
     # Abstract sockets belong to the network namespace, which is private.
     # Only sockets inside a tree the sandbox shows; masking others would recreate their paths.
-    if shell:
-        home_state = state_home()
-        for path in inputs.values():
-            if home_state.is_relative_to(path) or path.is_relative_to(home_state):
-                raise ValueError(f"agent-run state {home_state} overlaps Local input {path}; "
-                                 "its receipts name director sessions")
-        # The Local profile keeps the director's own sessions and logs: commands see empty ones.
-        for name in ("agent/sessions", "agent/custom-session-files", "logs", "run", "cache"):
-            if (profile / name).is_dir() and not (profile / name).is_symlink():
-                command += ["--tmpfs", str(profile / name)]
-        trees = [*system_binds, *(Path(r).resolve() for r in runtimes),
-                 *(p.resolve() for p in (profile, home / ".omp/natives")), *inputs.values()]
-        for channel in visible_channels(dict.fromkeys(trees), strict=inputs.values()):
-            bind("channel mask", "/dev/null", channel, allow_private=True)
     for socket_path in sorted(host_unix_sockets()):
         if any(socket_path.is_relative_to(tree) for tree in shown):
             bind("host socket mask", "/dev/null", socket_path, allow_private=True)
@@ -751,8 +1237,6 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     command += ["--remount-ro", "/"]
     if endpoint:
         command += [str(python), "-I", "-c", LAUNCHER, str(RELAY_PORT), RELAY_INSIDE]
-        if shell:
-            command += ["--export", str(LOCAL_EXPORT_FD), str(child)]
     # Absolute: a "true" on PATH could be the reviewed project's own executable.
     probe = subprocess.run(command + ["/bin/true"], env=child_env(), capture_output=True, text=True, cwd="/",
                            timeout=60)
@@ -1848,25 +2332,7 @@ def verify_local(run, meta):
     text = "\n".join(p.get("text", "") for p in final.get("content", []) if p.get("type") == "text").strip()
     if len(text.encode()) > 4 * LOCAL_RESULT_BYTES:
         raise ValueError("Local reply size limit exceeded")
-    # Master's extraction (a whole fence, a raw object, else the last fenced
-    # block) plus one case seen in real replies: no fence, prose, then the raw
-    # answer: the first line from which the rest of the reply is one JSON value.
-    if text.startswith("```") and text.endswith("```"):
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
-    elif not text.startswith("{"):
-        fenced = re.findall(r"```(?:json)?\s*\n(.*?)\n```", text, re.S)
-        if fenced:
-            text = fenced[-1].strip()
-        elif "```" not in text:
-            lines = text.split("\n")
-            for start in range(max(1, len(lines) - 400), len(lines)):  # the answer ends the reply
-                rest = "\n".join(lines[start:])
-                try:
-                    strict_json.decode(rest)
-                except ValueError:
-                    continue
-                text = rest
-                break
+    text = extract_local_answer(text)
     # The answer is worker-written: bound its size and nesting before re-serializing it.
     if len(text.encode()) > LOCAL_RESULT_BYTES:
         raise ValueError("Local result size limit exceeded")
@@ -1879,6 +2345,104 @@ def verify_local(run, meta):
 
 LOCAL_RESULT_BYTES = 1024 * 1024
 LOCAL_RESULT_DEPTH = 32
+_NEXT_NON_HSPACE = re.compile(r"[\n\S]")
+
+
+def last_fenced_block(text):
+    """Return the stripped body of the last ``` or ```json fenced block, in O(len(text)) time."""
+    last = None
+    n = len(text)
+    pos = 0
+    while pos < n:
+        i = text.find("```", pos)
+        if i == -1:
+            break
+        j = i + 3
+        if text.startswith("json", j):
+            j += 4
+        m = _NEXT_NON_HSPACE.search(text, j)
+        if m is None:
+            break
+        k = m.start()
+        if text[k] != "\n":
+            pos = k
+            continue
+        body_start = k + 1
+        close = text.find("\n```", body_start)
+        if close == -1:
+            break
+        last = text[body_start:close].strip()
+        pos = close + 4
+    return last
+
+
+def extract_local_answer(text):
+    """Extract the final JSON answer from a Local reply without regex backtracking."""
+    # Master's extraction (a whole fence, a raw object, else the last fenced block)
+    # plus one case seen in real replies: no fence, prose, then the raw answer:
+    # the first line from which the rest of the reply is one JSON value.
+    if text.startswith("```") and text.endswith("```") and len(text) >= 6:
+        if "\n```" in text[:-3]:
+            fenced = last_fenced_block(text)
+            if fenced is not None:
+                return fenced
+        body = text[3:-3]
+        if body.startswith("json"):
+            body = body[4:]
+        return body.strip()
+    if text.startswith("{"):
+        return text
+    fenced = last_fenced_block(text)
+    if fenced is not None:
+        return fenced
+    if "```" in text:
+        return text
+    if text.endswith(("}", "]")):
+        opener = "{" if text.endswith("}") else "["
+        n = len(text)
+        floor = max(0, n - LOCAL_RESULT_BYTES)
+        unindented, indented = [], []
+        pos = text.find("\n")
+        while pos != -1:
+            line_start = pos + 1
+            if line_start < n and line_start >= floor:
+                ch = text[line_start]
+                if ch == opener:
+                    unindented.append(line_start)
+                elif ch in " \t\r":
+                    m = _NEXT_NON_HSPACE.search(text, line_start)
+                    if m is not None and text[m.start()] == opener:
+                        indented.append(m.start())
+            pos = text.find("\n", line_start)
+
+        def sample(items, limit):
+            if len(items) <= limit:
+                return items
+            half = limit // 2
+            return items[:half] + items[-(limit - half):]
+
+        for idx in sorted(set(sample(unindented, 48) + sample(indented, 16))):
+            try:
+                _, end = strict_json.raw_decode(text, idx)
+            except ValueError:
+                continue
+            if end == n:
+                return text[idx:]
+    else:
+        last_nl = text.rfind("\n")
+        if last_nl != -1:
+            idx = last_nl + 1
+            while idx < len(text) and text[idx] in " \t\r":
+                idx += 1
+            if idx < len(text) and len(text) - idx <= LOCAL_RESULT_BYTES:
+                try:
+                    _, end = strict_json.raw_decode(text, idx)
+                except ValueError:
+                    pass
+                else:
+                    if end == len(text):
+                        return text[idx:]
+    return text
 
 
 def json_depth(value):
@@ -2933,6 +3497,11 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                       "candidate": args.candidate, "packet_sha256": meta.get("packet_sha256", meta["brief_sha256"]),
                       "run": run_id, "findings": [], "missing_evidence": [str(exc)], "summary": "Audit failed"}
     finally:
+        if meta.get("local_shell"):
+            for name in os.listdir(run.fd):
+                if name == "inputs.json" or (name.startswith("input-") and name.endswith(".tar")):
+                    with contextlib.suppress(OSError):
+                        (run / name).unlink()
         if read_token is not None:
             meta["worker_bytes_read"] = WORKER_READ_BYTES.get()
             WORKER_READ_BYTES.reset(read_token)
@@ -3166,6 +3735,10 @@ def gc_run(run, meta):
             if path.is_dir() and not path.is_symlink():
                 path.chmod(0o700)
         shutil.rmtree("tree", dir_fd=run.fd)
+    for name in os.listdir(run.fd):
+        if name == "inputs.json" or (name.startswith("input-") and name.endswith(".tar")):
+            with contextlib.suppress(OSError):
+                (run / name).unlink()
     meta["gc_at"] = now()
     atomic_json(run / "meta.json", meta)
 

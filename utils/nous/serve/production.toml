@@ -3,16 +3,17 @@
 #
 # Qwen4-35B-A3B on vllm-rdna4 (since 2026-12-04 evening): upstream vLLM PR #71659 (image
 # vllm/vllm-openai-rocm:qwen4) with its compiled extensions rebuilt for gfx1201 plus the RDNA4 overlay
-# in /srv/workspaces/repos/vllm-rdna4 (commit 8b1b7e9ae; every VLLM_RDNA4_* knob below is one overlay
+# in /srv/workspaces/repos/vllm-rdna4 (commit a3e3885; every VLLM_RDNA4_* knob below is one overlay
 # change, see its README). Checkpoint: Tech2wild W4A16 experts + FP8 PLE table (host RAM), dense
 # linears requantized to INT4 with GPTQ (tools/collect_hessians.py, 524K calibration tokens).
-# Measured 2026-12-04 vs the llama.cpp spec it replaced (qwen4-llamacpp-1579b0254.toml):
-#   decode 1 request 137 tok/s prose / ~162 code (llama.cpp 100-118), 4 clients 218 tok/s aggregate
-#   (llama.cpp serves one at a time), prefill ~2,980 tok/s at 76K (2,140), KV ~600K tokens / 4 slots
-#   (262K / 1); wikitext ppl 7.081 vs 7.050 for the unmodified vLLM build; 76K needle 5/5.
-# Promoted before nous-eval t2/t3 (its preflight waits for the pending kernel reboot); run them next.
+# nous-eval 2026-12-05 against this endpoint (8b1b7e9ae), vs DaisyRose (daisyrose-1.13.4.toml, 2026-11-24):
+#   t2 decode prose 159 / code 160 / edit 168 tok/s (DaisyRose 141 / 151 / 234), longctx recall 4/4
+#   to 160K, vision 14/14, toolcall valid 100%, name match 0.48 (0.50), grounding hit 0.20 (0.48).
+#   t3 LCB 39.5% (DaisyRose 56.3%), 48% of replies hit the 16K cap (34%).
+# a3e3885 adds WMMA MoE decode for 2-16 tokens and a tuned prefill MoE table: 2 clients 233 tok/s
+#   aggregate (148), 4 clients 254 (218); ppl 7.086 vs 7.078, needle 5/5.
 # Rollbacks: qwen4-llamacpp-1579b0254.toml (llama.cpp Qwen4), daisyrose-1.13.4.toml (DaisyRose).
-rootfs = "/srv/models/engines/vllm-rdna4-8b1b7e9ae"
+rootfs = "/srv/models/engines/vllm-rdna4-a3e3885d0"
 served_model_name = "Qwen4-35B-A3B"
 home = "/srv/workspaces/vllm-cache/home-vllm-rdna4"
 args = [
@@ -28,6 +29,9 @@ args = [
   "--enable-prompt-tokens-details",  # usage.cached_tokens for nous-eval replay
   # A stop drains in-flight replies for up to 120 s; llama.service allows 180 s (ledger M57).
   "--shutdown-timeout", "120",
+  # Pin sampling for clients that send none (checkpoint default T=1.0): matches what nous-eval measured,
+  # and DaisyRose's T=1.0 used 69% more tokens for the same pass rate.
+  "--override-generation-config", '{"temperature": 0.6, "top_p": 0.95, "top_k": 20}',
   "--max-num-batched-tokens", "2048",
   "--mamba-ssm-cache-dtype", "bfloat16",
   "--compilation-config.cudagraph_mode", "FULL_DECODE_ONLY",

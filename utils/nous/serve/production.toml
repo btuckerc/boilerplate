@@ -3,7 +3,7 @@
 #
 # Qwen4-35B-A3B on vllm-rdna4 (since 2026-12-04 evening): upstream vLLM PR #71659 (image
 # vllm/vllm-openai-rocm:qwen4) with its compiled extensions rebuilt for gfx1201 plus the RDNA4 overlay
-# in /srv/workspaces/repos/vllm-rdna4 (commit 863f153; every VLLM_RDNA4_* knob below is one overlay
+# in /srv/workspaces/repos/vllm-rdna4 (commit 21ca0ae; every VLLM_RDNA4_* knob below is one overlay
 # change, see its README). Checkpoint: Tech2wild W4A16 experts + FP8 PLE table (host RAM), dense
 # linears requantized to INT4 with GPTQ (tools/collect_hessians.py, 524K calibration tokens).
 # nous-eval 2026-12-05 against this endpoint (8b1b7e9ae), vs DaisyRose (daisyrose-1.13.4.toml, 2026-11-24):
@@ -16,8 +16,14 @@
 #   no thinking_token_budget closes </think> at 80% of its max_tokens and answers (omp local sends 16384).
 #   t3 LCB with 13000 of 16384: 47.7% vs 39.5%, replies at the cap 0.4% vs 48% (41 gained, 20 lost).
 #   Tested and parked (overlay README): DFlash2 82 tok/s vs ~140 for MTP; reasoning_effort low 41.1%.
+# 21ca0ae adds two lossless decode speedups (R9700, 2026-12-05, same engine knobs off vs on, 2 runs each):
+#   MTP draft over the 32K most frequent tokens (VLLM_RDNA4_MTP_DRAFT_VOCAB; ids built by
+#   tools/build_draft_vocab.py from Qwen4 eval replies + calib text into the cache home, 99.57% coverage):
+#   1 client 147-148 tok/s vs 137-140. Dense INT4 HIP GEMV for 5-8 token batches, where vLLM fell back to
+#   Triton (VLLM_RDNA4_DENSE_W4, MIN_M 5): 4 clients 404-406 tok/s aggregate vs 249-253. 4x30K-context
+#   prefill+decode unchanged (52-54 s). Tested and parked: fused HC kernel (slower), MoE M>16 kernel.
 # Rollbacks: qwen4-llamacpp-1579b0254.toml (llama.cpp Qwen4), daisyrose-1.13.4.toml (DaisyRose).
-rootfs = "/srv/models/engines/vllm-rdna4-863f15336"
+rootfs = "/srv/models/engines/vllm-rdna4-21ca0ae03"
 served_model_name = "Qwen4-35B-A3B"
 home = "/srv/workspaces/vllm-cache/home-vllm-rdna4"
 args = [
@@ -45,6 +51,9 @@ args = [
 "/models" = "/srv/models/vllm"
 [env]
 VLLM_RDNA4_THINK_BUDGET_FRAC = "0.8"
+VLLM_RDNA4_MTP_DRAFT_VOCAB = "/root/dvocab/qwen4-draft-ids.txt"
+VLLM_RDNA4_DENSE_W4 = "1"
+VLLM_RDNA4_DENSE_W4_MIN_M = "5"
 VLLM_RDNA4_HC_W8 = "1"
 VLLM_RDNA4_LMHEAD_BITS = "8"
 VLLM_RDNA4_TOPK_FIRST = "1"

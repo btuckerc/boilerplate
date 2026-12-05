@@ -146,6 +146,10 @@ class UnsafeTempRepoError(ValueError):
     pass
 
 
+class BudgetError(ValueError):
+    pass
+
+
 class PriorAuditError(ValueError):
     pass
 
@@ -2229,6 +2233,9 @@ def launch(args):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", args.name):
         raise ValueError("name must be 1-128 letters, digits, underscores or hyphens")
     args.run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S") + f"-{args.lane}-{args.name}"
+    if parent_identity(os.environ)["harness"] == "claude" and args.timeout + args.wait > CLAUDE_BUDGET:
+        raise BudgetError(f"--timeout + --wait is {args.timeout + args.wait:g} s; Claude Code's background Bash stops "
+                          f"at 7200 s, so keep it within {CLAUDE_BUDGET} s")
     repo = prepare(args, root, pool)
     check_quota = pool != "local" and not args.ignore_quota
     quota = quota_admitted(pool) if check_quota else True
@@ -3193,8 +3200,11 @@ LANE_HELP = {
 }
 DEFAULT_TIMEOUT = 1800
 AUDIT_TIMEOUT = 3600
-HELP_EPILOG = f"""Launch one worker per background tool call. Background Bash stops at 7200 s.
-The default --timeout is {DEFAULT_TIMEOUT} s (audit {AUDIT_TIMEOUT} s). The default --wait is 1200 s.
+CLAUDE_BUDGET = 7000
+HELP_EPILOG = f"""Launch one worker per background tool call. Background Bash stops at 7200 s, so under Claude Code
+--timeout + --wait may not exceed {CLAUDE_BUDGET} s.
+Omit --timeout: the defaults ({DEFAULT_TIMEOUT} s, audit {AUDIT_TIMEOUT} s) fit over 99% of recorded runs; set it only for
+a step measured to need longer. The default --wait is 1200 s.
 Shared slots by provider ({", ".join(f"{pool} {size}" for pool, size in SLOT_POOLS.items())}).
 Exit 75 means no slot within --wait, and 77 means quota exceeded.
 After a worker run, review result.patch, then `agent-run accept ID` stages it, runs `repo-check` and cleans up.
@@ -3217,7 +3227,7 @@ def main(argv=None):
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         sub.add_argument("--repo", required=lane != "ask")
         sub.add_argument("--timeout", type=positive, default=AUDIT_TIMEOUT if lane == "audit" else DEFAULT_TIMEOUT,
-                         help="worker time limit in seconds (default: %(default)s); raise it only for a check known to need longer")
+                         help="worker time limit in seconds (default: %(default)s)")
         sub.add_argument("--wait", type=nonnegative, default=1200,
                          help="seconds to queue for a free slot before exit 75 (0: fail at once)")
         if lane != "local":
@@ -3269,7 +3279,7 @@ def main(argv=None):
         return 3
     try:
         return management(args) if args.lane in management_lanes else launch(args)
-    except (StrictSchemaError, UnsafeTempRepoError, PriorAuditError) as exc:
+    except (StrictSchemaError, UnsafeTempRepoError, PriorAuditError, BudgetError) as exc:
         print(f"agent-run: {exc}", file=sys.stderr)
         return 2
     except (ValueError, OSError, RuntimeError) as exc:

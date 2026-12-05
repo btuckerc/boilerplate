@@ -31,7 +31,7 @@ exists, pick another slug.
 ## Launch
 
 One background shell call per seat (in Claude Code: Bash with
-`run_in_background` and `timeout` of at least 3060000 ms):
+`run_in_background` and `timeout` 7200000):
 
 ```
 agent-run ask --model <model> --name <run>-<seat>-rN --repo <run-path>/tree-rN \

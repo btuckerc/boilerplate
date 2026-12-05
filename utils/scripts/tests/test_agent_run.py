@@ -1166,6 +1166,27 @@ def test_launch_timeout_defaults_and_help(monkeypatch, capsys, lane, timeout):
     assert captured == [timeout]
 
 
+@pytest.mark.parametrize("parent, timeout, wait, refused", [
+    ("claude", 5800, 1200, False), ("claude", 5800, 1201, True), ("claude", 3600, 4000, True), (None, 9000, 1200, False)])
+def test_claude_parent_budget_fits_background_bash(environment, parent, timeout, wait, refused):
+    env, brief = environment
+    if parent is None:
+        env.pop("CLAUDE_CODE_SESSION_ID")
+    p = invoke(environment, "ask", "--model", "luna", "--brief", brief, "--timeout", timeout, "--wait", wait)
+    if refused:
+        assert p.returncode == 2 and "keep it within 7000 s" in p.stderr, p.stdout + p.stderr
+        assert not list(Path(env["AGENT_RUN_HOME"]).glob("*/meta.json"))
+    else:
+        assert p.returncode == 0, p.stdout + p.stderr
+
+
+def test_top_level_help_says_to_omit_timeout(capsys):
+    with pytest.raises(SystemExit, match="^0$"):
+        runner.main(["--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "Omit --timeout" in help_text and "--timeout + --wait may not exceed 7000 s" in help_text
+
+
 @pytest.mark.parametrize("model", ["opus", "fable"])
 def test_claude_subscription_env_and_persisted_transcript(environment, model):
     env, brief = environment

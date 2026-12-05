@@ -3217,7 +3217,7 @@ def main(argv=None):
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         sub.add_argument("--repo", required=lane != "ask")
         sub.add_argument("--timeout", type=positive, default=AUDIT_TIMEOUT if lane == "audit" else DEFAULT_TIMEOUT,
-                         help="worker time limit in seconds (default: %(default)s)")
+                         help="worker time limit in seconds (default: %(default)s); raise it only for a check known to need longer")
         sub.add_argument("--wait", type=nonnegative, default=1200,
                          help="seconds to queue for a free slot before exit 75 (0: fail at once)")
         if lane != "local":

@@ -859,6 +859,41 @@ def local_rootfs():
         raise RuntimeError(f"Local rootfs {resolved} is missing {LOCAL_ROOTFS_PYTHON}: {exc}") from exc
     if not py_real.is_relative_to(resolved) or not stat.S_ISREG(py_info.st_mode) or not os.access(py_real, os.X_OK):
         raise RuntimeError(f"Local rootfs {resolved} {LOCAL_ROOTFS_PYTHON} is not an executable inside the rootfs")
+    marker = resolved / ".agent-run-image-id"
+    try:
+        marker_fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Local rootfs {resolved} is missing a valid .agent-run-image-id digest marker "
+            f"(rebuild it with agent-run-local-rootfs): {exc}"
+        ) from exc
+    with os.fdopen(marker_fd, "rb") as src:
+        marker_info = os.fstat(src.fileno())
+        if not stat.S_ISREG(marker_info.st_mode):
+            raise RuntimeError(
+                f"Local rootfs {resolved} .agent-run-image-id is not a regular file "
+                f"(rebuild it with agent-run-local-rootfs)"
+            )
+        if marker_info.st_uid != os.getuid():
+            raise RuntimeError(
+                f"Local rootfs {resolved} .agent-run-image-id must be owned by uid {os.getuid()} "
+                f"(rebuild it with agent-run-local-rootfs)"
+            )
+        if marker_info.st_mode & 0o022:
+            raise RuntimeError(
+                f"Local rootfs {resolved} .agent-run-image-id must not be group- or other-writable "
+                f"(rebuild it with agent-run-local-rootfs)"
+            )
+        raw_marker = src.read(129)
+    try:
+        digest = raw_marker.decode("ascii").rstrip("\r\n") if len(raw_marker) <= 128 else ""
+    except UnicodeDecodeError:
+        digest = ""
+    if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+        raise RuntimeError(
+            f"Local rootfs {resolved} has an invalid .agent-run-image-id digest marker "
+            f"(rebuild it with agent-run-local-rootfs)"
+        )
     return resolved
 
 
@@ -2126,7 +2161,15 @@ def validate(value, schema, root=None, path="$", depth=0):
             raise ValueError(f"{path}: multipleOf failed")
 
 
-def jsonl(path, issues, *, root=None, max_records=None):
+def _check_local_abort(deadline, cancelled, phase):
+    if cancelled is not None and cancelled():
+        raise RuntimeError(f"{phase} cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError(f"{phase} timed out")
+
+
+def jsonl(path, issues, *, root=None, max_records=None, deadline=None, cancelled=None):
+    _check_local_abort(deadline, cancelled, "Local verification")
     try:
         with open_read(path, root=root) as src:
             if os.fstat(src.fileno()).st_size > MAX_WORKER_BYTES:
@@ -2136,6 +2179,8 @@ def jsonl(path, issues, *, root=None, max_records=None):
             bad = 0
             while line := src.readline(MAX_JSONL_LINE + 1):
                 n += 1
+                if n % 64 == 0 or len(line) >= 65536:
+                    _check_local_abort(deadline, cancelled, "Local verification")
                 if max_records is not None and n > max_records:
                     raise ValueError("worker JSONL record limit exceeded")
                 total += len(line)
@@ -2157,6 +2202,9 @@ def jsonl(path, issues, *, root=None, max_records=None):
                         issues.append(f"invalid JSONL: {path}:{n}")
                     elif bad == MAX_JSONL_ISSUES + 1:
                         issues.append(f"invalid JSONL: {path}: further invalid lines not listed")
+            _check_local_abort(deadline, cancelled, "Local verification")
+    except TimeoutError:
+        raise
     except (OSError, ValueError) as exc:
         issues.append(f"unreadable JSONL: {path}: {exc}")
 
@@ -2275,20 +2323,27 @@ def verify_codex(run, meta):
     return verification
 
 
-def verify_messages(path, model, tools, issues, *, local=False, root=None, max_records=None):
+def verify_messages(path, model, tools, issues, *, local=False, root=None, max_records=None,
+                    deadline=None, cancelled=None):
     # Constant state: the transcript can be large (and, for Local, written by the worker).
     count = 0
     model_ok = tools_ok = True
+    model_mismatch_reported = False
     reported = set()
     if path and (path.is_file() if isinstance(path, DirPath) else Path(path).is_file()):
-        for record in jsonl(path, issues, root=root, max_records=max_records):
+        for record in jsonl(path, issues, root=root, max_records=max_records,
+                            deadline=deadline, cancelled=cancelled):
             message = record.get("message", {})
             if ((local and record.get("type") == "message" and message.get("role") == "assistant")
                     or (not local and record.get("type") == "assistant")):
                 if message.get("model") == "<synthetic>":
                     continue
                 count += 1
-                model_ok &= message.get("model") == model and (not local or message.get("provider") == "vllm")
+                if not (message.get("model") == model and (not local or message.get("provider") == "vllm")):
+                    model_ok = False
+                    if not model_mismatch_reported:
+                        model_mismatch_reported = True
+                        issues.append("assistant transcript model mismatch")
                 for part in message.get("content", []):
                     if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"}:
                         if part.get("name") not in tools:
@@ -2300,8 +2355,6 @@ def verify_messages(path, model, tools, issues, *, local=False, root=None, max_r
     if not count:
         issues.append("missing, empty or zero-assistant transcript")
     model_ok = bool(count) and model_ok
-    if not model_ok:
-        issues.append("assistant transcript model mismatch or no assistant output")
     return model_ok, bool(count) and tools_ok
 
 
@@ -2644,7 +2697,7 @@ def omp_offered_tools(omp_cmd):
     return found[0] if len(found) == 1 else None
 
 
-def verify_local(run, meta):
+def verify_local(run, meta, *, deadline=None, cancelled=None):
     verification = blank_verification()
     argv = meta.get("sandbox_argv", [])
     bwrap_flags, omp_cmd = parse_local_sandbox_argv(argv)
@@ -2673,6 +2726,7 @@ def verify_local(run, meta):
     tools_clean = argv_tools == expected_tools and (offered is None or offered == expected_tools)
     if not tools_clean:
         issues.append(f"local offered tools {argv_tools!r} (meta {offered!r}), expected {expected_tools!r}")
+    _check_local_abort(deadline, cancelled, "Local verification")
     seen = set()
     def flag(issue):
         issue = issue[:200]
@@ -2684,7 +2738,8 @@ def verify_local(run, meta):
     # Constant state: keep the count, token total and last assistant message, not every message.
     count = tokens = 0
     last = {}
-    for record in jsonl(run / "events.jsonl", issues, max_records=LOCAL_MAX_JSONL_RECORDS):
+    for record in jsonl(run / "events.jsonl", issues, max_records=LOCAL_MAX_JSONL_RECORDS,
+                        deadline=deadline, cancelled=cancelled):
         if record.get("type") == "session" and isinstance(record.get("id"), str) and len(sessions) < 2:
             sessions.add(record["id"])
         message = record.get("message")
@@ -2727,12 +2782,13 @@ def verify_local(run, meta):
         issues.append("local transcript not found by session id")
     verification["model_ok"], verification["tools_ok"] = verify_messages(
         transcript, meta["model"], set(allowed), issues, local=True, root=run / "child",
-        max_records=LOCAL_MAX_JSONL_RECORDS)
+        max_records=LOCAL_MAX_JSONL_RECORDS, deadline=deadline, cancelled=cancelled)
     verification["tools_ok"] &= tools_clean
     # Streamed: the transcript is sandbox-writable, so never hold it all in host memory.
     changes = thinking = False
     changes_ok = thinking_ok = True
-    for record in (jsonl(transcript, issues, root=run / "child", max_records=LOCAL_MAX_JSONL_RECORDS)
+    for record in (jsonl(transcript, issues, root=run / "child", max_records=LOCAL_MAX_JSONL_RECORDS,
+                         deadline=deadline, cancelled=cancelled)
                    if transcript else ()):
         for name in event_tool_names(record):
             if name not in allowed:
@@ -2740,11 +2796,15 @@ def verify_local(run, meta):
                 flag("prohibited tool in transcript: " + str(name))
         if record.get("type") == "model_change":
             changes = True
-            changes_ok &= (record.get("model") == "vllm/" + meta["model"]
-                           and record.get("resolvedModelIsFallback") is False)
+            if not (record.get("model") == "vllm/" + meta["model"]
+                    and record.get("resolvedModelIsFallback") is False):
+                changes_ok = False
+                flag("local transcript model mismatch")
         elif record.get("type") == "thinking_level_change":
             thinking = True
-            thinking_ok &= record.get("thinkingLevel") == meta.get("effort")
+            if record.get("thinkingLevel") != meta.get("effort"):
+                thinking_ok = False
+                flag("local transcript effort mismatch")
     verification["model_ok"] &= changes and changes_ok
     verification["effort_ok"] = thinking and thinking_ok
     for field in ("model_ok", "effort_ok"):
@@ -2753,6 +2813,7 @@ def verify_local(run, meta):
     meta["tokens"] = tokens
     if not count or last.get("stopReason") != "stop":
         issues.append("local worker did not finish normally")
+    _check_local_abort(deadline, cancelled, "Local verification")
     final = last
     text = "\n".join(p.get("text", "") for p in final.get("content", []) if p.get("type") == "text").strip()
     if len(text.encode()) > 4 * LOCAL_RESULT_BYTES:
@@ -2764,42 +2825,38 @@ def verify_local(run, meta):
     result = strict_json.decode(text)
     if json_depth(result) > LOCAL_RESULT_DEPTH:
         raise ValueError("Local result nesting limit exceeded")
+    _check_local_abort(deadline, cancelled, "Local verification")
     atomic_json(run / "result.json", result)
     return verification
 
 
 def has_local_integrity_issue(verification):
-    """True when Local verification found a sandbox/tools/argv/model integrity failure.
+    """True when Local verification found a sandbox/tools/argv/model/effort integrity failure.
 
-    Integrity failures must never be relabeled as timeout. Missing/empty transcript on
+    Integrity failures must never be relabeled as timeout. Missing/empty/partial transcript on
     a timeout with clean sandbox and argv is not an integrity failure.
     """
     if verification.get("sandbox_ok") is not True:
         return True
     issues = verification.get("issues") or []
-    if any(
+    return any(
         issue.startswith((
             "local bwrap sandbox not attested",
             "local offered tools ",
             "prohibited tool",
             "local events model mismatch",
+            "assistant transcript model mismatch",
+            "local transcript model mismatch",
+            "local transcript effort mismatch",
         ))
         for issue in issues
-    ):
-        return True
-    if verification.get("tools_ok") is False and not any(
-        issue in {
-            "missing, empty or zero-assistant transcript",
-            "local transcript not found by session id",
-        }
-        for issue in issues
-    ):
-        return True
-    return False
+    )
 
 
 LOCAL_RESULT_BYTES = 1024 * 1024
 LOCAL_RESULT_DEPTH = 32
+LOCAL_EXTRACT_MAX_ATTEMPTS = 4096
+LOCAL_EXTRACT_MAX_BYTES = 64 * 1024 * 1024
 _NEXT_NON_HSPACE = re.compile(r"[\n\S]")
 
 
@@ -2856,31 +2913,35 @@ def extract_local_answer(text):
         opener = "{" if text.endswith("}") else "["
         n = len(text)
         floor = max(0, n - LOCAL_RESULT_BYTES)
-        unindented, indented = [], []
+        candidates = []
         pos = text.find("\n")
         while pos != -1:
             line_start = pos + 1
             if line_start < n and line_start >= floor:
                 ch = text[line_start]
                 if ch == opener:
-                    unindented.append(line_start)
-                elif ch in " \t\r":
+                    candidates.append(line_start)
+                elif ch != "\n" and ch.isspace():
                     m = _NEXT_NON_HSPACE.search(text, line_start)
                     if m is not None and text[m.start()] == opener:
-                        indented.append(m.start())
+                        candidates.append(m.start())
             pos = text.find("\n", line_start)
 
-        def sample(items, limit):
-            if len(items) <= limit:
-                return items
-            half = limit // 2
-            return items[:half] + items[-(limit - half):]
-
-        for idx in sorted(set(sample(unindented, 48) + sample(indented, 16))):
+        attempts = 0
+        work_bytes = 0
+        for idx in reversed(candidates):
+            if attempts >= LOCAL_EXTRACT_MAX_ATTEMPTS or work_bytes >= LOCAL_EXTRACT_MAX_BYTES:
+                break
+            attempts += 1
             try:
                 _, end = strict_json.raw_decode(text, idx)
-            except ValueError:
+            except json.JSONDecodeError as exc:
+                work_bytes += max(1, (exc.pos - idx) if exc.pos >= idx else (n - idx))
                 continue
+            except (ValueError, RecursionError):
+                work_bytes += n - idx
+                continue
+            work_bytes += max(1, end - idx)
             if end == n:
                 return text[idx:]
     else:
@@ -3041,7 +3102,7 @@ def probe_scope(timeout=30, *, deadline=None):
         raise RuntimeError("Local resource scope (systemd-run --user) failed: " + probe.stderr.strip())
 
 
-def extract_child_export(archive, target):
+def extract_child_export(archive, target, *, deadline=None, cancelled=None):
     """Extract the regular files of a Local consult's exported run/child tar into target.
 
     Returns an issue string when entries were skipped, the budget was exceeded or the stream was
@@ -3052,9 +3113,11 @@ def extract_child_export(archive, target):
     size = entries = 0
     made = set()
     completed = False
+    _check_local_abort(deadline, cancelled, "Local output export")
     try:
         with open_read(archive) as source, tarfile.open(fileobj=source, mode="r|") as tar:
             for member in tar:
+                _check_local_abort(deadline, cancelled, "Local output export")
                 if completed:
                     return "Local output export incomplete"
                 if member.name == ".export-complete" and member.isfifo() and member.size == 0:
@@ -3085,6 +3148,7 @@ def extract_child_export(archive, target):
                 fd = open_fd(out_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
                 try:
                     while chunk := reader.read(1 << 20):
+                        _check_local_abort(deadline, cancelled, "Local output export")
                         view = memoryview(chunk)
                         while view:
                             view = view[os.write(fd, view):]
@@ -3094,6 +3158,9 @@ def extract_child_export(archive, target):
                         out_file.unlink()
                     raise
                 os.close(fd)
+        _check_local_abort(deadline, cancelled, "Local output export")
+    except TimeoutError:
+        raise
     except FileNotFoundError:
         return "Local output export missing"
     except (OSError, tarfile.TarError, ValueError) as exc:
@@ -3757,6 +3824,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         interrupted[0] = True
     old_handlers = {sig: signal.signal(sig, interrupted_handler) for sig in (signal.SIGTERM, signal.SIGINT)}
     deadline = time.monotonic() + args.timeout
+    is_cancelled = lambda: interrupted[0] or (run / "cancel.requested").exists()
     result = None
     terminal = None
     child_code = None
@@ -3855,7 +3923,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             if lane == "local":
                 sandbox_prefix = local_sandbox(
                     cwd, run, endpoint=endpoint, deadline=deadline,
-                    cancelled=lambda: interrupted[0] or (run / "cancel.requested").exists(),
+                    cancelled=is_cancelled,
                 )
             else:
                 consult = Path(args.repo or os.getcwd()).expanduser().absolute()
@@ -3866,7 +3934,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 sandbox_prefix = local_sandbox(
                     None, run, consult, [Path(d).expanduser() for d in args.add_dir], endpoint,
                     shell=meta["local_shell"], deadline=deadline,
-                    cancelled=lambda: interrupted[0] or (run / "cancel.requested").exists(),
+                    cancelled=is_cancelled,
                 )
             if meta.get("local_shell"):
                 remaining = deadline - time.monotonic()
@@ -3957,7 +4025,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             if meta.get("local_shell"):
                 # The sandbox is gone: its private run/child exists only as the capped export.
                 issue = ("Local output exceeded its byte budget" if meta.get("export_budget_exceeded") else
-                         extract_child_export(run / "child-export.tar", run / "child"))
+                         extract_child_export(run / "child-export.tar", run / "child",
+                                              deadline=deadline, cancelled=is_cancelled))
                 with contextlib.suppress(OSError):
                     (run / "child-export.tar").unlink()
                 meta["child_export_issue"] = issue
@@ -3982,7 +4051,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             elif harness == "agy":
                 meta["verification"] = verify_agy(run, meta)
             else:
-                meta["verification"] = verify_local(run, meta)
+                meta["verification"] = verify_local(run, meta, deadline=deadline, cancelled=is_cancelled)
             for field in ("model_ok", "effort_ok", "sandbox_ok"):
                 if meta["verification"].get(field) is not True:
                     issue = field + " not attested"
@@ -3998,13 +4067,21 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     result = strict_json.decode(read_bytes(run / "result.json").decode())
                 validate(result, schema)
             integrity_issue = omp and meta["verification"] is not initial_verification and has_local_integrity_issue(meta["verification"])
-            if integrity_issue and terminal != "cancelled":
+            if integrity_issue and terminal != "cancelled" and not is_cancelled():
                 terminal = "unverified"
-            elif terminal is None:
+            elif omp and terminal is None:
+                _check_local_abort(deadline, is_cancelled, "Local verification")
                 if omp_max_time_reached:
                     terminal = "timeout"
                     meta["error"] = meta.get("error") or "Local consult reached OMP --max-time"
                 elif meta["verification"]["issues"]:
+                    terminal = "unverified"
+                elif child_code:
+                    terminal = "failed"
+                else:
+                    terminal = "blockers" if isinstance(result, dict) and result.get("blockers") else "ok"
+            elif terminal is None:
+                if meta["verification"]["issues"]:
                     terminal = "unverified"
                 elif child_code:
                     terminal = "failed"
@@ -4020,9 +4097,10 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["verification"]["issues"].append(str(exc))
         meta["error"] = meta.get("error") or str(exc)
         integrity_issue = omp and meta["verification"] is not initial_verification and has_local_integrity_issue(meta["verification"])
-        if integrity_issue and terminal != "cancelled" and not interrupted[0]:
+        cancelled_now = is_cancelled()
+        if integrity_issue and terminal != "cancelled" and not cancelled_now:
             terminal = "unverified"
-        elif interrupted[0]:
+        elif cancelled_now:
             terminal = terminal or "cancelled"
         elif isinstance(exc, TimeoutError):
             terminal = terminal or "timeout"

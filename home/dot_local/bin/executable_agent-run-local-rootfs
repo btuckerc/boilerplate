@@ -55,6 +55,46 @@ done
 
 my_uid=$(id -u)
 
+lock_timeout=${AGENT_RUN_ROOTFS_LOCK_TIMEOUT:-120}
+build_timeout=${AGENT_RUN_ROOTFS_BUILD_TIMEOUT:-600}
+cmd_timeout=${AGENT_RUN_ROOTFS_CMD_TIMEOUT:-120}
+kill_grace=${AGENT_RUN_ROOTFS_KILL_GRACE:-5}
+
+validate_timeout() {
+  name=$1
+  val=$2
+  case "$val" in
+    ""|*[!0-9.]*|*.*.*)
+      echo "agent-run-local-rootfs: invalid $name: $val" >&2
+      exit 2
+      ;;
+  esac
+  case "$val" in
+    *[1-9]*) ;;
+    *)
+      echo "agent-run-local-rootfs: invalid $name (must be > 0): $val" >&2
+      exit 2
+      ;;
+  esac
+}
+
+validate_timeout AGENT_RUN_ROOTFS_LOCK_TIMEOUT "$lock_timeout"
+validate_timeout AGENT_RUN_ROOTFS_BUILD_TIMEOUT "$build_timeout"
+validate_timeout AGENT_RUN_ROOTFS_CMD_TIMEOUT "$cmd_timeout"
+validate_timeout AGENT_RUN_ROOTFS_KILL_GRACE "$kill_grace"
+
+run_timed() {
+  label=$1
+  limit=$2
+  shift 2
+  rc=0
+  timeout -k "$kill_grace" "$limit" "$@" 9>&- || rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    echo "agent-run-local-rootfs: $label timed out after ${limit}s" >&2
+  fi
+  return "$rc"
+}
+
 check_owner_mode() {
   p=$1
   [ -d "$p" ] && [ ! -L "$p" ] || return 1
@@ -144,7 +184,7 @@ verify_rootfs() {
       return 1
     fi
   done
-  bwrap "$@" -- /bin/sh -c 'exec /usr/local/bin/python3 -I -c "import ssl, json, tarfile, sqlite3"'
+  run_timed "bwrap verification" "$cmd_timeout" bwrap "$@" -- /bin/sh -c 'exec /usr/local/bin/python3 -I -c "import ssl, json, tarfile, sqlite3"'
 }
 
 work=$(mktemp -d)
@@ -152,9 +192,6 @@ tmp=""
 cid=""
 link_tmp=""
 cleanup() {
-  if [ -n "$cid" ]; then
-    docker rm -f "$cid" >/dev/null 2>&1 || true
-  fi
   if [ -n "$tmp" ]; then
     chmod -R u+rwX "$tmp" 2>/dev/null || true
     rm -rf "$tmp"
@@ -164,6 +201,11 @@ cleanup() {
   fi
   if [ -n "$work" ]; then
     rm -rf "$work"
+  fi
+  # Release the publication lock before bounded container cleanup so a docker stall never holds it.
+  exec 9>&- 2>/dev/null || true
+  if [ -n "$cid" ]; then
+    timeout -k "$kill_grace" "$cmd_timeout" docker rm -f "$cid" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -178,7 +220,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 DOCKER
 
-build_out=$(docker build -q -t agent-run-local-rootfs:latest "$work")
+build_out=$(run_timed "docker build" "$build_timeout" docker build -q -t agent-run-local-rootfs:latest "$work")
 case "$build_out" in
   sha256:*)
     raw_id=${build_out#sha256:}
@@ -204,7 +246,10 @@ id=${raw_id%"$rest"}
 
 mkdir -p "$store"
 exec 9>"$store/.publish.lock"
-flock 9
+if ! flock -w "$lock_timeout" 9; then
+  echo "agent-run-local-rootfs: timed out waiting for publication lock ($store/.publish.lock) after ${lock_timeout}s" >&2
+  exit 1
+fi
 
 gen=""
 if [ -L "$store/current" ]; then
@@ -232,11 +277,11 @@ fi
 if [ -z "$gen" ]; then
   tmp=$(mktemp -d "$store/.build-XXXXXX")
   export_tar="$work/rootfs.tar"
-  cid=$(docker create "$image_id")
-  docker export "$cid" > "$export_tar"
-  docker rm "$cid" >/dev/null
+  cid=$(run_timed "docker create" "$cmd_timeout" docker create "$image_id")
+  run_timed "docker export" "$cmd_timeout" docker export "$cid" > "$export_tar"
+  run_timed "docker rm" "$cmd_timeout" docker rm "$cid" >/dev/null
   cid=""
-  tar -x -f "$export_tar" -C "$tmp" --no-same-owner --no-same-permissions \
+  run_timed "tar extract" "$cmd_timeout" tar -x -f "$export_tar" -C "$tmp" --no-same-owner --no-same-permissions \
     --exclude='dev' --exclude='dev/*' --exclude='./dev' --exclude='./dev/*'
   rm -f "$export_tar"
   # Only regular files, directories and symlinks; no setuid/setgid; nothing writable but by us.

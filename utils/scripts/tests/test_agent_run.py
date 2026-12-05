@@ -175,6 +175,9 @@ def make_fake_rootfs(root):
     bin_link = root / "bin"
     if not os.path.lexists(bin_link):
         bin_link.symlink_to("usr/bin")
+    marker = root / ".agent-run-image-id"
+    marker.write_text("sha256:" + "a" * 64 + "\n")
+    os.chmod(marker, 0o644)
     return root
 
 
@@ -2536,7 +2539,7 @@ def test_local_profile_integrity_preserves_failure_states(repo, environment, mon
     monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
     snapshots = iter([{"local_profile_inputs": "before"}, {"local_profile_inputs": "after"}])
     monkeypatch.setattr(runner, "profile_snapshot", lambda: next(snapshots))
-    monkeypatch.setattr(runner, "verify_local", lambda *args: dict(
+    monkeypatch.setattr(runner, "verify_local", lambda *args, **kw: dict(
         model_ok=True, effort_ok=True, sandbox_ok=True, issues=[]))
 
     def finish(command, cwd, run, *args, **kwargs):
@@ -3494,7 +3497,7 @@ def test_a3_patch_precedes_transcript_verification(repo, environment, monkeypatc
                                                       "summary": "ok", "blockers": []})
         return 0, None
 
-    def verify(run, meta):
+    def verify(run, meta, **kw):
         assert b"+before verification" in runner.read_bytes(run / "result.patch")
         raise ValueError("stop after observing patch")
 
@@ -6092,6 +6095,48 @@ def test_local_rootfs_validation(tmp_path, monkeypatch):
     py.symlink_to("python3.13")
     assert runner.local_rootfs() == rootfs.resolve()
 
+    # Release-audit item 2: require a well-formed sha256 .agent-run-image-id digest marker.
+    marker = rootfs / ".agent-run-image-id"
+    valid_digest = marker.read_text()
+
+    # Legacy generation (missing marker) via AGENT_RUN_LOCAL_ROOTFS is refused, pointing to agent-run-local-rootfs.
+    marker.unlink()
+    with pytest.raises(RuntimeError, match="agent-run-local-rootfs"):
+        runner.local_rootfs()
+
+    # Malformed digests are refused.
+    for bad in ("", "sha256:abcdef012345", "a" * 64, "sha256:" + "g" * 64, valid_digest + "extra\n"):
+        marker.write_text(bad)
+        os.chmod(marker, 0o644)
+        with pytest.raises(RuntimeError, match="agent-run-local-rootfs"):
+            runner.local_rootfs()
+
+    # Group-writable marker is refused.
+    marker.write_text(valid_digest)
+    os.chmod(marker, 0o664)
+    with pytest.raises(RuntimeError, match="agent-run-local-rootfs"):
+        runner.local_rootfs()
+
+    # Symlink marker is refused even when pointing to a valid digest file.
+    outside_marker = tmp_path / "outside-marker"
+    outside_marker.write_text(valid_digest)
+    os.chmod(outside_marker, 0o644)
+    marker.unlink()
+    marker.symlink_to(outside_marker)
+    with pytest.raises(RuntimeError, match="agent-run-local-rootfs"):
+        runner.local_rootfs()
+
+    # FIFO marker is refused without blocking.
+    marker.unlink()
+    os.mkfifo(marker)
+    with pytest.raises(RuntimeError, match="agent-run-local-rootfs"):
+        runner.local_rootfs()
+
+    marker.unlink()
+    marker.write_text(valid_digest)
+    os.chmod(marker, 0o644)
+    assert runner.local_rootfs() == rootfs.resolve()
+
 
 @pytest.mark.parametrize("source", ["home", "xdg", "override", "missing"])
 def test_host_local_rootfs_survives_fixture_env_redirection(tmp_path, monkeypatch, source):
@@ -7971,5 +8016,364 @@ def test_local_rootfs_builder_digest_hidden_entries_and_prune(tmp_path):
     remaining2 = {p.name for p in store.iterdir() if p.is_dir() and not p.is_symlink()}
     assert remaining2 == {gen_c.name, gen_h4.name}
     assert os.readlink(store / "current") == gen_c.name
+
+
+# --- Release-audit round-1 repair tests ---
+
+def test_extract_child_export_and_verify_local_honour_deadline_and_cancel(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe
+):
+    # 1a. Direct unit test: extract_child_export aborts promptly on deadline and cancel without leaving partial files.
+    archive = tmp_path / "export.tar"
+    members = [(f"sessions/part-{i}.txt", "file", b"x" * 1024) for i in range(40)]
+    members.append((".export-complete", "fifo", b""))
+    _tar(archive, members)
+
+    t = [100.0]
+    real_monotonic = time.monotonic
+
+    def fake_monotonic():
+        t[0] += 0.1
+        return t[0]
+
+    monkeypatch.setattr(runner.time, "monotonic", fake_monotonic)
+    target_to = tmp_path / "out-timeout"
+    target_to.mkdir()
+    with pytest.raises(TimeoutError, match="timed out"):
+        runner.extract_child_export(archive, target_to, deadline=100.5)
+    assert len(list((target_to / "sessions").glob("*.txt"))) < 40
+
+    monkeypatch.setattr(runner.time, "monotonic", real_monotonic)
+    checks = [0]
+
+    def cancel_after_three():
+        checks[0] += 1
+        return checks[0] >= 4
+
+    target_cancel = tmp_path / "out-cancel"
+    target_cancel.mkdir()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        runner.extract_child_export(archive, target_cancel, cancelled=cancel_after_three)
+    assert len(list((target_cancel / "sessions").glob("*.txt"))) < 40
+
+    # 1b. End-to-end: large valid transcript with deadline passing mid-verification -> timeout, NOT ok (and NOT unverified).
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    model = "test-local"
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps({"summary": "ok", "findings": []})}],
+    }
+    filler_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "toolUse",
+        "content": [{"type": "text", "text": "scanning " + ("a" * 120)}],
+    }
+    transcript_lines = [
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+    ]
+    transcript_lines.extend(json.dumps({"type": "message", "message": filler_msg}) for _ in range(800))
+    transcript_lines.append(json.dumps({"type": "message", "message": final_msg}))
+    transcript_bytes = ("\n".join(transcript_lines) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-big"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def make_valid_export_exec(on_verify_tick=None):
+        def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+            meta["sandbox_argv"] = list(command)
+            run_path = Path(str(run))
+            (run_path / "events.jsonl").write_text(events_text)
+            (run_path / "stderr.log").write_text("")
+            _tar(run_path / "child-export.tar", [
+                ("sessions/2026_s-big.jsonl", "file", transcript_bytes),
+                (".export-complete", "fifo", b""),
+            ])
+            if on_verify_tick is not None:
+                on_verify_tick(run_path, deadline)
+            return 0, None
+        return _exec
+
+    # Advance runner.time.monotonic() past deadline once verify_local starts reading the transcript.
+    real_jsonl = runner.jsonl
+    clock = [1000.0]
+
+    def ticking_jsonl(path, issues, **kw):
+        in_transcript = str(path).endswith("s-big.jsonl")
+        for idx, rec in enumerate(real_jsonl(path, issues, **kw), 1):
+            if in_transcript and idx == 120:
+                clock[0] += 50.0  # pass the 10 s deadline mid-verification
+            yield rec
+
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner, "jsonl", ticking_jsonl)
+    monkeypatch.setattr(runner, "execute", make_valid_export_exec())
+    runs_to = tmp_path / "runs-mid-verify-timeout"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_to))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    assert code == 1
+    meta = json.loads(next(runs_to.glob("*/meta.json")).read_text())
+    assert meta["state"] == "timeout", meta
+    assert not (next(runs_to.glob("*/meta.json")).parent / "result.json").exists()
+
+    # 1c. End-to-end: cancel.requested written mid-verification -> cancelled promptly, not ok.
+    clock[0] = 2000.0
+    active_run = []
+    seen_records = [0]
+
+    def cancelling_jsonl(path, issues, **kw):
+        in_transcript = str(path).endswith("s-big.jsonl")
+        for idx, rec in enumerate(real_jsonl(path, issues, **kw), 1):
+            if in_transcript:
+                seen_records[0] = idx
+                if idx == 100 and active_run:
+                    (active_run[0] / "cancel.requested").write_text("cancel\n")
+            yield rec
+
+    monkeypatch.setattr(runner, "jsonl", cancelling_jsonl)
+    monkeypatch.setattr(runner, "execute", make_valid_export_exec(on_verify_tick=lambda rp, _dl: active_run.append(rp)))
+    runs_cancel = tmp_path / "runs-mid-verify-cancel"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_cancel))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "60"])
+    assert code == 1
+    meta_cancel = json.loads(next(runs_cancel.glob("*/meta.json")).read_text())
+    assert meta_cancel["state"] == "cancelled", meta_cancel
+    # Stopped well before reading all 803 records.
+    assert seen_records[0] < 300, seen_records[0]
+
+
+@pytest.mark.parametrize("case,expected_state", [
+    ("model_change_mismatch", "unverified"),
+    ("model_change_fallback", "unverified"),
+    ("effort_change_mismatch", "unverified"),
+    ("assistant_model_mismatch", "unverified"),
+    ("partial_missing_effort_and_assistant", "timeout"),
+])
+def test_local_timeout_classification_mismatch_is_unverified_not_timeout(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, case, expected_state
+):
+    # Release-audit item 3: model/effort mismatch in transcript is an integrity failure -> unverified,
+    # never timeout; only missing/partial transcript/result may become timeout on OMP time-limit signal.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    model = "test-local"
+    aborted_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "aborted",
+        "content": [{"type": "text", "text": "partial unfinished reply"}],
+    }
+    if case == "model_change_mismatch":
+        records = [
+            {"type": "model_change", "model": "vllm/other-model", "resolvedModelIsFallback": False},
+            {"type": "thinking_level_change", "thinkingLevel": "medium"},
+            {"type": "message", "message": aborted_msg},
+        ]
+    elif case == "model_change_fallback":
+        records = [
+            {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": True},
+            {"type": "thinking_level_change", "thinkingLevel": "medium"},
+            {"type": "message", "message": aborted_msg},
+        ]
+    elif case == "effort_change_mismatch":
+        records = [
+            {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+            {"type": "thinking_level_change", "thinkingLevel": "high"},
+            {"type": "message", "message": aborted_msg},
+        ]
+    elif case == "assistant_model_mismatch":
+        wrong_msg = dict(aborted_msg, model="other-model")
+        records = [
+            {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+            {"type": "thinking_level_change", "thinkingLevel": "medium"},
+            {"type": "message", "message": wrong_msg},
+        ]
+    else:  # partial_missing_effort_and_assistant
+        records = [
+            {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+        ]
+
+    transcript_bytes = ("\n".join(json.dumps(r) for r in records) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s1"}),
+        json.dumps({"type": "message_end", "message": aborted_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s1.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return runner.LOCAL_OMP_TIMEOUT_EXIT, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-{case}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    assert code == 1
+    meta = json.loads(next(runs_dir.glob("*/meta.json")).read_text())
+    assert meta["state"] == expected_state, (case, meta)
+
+
+def test_verify_local_extracts_indented_final_report_after_indented_drafts(tmp_path):
+    # Release-audit item 4: 57-line reply with 8 indented draft JSON objects, a prose transition,
+    # then an indented final JSON report (with >8 nested indented objects so old sample(16) dropped it).
+    lines = ["Reviewing drafts before writing the final report:"]
+    for i in range(8):
+        lines.append(f'  {{"draft": {i}, "ok": false}}')
+    lines.append("Done refining. Here is the final report:")
+    final_report = {
+        "verdict": "ok",
+        "summary": "final audited report",
+        "candidate": "abc123",
+        "details": [{"id": i, "status": "clean"} for i in range(10)],
+    }
+    indented_final = "\n".join("  " + ln for ln in json.dumps(final_report, indent=2).splitlines())
+    lines.extend(indented_final.splitlines())
+    assert len(lines) == 57, len(lines)
+
+    case_dir = tmp_path / "audit-57-lines"
+    _local_reply(case_dir, "\n".join(lines))
+    assert json.loads((case_dir / "result.json").read_text()) == final_report
+
+    # Also verify adversarial many-candidate reply stays bounded and fast.
+    adversarial = "Prose:\n" + ('  {"draft": 1}\n' * 6000) + "  {not-json}"
+    started = time.monotonic()
+    with pytest.raises(ValueError):
+        _local_reply(tmp_path / "adversarial-many-openers", adversarial)
+    assert time.monotonic() - started < 2.0
+
+
+def test_local_rootfs_builder_lock_and_command_timeouts(tmp_path):
+    # Release-audit item 5: bound lock wait (flock -w) and docker/tar commands (timeout),
+    # clean up on expiry, and never leave .publish.lock held after a stall.
+    import fcntl
+
+    script = BIN / "executable_agent-run-local-rootfs"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    xdg_data = tmp_path / "xdg"
+    work_tmp = tmp_path / "tmp"
+    work_tmp.mkdir()
+    store = xdg_data / "agent-run/local-rootfs"
+    log = tmp_path / "docker.log"
+    tar_src = tmp_path / "export.tar"
+    _make_rootfs_tar(tar_src)
+    real_tar = shutil.which("tar")
+
+    (fake_bin / "docker").write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {str(log)!r}\n"
+        "cmd=$1; shift\n"
+        "case \"$cmd\" in\n"
+        "  build)\n"
+        "    if [ \"${STALL_CMD:-}\" = build ]; then exec sleep 30; fi\n"
+        "    echo \"${FAKE_IMAGE_ID}\"\n"
+        "    ;;\n"
+        "  create)\n"
+        "    if [ \"${STALL_CMD:-}\" = create ]; then exec sleep 30; fi\n"
+        "    echo \"fake-cid-$1\"\n"
+        "    ;;\n"
+        "  export)\n"
+        "    if [ \"${STALL_CMD:-}\" = export ]; then\n"
+        "      (sleep 2 </dev/null >/dev/null 2>&1 &)\n"
+        "      trap '' TERM\n"
+        "      exec sleep 30\n"
+        "    fi\n"
+        "    cat \"$FAKE_EXPORT_TAR\"\n"
+        "    ;;\n"
+        "  rm) exit 0 ;;\n"
+        "esac\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    (fake_bin / "tar").write_text(
+        "#!/bin/sh\n"
+        "if [ \"${STALL_CMD:-}\" = tar ]; then exec sleep 30; fi\n"
+        f"exec {real_tar!r} \"$@\"\n"
+    )
+    (fake_bin / "tar").chmod(0o755)
+    (fake_bin / "bwrap").write_text("#!/bin/sh\nexit 0\n")
+    (fake_bin / "bwrap").chmod(0o755)
+
+    def run_builder(**extra_env):
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "XDG_DATA_HOME": str(xdg_data),
+            "TMPDIR": str(work_tmp),
+            "FAKE_EXPORT_TAR": str(tar_src),
+            "AGENT_RUN_ROOTFS_LOCK_TIMEOUT": "0.3",
+            "AGENT_RUN_ROOTFS_BUILD_TIMEOUT": "0.3",
+            "AGENT_RUN_ROOTFS_CMD_TIMEOUT": "0.3",
+            "AGENT_RUN_ROOTFS_KILL_GRACE": "0.2",
+            **extra_env,
+        }
+        return subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, timeout=15)
+
+    def assert_lock_free():
+        lock_file = store / ".publish.lock"
+        if not lock_file.exists():
+            return
+        with open(lock_file, "r+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+    # 5a. Held publication lock triggers flock -w timeout with clear error message.
+    store.mkdir(parents=True, exist_ok=True)
+    digest_lock = "sha256:aa11223344556677889900aabbccddeeff0011223344556677889900aabbcc01"
+    with open(store / ".publish.lock", "w") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        try:
+            started = time.monotonic()
+            res = run_builder(FAKE_IMAGE_ID=digest_lock)
+            elapsed = time.monotonic() - started
+        finally:
+            fcntl.flock(holder, fcntl.LOCK_UN)
+    assert res.returncode != 0 and elapsed < 5.0
+    assert "publication lock" in res.stderr and "timed out" in res.stderr
+    assert not list(work_tmp.iterdir())
+
+    # 5b. Stalls in docker build / create / export (ignoring SIGTERM) / tar all time out,
+    # clean up temp files & container, and leave .publish.lock unlocked.
+    for idx, stall in enumerate(("build", "create", "export", "tar"), 1):
+        digest = f"sha256:bb{idx:02d}223344556677889900aabbccddeeff0011223344556677889900aabbcc{idx:02d}"
+        log.write_text("")
+        started = time.monotonic()
+        res = run_builder(FAKE_IMAGE_ID=digest, STALL_CMD=stall)
+        elapsed = time.monotonic() - started
+        assert res.returncode != 0 and elapsed < 5.0, (stall, res.returncode, elapsed, res.stderr)
+        assert "timed out" in res.stderr, (stall, res.stderr)
+        assert not list(store.glob(".build-*")) and not list(store.glob(".current.*"))
+        assert not list(work_tmp.iterdir())
+        assert_lock_free()
+        if stall == "export":
+            assert f"rm -f fake-cid-{digest}" in log.read_text(), log.read_text()
+
+    # 5c. Subsequent normal build succeeds immediately (proving lock was never left held).
+    digest_ok = "sha256:cc00223344556677889900aabbccddeeff0011223344556677889900aabbcc99"
+    res = run_builder(FAKE_IMAGE_ID=digest_ok)
+    assert res.returncode == 0, res.stderr
+    built = Path(res.stdout.strip())
+    assert built.is_dir() and (built / ".agent-run-image-id").read_text().strip() == digest_ok
+
 
 

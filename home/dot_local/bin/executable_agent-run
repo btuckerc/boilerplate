@@ -132,7 +132,17 @@ DISABLE_FLAGS = ["--disable", "hooks", "--disable", "multi_agent", "--disable", 
 CLAUDE_TOOLS = {"Read", "Grep", "Glob", "WebSearch", "WebFetch", "StructuredOutput"}
 LOCAL_TOOLS = ("read", "edit", "write", "grep", "glob")
 WORKER_LANES = ("sol", "local", "neon")  # each returns result.patch from its own worktree
-LOCAL_ASK_TOOLS = ("read", "grep", "glob")
+# The read-only consult may run commands (bash) to check a claim: inside the sandbox below there
+# is no network, every input is read-only, and only /tmp, /run and ~/.cache are scratch.
+LOCAL_ASK_TOOLS = ("read", "grep", "glob", "bash")
+# The sandbox starts from an empty environment plus these (PATH is set separately), so a command
+# cannot read credentials or session identity from the director's environment.
+LOCAL_ENV_KEEP = ("HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+                  "AGENT_RUN_CHILD", "AGENT_LOCAL_ONLY", "GIT_OPTIONAL_LOCKS", "DISABLE_AUTOUPDATER",
+                  "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+# A runaway command must not push nous into the OOM killer, which could pick the inference server:
+# the guardian starts the sandbox in a transient user scope with these limits (Linux, systemd).
+LOCAL_SCOPE_LIMITS = ("MemoryMax=8G", "MemorySwapMax=0", "TasksMax=512")
 MAX_WORKER_BYTES = 512 * 1024 * 1024
 MAX_JSONL_LINE = 16 * 1024 * 1024
 WORKER_READ_BYTES = contextvars.ContextVar("worker_read_bytes", default=None)
@@ -450,7 +460,12 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None):
     # explicit inputs. Nothing else on the host (home, /var, /srv, ...) exists inside, so no
     # host socket, FIFO or file outside those trees can be reached. No host network either:
     # the only way out is the model relay below.
-    command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net"]
+    command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net",
+               "--clearenv", "--setenv", "TMPDIR", "/tmp"]
+    env = child_env()
+    for key in LOCAL_ENV_KEEP:
+        if key in env:
+            command += ["--setenv", key, env[key]]
     shown = set()
 
     def bind(label, source, target=None, *, flag="--ro-bind", allow_private=False):
@@ -1767,7 +1782,15 @@ def local_guard(command):
         # --die-with-parent is mandatory: killing this guardian kills the sandbox.
         if "--die-with-parent" not in command:
             raise ValueError("local sandbox must die with its guardian")
-        proc = subprocess.Popen(command, close_fds=True, start_new_session=True)
+        # systemd-run --scope execs the sandbox in place: the guardian stays bwrap's parent.
+        scope = shutil.which("systemd-run", path="/usr/bin:/bin") if sys.platform.startswith("linux") else None
+        if scope:
+            env = {**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
+            command = [scope, "--user", "--scope", "--quiet", "--collect",
+                       *(arg for limit in LOCAL_SCOPE_LIMITS for arg in ("-p", limit)), "--", *command]
+        else:
+            env = None
+        proc = subprocess.Popen(command, close_fds=True, start_new_session=True, env=env)
         expected = process_start(proc.pid)
         while proc.poll() is None:
             if stopping[0]:
@@ -2411,6 +2434,10 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             prompt += "\nBrief:\n" + brief.decode()
             if lane == "ask":
                 prompt += "\nThis is a read-only consult/extraction. Make no changes.\n"
+                if omp:
+                    prompt += ("You may run commands (bash) in a sandbox with no network, read-only inputs and "
+                               "/tmp as scratch. Before you claim how a library, runtime or the code behaves, check "
+                               "it with a short command (e.g. python3 -c) when one can settle it.\n")
         prompt += "\nOutput schema:\n" + json.dumps(schema) + "\n"
         atomic_bytes(run / "prompt.md", prompt.encode())
         if omp:
@@ -3185,7 +3212,8 @@ LANE_HELP = {
              "privacy (zero-cloud work starts in omp-local)",
     "ask": "read-only consult, model by question: neon (fast, precise), astra (high-consequence design or lifecycle), "
            "sol (a repro or invariant), opus (fresh-context skeptic), fable (visual craft), luna (bounded extraction), "
-           "local (zero-cloud; reads only --repo and --add-dir, not the brief's folder, nothing under /tmp or /run)",
+           "local (zero-cloud; reads only --repo and --add-dir, not the brief's folder, nothing under /tmp or /run; "
+           "may run commands in its sandbox: no network, read-only inputs, empty environment, 8 GB/512 tasks)",
     "audit": "release audit of one exact commit (strict PASS/BLOCK/UNVERIFIED); result.json is the publish receipt",
     "list": "recent runs and their states", "show": "one run's receipt and result path",
     "cancel": "stop a run", "gc": "remove a finished run's worktree and temporary files (receipts stay)",

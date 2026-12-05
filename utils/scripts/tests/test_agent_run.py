@@ -4340,7 +4340,7 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
         assert ("--ro-bind", str(evidence), str(evidence)) in mounts
         assert all(source != str(brief.parent) for _, source, _ in mounts)
         assert cwd == export and command[command.index("--chdir") + 1] == str(export)
-        assert command[command.index("--tools") + 1] == "read,grep,glob"
+        assert command[command.index("--tools") + 1] == "read,grep,glob,bash"
         assert command[command.index("--max-time") + 1] == "1800"
         assert meta["lane"] == "ask" and meta["sandbox"] == "bwrap" and meta["child"]["harness"] == "omp"
         assert meta["model"] == "test-local" and meta["worktree"] is None
@@ -4411,7 +4411,7 @@ def test_verify_local_rejects_result_event_from_another_model(tmp_path):
     write_records(tmp_path / "events.jsonl", [{"type": "session", "id": "session"},
                                              {"type": "message_end", "message": dict(message, model="other")}])
     meta = {"lane": "ask", "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,grep,glob"],
+            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,grep,glob,bash"],
             "child": {"transcript_path": None}}
     verification = runner.verify_local(tmp_path, meta)
     assert "local events model mismatch" in verification["issues"]
@@ -4449,7 +4449,7 @@ def test_verify_local_refuses_prose_after_the_object(tmp_path):
     write_records(tmp_path / "events.jsonl", [{"type": "session", "id": "session"},
                                              {"type": "message_end", "message": message}])
     meta = {"lane": "ask", "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,grep,glob"],
+            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,grep,glob,bash"],
             "child": {"transcript_path": None}}
     with pytest.raises(ValueError):
         runner.verify_local(tmp_path, meta)
@@ -4643,7 +4643,7 @@ def test_verify_local_keeps_a_final_array_for_the_schema_to_judge(tmp_path):
      "local events model mismatch"),
     ({"type": "turn_end", "message": {"role": "assistant", "provider": "vllm", "model": "local-model",
                                       "content": [{"type": "toolCall", "name": "edit"}]}}, "prohibited tool in events: edit"),
-    ({"type": "tool_execution_update", "toolCallId": "t", "toolName": "bash"}, "prohibited tool in events: bash"),
+    ({"type": "tool_execution_update", "toolCallId": "t", "toolName": "write"}, "prohibited tool in events: write"),
     ({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_end", "toolCall": {"type": "toolCall", "name": "write"}}},
      "prohibited tool in events: write"),
     ({"type": "agent_end", "messages": [{"role": "assistant", "provider": "vllm", "model": "other", "content": []}]},
@@ -5252,8 +5252,9 @@ def test_local_sandbox_skips_a_mise_shim_and_refuses_dotdot(tmp_path, monkeypatc
     (tmp_path / "b").mkdir()
     command = runner.local_sandbox(None, tmp_path / "run", tmp_path / "b")
     assert ["--ro-bind", str(real), str(real)] == command[command.index(str(real)) - 1:command.index(str(real)) + 2]
-    assert str(shims) not in command[:command.index("--setenv")] and str(tmp_path / "mise") not in command
-    assert command[command.index("--setenv") + 2].split(os.pathsep)[0] == str(real)
+    path_at = next(i for i in range(len(command) - 1) if command[i:i + 2] == ["--setenv", "PATH"])
+    assert str(shims) not in command[:path_at] and str(tmp_path / "mise") not in command
+    assert command[path_at + 2].split(os.pathsep)[0] == str(real)
     with pytest.raises(ValueError, match="contains '..'"):
         runner.local_sandbox(None, tmp_path / "run", tmp_path / "a/../b")
 
@@ -5311,3 +5312,67 @@ def test_installed_agy_agents_offer_exactly_the_tools_the_receipt_allows(lane):
     tools = re.search(r"^tools: \[(.*)\]$", text, re.M).group(1).split(", ")
     assert tuple(tools) == runner.AGY_TOOLS[lane] and "excludeDefaultComponents" not in text
     assert not set(tools) & runner.AGY_SPAWN_TOOLS
+
+
+def test_local_ask_offers_bash_and_worker_does_not():
+    assert "bash" in runner.LOCAL_ASK_TOOLS
+    assert "bash" not in runner.LOCAL_TOOLS
+
+
+def test_local_sandbox_clears_the_environment(audit_sandbox, monkeypatch):
+    monkeypatch.setenv("AGENT_RUN_FAKE_SECRET", "s3cret")
+    monkeypatch.setenv("OMP_AUTH_BROKER_TOKEN", "broker")
+    command = runner.local_sandbox(audit_sandbox[1], audit_sandbox[2])
+    assert "--clearenv" in command and command.index("--clearenv") < command.index("--setenv")
+    assert "s3cret" not in command and "broker" not in command
+    sandbox_child(audit_sandbox,
+                  "import os\n"
+                  "assert 'AGENT_RUN_FAKE_SECRET' not in os.environ, os.environ\n"
+                  "assert 'OMP_AUTH_BROKER_TOKEN' not in os.environ\n"
+                  "assert 'DBUS_SESSION_BUS_ADDRESS' not in os.environ\n"
+                  "assert os.environ['TMPDIR'] == '/tmp' and os.environ['HOME']\n"
+                  "assert set(os.environ) <= {'PATH', 'PWD', 'TMPDIR', *" + repr(runner.LOCAL_ENV_KEEP) + "}, sorted(os.environ)\n")
+
+
+def test_local_guard_starts_the_sandbox_in_a_limited_scope(monkeypatch):
+    seen = {}
+
+    class Proc:
+        pid = 4242
+        returncode = 0
+        def poll(self):
+            return 0
+        def wait(self, timeout=None):
+            return 0
+
+    def popen(argv, **kwargs):
+        seen["argv"], seen["env"] = argv, kwargs.get("env")
+        return Proc()
+
+    monkeypatch.setattr(runner.sys, "platform", "linux")
+    monkeypatch.setattr(runner.shutil, "which", lambda name, path=None: "/usr/bin/systemd-run" if name == "systemd-run" else None)
+    monkeypatch.setattr(runner.subprocess, "Popen", popen)
+    monkeypatch.setattr(runner, "process_start", lambda pid: "start")
+    sandbox = ["/usr/bin/bwrap", "--die-with-parent", "true"]
+    assert runner.local_guard(sandbox) == 0
+    argv = seen["argv"]
+    assert argv[0] == "/usr/bin/systemd-run" and argv[argv.index("--") + 1:] == sandbox
+    assert {"--user", "--scope"} <= set(argv)
+    for limit in runner.LOCAL_SCOPE_LIMITS:
+        assert ["-p", limit] in [argv[i:i + 2] for i in range(len(argv) - 1)]
+    assert seen["env"]["XDG_RUNTIME_DIR"] == f"/run/user/{os.getuid()}"
+
+
+def test_real_local_guard_runs_in_a_user_scope(audit_sandbox):
+    import shutil
+    if not shutil.which("systemd-run", path="/usr/bin:/bin"):
+        pytest.skip("systemd-run unavailable")
+    _, worktree, run, _ = audit_sandbox
+    (run / "prompt.md").write_text("brief")
+    script = run / "child/scope.py"
+    script.write_text("from pathlib import Path\n"
+                      "Path('cgroup.txt').write_text(Path('/proc/self/cgroup').read_text())\n")
+    command = runner.local_sandbox(worktree, run) + [sys.executable, "-I", str(script)]
+    code, terminal = runner.execute(command, worktree, run, {"lane": "local"}, time.monotonic() + 10, [False])
+    assert code == 0 and terminal is None
+    assert ".scope" in (worktree / "cgroup.txt").read_text()

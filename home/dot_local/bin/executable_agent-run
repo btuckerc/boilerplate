@@ -144,14 +144,18 @@ LOCAL_ENV_KEEP = ("HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "LC_C
 # a sandbox that offers bash starts in a transient user scope with these limits (Linux, systemd),
 # and refuses to start without one.
 LOCAL_SCOPE_LIMITS = ("MemoryMax=8G", "MemorySwapMax=0", "TasksMax=512")
-# run/child is the only host-backed directory the consult can write: the guardian stops the sandbox
-# when it holds more than this, so a command cannot fill the host disk.
+# A shell consult writes run/child on a private tmpfs under /run/user/<uid>, whose pages count
+# against the scope's memory limit; after exit the runner copies at most this much (regular files
+# only) into the run and removes the tmpfs copy. Its captured stdout+stderr are capped too, and no
+# file it writes can exceed LOCAL_FILE_LIMIT (prlimit), so nothing it does can fill the host disk.
 LOCAL_CHILD_BUDGET_BYTES = 128 * 1024 * 1024
 LOCAL_CHILD_BUDGET_ENTRIES = 20_000
-MAX_JSONL_RECORDS = 200_000  # a transcript has thousands; bounds host memory while verifying
+LOCAL_STREAM_BUDGET = 128 * 1024 * 1024
+LOCAL_FILE_LIMIT = 256 * 1024 * 1024
+LOCAL_MAX_JSONL_RECORDS = 500_000  # Local transcripts so far peak near 75,000 records
 MAX_JSONL_ISSUES = 20
-RELAY_MAX_CONNECTIONS = 8  # concurrent model connections per run; the server batches 4
-RELAY_IDLE_SECONDS = 1200  # a connection silent this long is closed
+RELAY_MAX_CONNECTIONS = 4  # concurrent model connections per run; the server batches 4
+RELAY_IDLE_SECONDS = 1200  # a connection silent this long in both directions is closed
 MAX_WORKER_BYTES = 512 * 1024 * 1024
 MAX_JSONL_LINE = 16 * 1024 * 1024
 WORKER_READ_BYTES = contextvars.ContextVar("worker_read_bytes", default=None)
@@ -400,9 +404,20 @@ def model_relay(endpoint):
     server.listen(16)
     atexit.register(shutil.rmtree, folder, True)
 
-    def pump(src, dst):
+    def pump(src, dst, active):
+        # A streamed reply keeps the connection busy in one direction only: close it when
+        # neither direction has moved for RELAY_IDLE_SECONDS, never on one side's silence.
         try:
-            while data := src.recv(65536):
+            while True:
+                try:
+                    data = src.recv(65536)
+                except TimeoutError:
+                    if time.monotonic() - active[0] >= RELAY_IDLE_SECONDS:
+                        break
+                    continue
+                if not data:
+                    break
+                active[0] = time.monotonic()
                 dst.sendall(data)
         except OSError:
             pass
@@ -418,14 +433,16 @@ def model_relay(endpoint):
         try:
             try:
                 upstream = socket.create_connection((host, port), timeout=10)
-                upstream.settimeout(RELAY_IDLE_SECONDS)
-                conn.settimeout(RELAY_IDLE_SECONDS)
+                poll = min(30, RELAY_IDLE_SECONDS)
+                upstream.settimeout(poll)
+                conn.settimeout(poll)
             except OSError:
                 conn.close()
                 return
-            back = threading.Thread(target=pump, args=(upstream, conn), daemon=True)
+            active = [time.monotonic()]
+            back = threading.Thread(target=pump, args=(upstream, conn, active), daemon=True)
             back.start()
-            pump(conn, upstream)
+            pump(conn, upstream, active)
             back.join()
             conn.close()
             upstream.close()
@@ -471,7 +488,7 @@ SYSTEM_DIRS = ("usr", "etc", "opt", "bin", "sbin", "lib", "lib32", "lib64", "lib
 RELAY_PORT = 8080  # unprivileged loopback port inside the sandbox's own network namespace
 
 
-def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, shell=False):
+def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, shell=False, child_source=None):
     """Mount worker output or read-only consult inputs, plus private OMP overlays."""
     # Only absolute PATH entries: a relative one would resolve against the director's cwd.
     search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
@@ -552,7 +569,16 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     child = run / "child"
     child.mkdir(exist_ok=True)
     bind("local run", run)
-    bind("local child directory", child, flag="--bind")
+    if child_source is None:
+        bind("local child directory", child, flag="--bind")
+    else:
+        # A shell consult writes run/child on its private tmpfs (see tmpfs_child); the runner
+        # exports a bounded copy into the real run/child after exit.
+        source = Path(child_source)
+        info = os.lstat(source)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError(f"Local child source {source} is not a private directory")
+        command += ["--bind", str(source), str(child)]
     if worktree is None:
         cwd = next(iter(inputs.values()))
     else:
@@ -632,10 +658,7 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     if probe.returncode:
         raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr.strip())
     if shell:
-        prefix, env = scope_prefix()
-        probe = subprocess.run(prefix + ["/bin/true"], env=env, capture_output=True, text=True, cwd="/")
-        if probe.returncode:
-            raise RuntimeError("Local resource scope (systemd-run --user) failed: " + probe.stderr.strip())
+        probe_scope()
     return command
 
 
@@ -1202,7 +1225,7 @@ def validate(value, schema, root=None, path="$", depth=0):
             raise ValueError(f"{path}: multipleOf failed")
 
 
-def jsonl(path, issues, *, root=None):
+def jsonl(path, issues, *, root=None, max_records=None):
     try:
         with open_read(path, root=root) as src:
             if os.fstat(src.fileno()).st_size > MAX_WORKER_BYTES:
@@ -1212,7 +1235,7 @@ def jsonl(path, issues, *, root=None):
             bad = 0
             while line := src.readline(MAX_JSONL_LINE + 1):
                 n += 1
-                if n > MAX_JSONL_RECORDS:
+                if max_records is not None and n > max_records:
                     raise ValueError("worker JSONL record limit exceeded")
                 total += len(line)
                 consume_worker_bytes(len(line))
@@ -1351,29 +1374,34 @@ def verify_codex(run, meta):
     return verification
 
 
-def verify_messages(path, model, tools, issues, *, local=False, root=None):
-    messages = []
-    tools_ok = True
+def verify_messages(path, model, tools, issues, *, local=False, root=None, max_records=None):
+    # Constant state: the transcript can be large (and, for Local, written by the worker).
+    count = 0
+    model_ok = tools_ok = True
+    reported = set()
     if path and (path.is_file() if isinstance(path, DirPath) else Path(path).is_file()):
-        for record in jsonl(path, issues, root=root):
+        for record in jsonl(path, issues, root=root, max_records=max_records):
             message = record.get("message", {})
             if ((local and record.get("type") == "message" and message.get("role") == "assistant")
                     or (not local and record.get("type") == "assistant")):
                 if message.get("model") == "<synthetic>":
                     continue
-                messages.append(message)
+                count += 1
+                model_ok &= message.get("model") == model and (not local or message.get("provider") == "vllm")
                 for part in message.get("content", []):
                     if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"}:
                         if part.get("name") not in tools:
                             tools_ok = False
-                            issues.append("prohibited tool: " + str(part.get("name")))
-    if not messages:
+                            name = str(part.get("name"))[:80]
+                            if name not in reported and len(reported) < MAX_JSONL_ISSUES:
+                                reported.add(name)
+                                issues.append("prohibited tool: " + name)
+    if not count:
         issues.append("missing, empty or zero-assistant transcript")
-    model_ok = bool(messages) and all(m.get("model") == model and (
-        not local or m.get("provider") == "vllm") for m in messages)
+    model_ok = bool(count) and model_ok
     if not model_ok:
         issues.append("assistant transcript model mismatch or no assistant output")
-    return model_ok, bool(messages) and tools_ok
+    return model_ok, bool(count) and tools_ok
 
 
 def verify_claude(run, meta, cwd):
@@ -1626,7 +1654,10 @@ def verify_local(run, meta):
     if not verification["sandbox_ok"]:
         verification["issues"].append("local bwrap sandbox not attested")
     issues = verification["issues"]
-    messages = []
+    if meta.get("child_export_issue"):
+        issues.append(meta["child_export_issue"])
+    if meta.get("output_budget_exceeded"):
+        issues.append("Local stdout/stderr exceeded the output budget")
     sessions = set()
     transcript = None
     allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
@@ -1636,17 +1667,24 @@ def verify_local(run, meta):
         issues.append(f"local offered tools {offered!r}, expected {','.join(allowed)!r}")
     seen = set()
     def flag(issue):
-        if issue not in seen:
+        if issue not in seen and len(seen) < MAX_JSONL_ISSUES:
             seen.add(issue)
-            issues.append(issue)
+            issues.append(issue[:200])
     # Every assistant message in any event must show the attested model, and every
     # tool name anywhere in any event (nested updates included) an allowed tool.
-    for record in jsonl(run / "events.jsonl", issues):
-        if record.get("type") == "session" and isinstance(record.get("id"), str):
+    # Constant state: keep the count, token total and last assistant message, not every message.
+    count = tokens = 0
+    last = {}
+    for record in jsonl(run / "events.jsonl", issues, max_records=LOCAL_MAX_JSONL_RECORDS):
+        if record.get("type") == "session" and isinstance(record.get("id"), str) and len(sessions) < 2:
             sessions.add(record["id"])
         message = record.get("message")
         if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
-            messages.append(message)
+            count += 1
+            usage = message.get("usage")
+            total = usage.get("totalTokens", 0) if isinstance(usage, dict) else 0
+            tokens += total if isinstance(total, int) and not isinstance(total, bool) else 0
+            last = message
             if message.get("model") != meta["model"] or message.get("provider") != "vllm":
                 flag("local events model mismatch")
         for part in event_parts(record):  # assistant messages nested anywhere (agent_end.messages, ...)
@@ -1657,7 +1695,7 @@ def verify_local(run, meta):
             if name not in allowed:
                 tools_clean = False
                 flag("prohibited tool in events: " + str(name))
-    if not messages:
+    if not count:
         issues.append("local events have no assistant output")
     if len(sessions) == 1:
         session = sessions.pop()
@@ -1679,12 +1717,14 @@ def verify_local(run, meta):
     if not meta["child"]["transcript_path"]:
         issues.append("local transcript not found by session id")
     verification["model_ok"], verification["tools_ok"] = verify_messages(
-        transcript, meta["model"], set(allowed), issues, local=True, root=run / "child")
+        transcript, meta["model"], set(allowed), issues, local=True, root=run / "child",
+        max_records=LOCAL_MAX_JSONL_RECORDS)
     verification["tools_ok"] &= tools_clean
     # Streamed: the transcript is sandbox-writable, so never hold it all in host memory.
     changes = thinking = False
     changes_ok = thinking_ok = True
-    for record in (jsonl(transcript, issues, root=run / "child") if transcript else ()):
+    for record in (jsonl(transcript, issues, root=run / "child", max_records=LOCAL_MAX_JSONL_RECORDS)
+                   if transcript else ()):
         for name in event_tool_names(record):
             if name not in allowed:
                 verification["tools_ok"] = False
@@ -1701,10 +1741,10 @@ def verify_local(run, meta):
     for field in ("model_ok", "effort_ok"):
         if verification[field] is not True:
             issues.append(f"local {field}: missing or mismatched transcript attestation")
-    meta["tokens"] = sum((m.get("usage") or {}).get("totalTokens", 0) for m in messages)
-    if not messages or messages[-1].get("stopReason") != "stop":
+    meta["tokens"] = tokens
+    if not count or last.get("stopReason") != "stop":
         issues.append("local worker did not finish normally")
-    final = messages[-1] if messages else {}
+    final = last
     text = "\n".join(p.get("text", "") for p in final.get("content", []) if p.get("type") == "text").strip()
     # Master's extraction (a whole fence, a raw object, else the last fenced
     # block) plus one case seen in real replies: no fence, prose, then the raw
@@ -1830,31 +1870,83 @@ def scope_prefix():
             *(arg for limit in LOCAL_SCOPE_LIMITS for arg in ("-p", limit)), "--"], env
 
 
-def over_budget(roots):
-    """True once the writable trees hold more than the Local output budget (lstat, no symlink follow)."""
+def probe_scope():
+    """Fail fast (and within a bound) when the Local resource scope cannot be created."""
+    prefix, env = scope_prefix()
+    try:
+        probe = subprocess.run(prefix + ["/bin/true"], env=env, capture_output=True, text=True, cwd="/", timeout=30)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Local resource scope (systemd-run --user) did not start within 30 s") from None
+    if probe.returncode:
+        raise RuntimeError("Local resource scope (systemd-run --user) failed: " + probe.stderr.strip())
+
+
+def tmpfs_child(run):
+    """A private directory on the user runtime tmpfs for a shell consult's writable run/child."""
+    base = Path(f"/run/user/{os.getuid()}")
+    mounts = {}
+    with contextlib.suppress(OSError):
+        for line in Path("/proc/self/mounts").read_text().splitlines():
+            fields = line.split()
+            if len(fields) > 2:
+                mounts[fields[1]] = fields[2]
+    if mounts.get(str(base)) != "tmpfs" or base.is_symlink() or base.stat().st_uid != os.getuid():
+        raise RuntimeError(f"a Local sandbox with bash needs {base} on a private tmpfs for its output")
+    path = Path(tempfile.mkdtemp(prefix=f"agent-run-child-{run.name}-", dir=base))
+    atexit.register(shutil.rmtree, path, True)
+    return path
+
+
+def export_child(source, target):
+    """Copy at most the Local output budget of regular files from source into target; remove source.
+
+    Returns an issue string when the budget was exceeded or an entry was skipped, else None."""
+    issue = None
     size = entries = 0
-    stack = list(roots)
-    while stack:
-        top = stack.pop()
-        try:
-            with os.scandir(top) as listing:
-                for entry in listing:
+    try:
+        stack = [(os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW), target)]
+        while stack:
+            fd, dest = stack.pop()
+            try:
+                dest.mkdir(exist_ok=True)
+                for name in os.listdir(fd):
                     entries += 1
-                    try:
-                        info = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    size += info.st_blocks * 512
+                    if entries > LOCAL_CHILD_BUDGET_ENTRIES:
+                        issue = "Local output exceeded its entry budget"
+                        break
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if stat.S_ISDIR(info.st_mode):
-                        stack.append(entry.path)
-                    if size > LOCAL_CHILD_BUDGET_BYTES or entries > LOCAL_CHILD_BUDGET_ENTRIES:
-                        return True
-        except OSError:
-            continue
-    return False
+                        stack.append((os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd),
+                                      dest / name))
+                    elif stat.S_ISREG(info.st_mode):
+                        size += info.st_size
+                        if size > LOCAL_CHILD_BUDGET_BYTES:
+                            issue = "Local output exceeded its byte budget"
+                            break
+                        src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                        try:
+                            dst = open_fd(dest / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW)
+                            try:
+                                while chunk := os.read(src, 1 << 20):
+                                    os.write(dst, chunk)
+                            finally:
+                                os.close(dst)
+                        finally:
+                            os.close(src)
+                    else:
+                        issue = issue or f"Local output entry skipped (not a file or directory): {name[:80]}"
+            finally:
+                os.close(fd)
+            if issue and "budget" in issue:
+                for fd, _ in stack:
+                    os.close(fd)
+                break
+    finally:
+        shutil.rmtree(source, ignore_errors=True)
+    return issue
 
 
-def local_guard(command):
+def local_guard(command, shell=False):
     """Own lifetime locks outside the PID namespace, never pass them to bwrap."""
     stopping = [False]
     def stop(signum, frame):
@@ -1864,27 +1956,21 @@ def local_guard(command):
         # --die-with-parent is mandatory: killing this guardian kills the sandbox.
         if "--die-with-parent" not in command:
             raise ValueError("local sandbox must die with its guardian")
-        tools = command[command.index("--tools") + 1].split(",") if "--tools" in command[:-1] else []
-        shell = "bash" in tools
         env = None
-        writable = []
         if shell:
+            # The launcher decides (never inferred from argv): resource scope, then a file-size
+            # limit on every process inside (prlimit execs in place, so bwrap keeps this parent).
             prefix, env = scope_prefix()
-            writable = [Path(command[i + 1]) for i in range(len(command) - 2) if command[i] == "--bind"]
-            command = [*prefix, *command]
+            prlimit = shutil.which("prlimit", path="/usr/bin:/bin")
+            if not prlimit:
+                raise RuntimeError("a Local sandbox with bash needs prlimit for its file-size limit")
+            command = [*prefix, prlimit, f"--fsize={LOCAL_FILE_LIMIT}", "--", *command]
         proc = subprocess.Popen(command, close_fds=True, start_new_session=True, env=env)
         expected = process_start(proc.pid)
-        checked = time.monotonic()
         while proc.poll() is None:
             if stopping[0]:
                 stop_group(proc, expected, grace_seconds=5)
                 stopping[0] = False
-            if writable and time.monotonic() - checked >= 1:
-                checked = time.monotonic()
-                if over_budget(writable):
-                    print("agent-run: Local output exceeded its disk budget; stopping the sandbox",
-                          file=sys.stderr, flush=True)
-                    stop_group(proc, expected, grace_seconds=2)
             try:
                 proc.wait(timeout=0.2)
             except subprocess.TimeoutExpired:
@@ -1945,8 +2031,10 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
                 command[command.index(flag) + 1] = f"/dev/fd/{fd}"
         if not setup and (meta["lane"] == "local" or meta.get("child", {}).get("harness") == "omp"):
             meta["sandbox_argv"] = command
-            guard = "import runpy,sys; sys.exit(runpy.run_path(sys.argv[1])['local_guard'](sys.argv[2:]))"
-            command = [sys.executable, "-I", "-c", guard, str(Path(__file__).resolve()), *command]
+            guard = ("import runpy,sys; sys.exit(runpy.run_path(sys.argv[1])['local_guard']"
+                     "(sys.argv[3:], shell=sys.argv[2] == 'shell'))")
+            command = [sys.executable, "-I", "-c", guard, str(Path(__file__).resolve()),
+                       "shell" if meta.get("local_shell") else "plain", *command]
             # Import the guardian only from a neutral cwd. bwrap owns --chdir.
             cwd = "/"
         elif not setup and command[0] == "codex":
@@ -1970,6 +2058,8 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
         reason = None
         orphan = False
         position = 0
+        # A shell consult's stdout+stderr land in host files: cap what is kept.
+        budget = [LOCAL_STREAM_BUDGET if meta.get("local_shell") else None]
         with selectors.DefaultSelector() as io:
             for stream, sink in ((proc.stdout, out), (proc.stderr, err)):
                 descriptors.enter_context(stream)
@@ -1995,6 +2085,11 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
                     if not data:
                         retire(key.fileobj)
                         return
+                    if budget[0] is not None:
+                        if len(data) > budget[0]:
+                            data = data[:budget[0]]
+                            meta["output_budget_exceeded"] = True
+                        budget[0] -= len(data)
                     key.data.write(data)
                     key.data.flush()
                     if not drain:
@@ -2005,6 +2100,9 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
                     reason = "cancelled"
                 elif proc.poll() is None and time.monotonic() >= deadline:
                     reason = "timeout"
+                elif proc.poll() is None and meta.get("output_budget_exceeded"):
+                    reason = "failed"
+                    meta["error"] = "Local stdout/stderr exceeded the output budget"
                 if reason and proc.poll() is None:
                     if not stop_group(proc, meta["child_start"]):
                         meta["cancel_note"] = f"child pid {proc.pid} unverified; stop it by hand"
@@ -2456,6 +2554,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     child_code = None
     packet = None
     read_token = None
+    tmp_child = None
     try:
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
                         "search_web granted; commands run without network; MCP refused" if harness == "agy" else
@@ -2553,8 +2652,11 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 command = local_sandbox(cwd, run, endpoint=endpoint) + command
             else:
                 consult = Path(args.repo or os.getcwd()).expanduser().absolute()
+                meta["local_shell"] = "bash" in LOCAL_ASK_TOOLS
+                if meta["local_shell"]:
+                    tmp_child = tmpfs_child(run)
                 command = local_sandbox(None, run, consult, [Path(d).expanduser() for d in args.add_dir], endpoint,
-                                        shell="bash" in LOCAL_ASK_TOOLS) + command
+                                        shell=meta["local_shell"], child_source=tmp_child) + command
             meta["sandbox_probe_ok"] = True
             meta["profile_snapshot_before"] = profile_snapshot()
         elif harness == "claude":
@@ -2621,8 +2723,15 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["ignored_base"] = sorted(ignored_files(cwd))
             atomic_json(run / "meta.json", meta)
         if not terminal:
-            child_code, terminal = execute(command, cwd, run, meta, deadline, interrupted,
-                                           runner_lock=runner_lock, slot_lock=slot)
+            try:
+                child_code, terminal = execute(command, cwd, run, meta, deadline, interrupted,
+                                               runner_lock=runner_lock, slot_lock=slot)
+            finally:
+                if tmp_child is not None:
+                    meta["child_export_issue"] = export_child(tmp_child, run / "child")
+                    tmp_child = None
+                    if meta["child_export_issue"]:
+                        meta["error"] = meta.get("error") or meta["child_export_issue"]
             # Persist the partial patch before reading any worker-produced
             # transcript/result, even when verification later fails.
             capture_worker_patch(meta, run)

@@ -91,6 +91,10 @@ def mocked_bwrap_probe(monkeypatch):
         return run(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", probe)
+    # The shell consult's host prerequisites (systemd user scope, /run/user tmpfs) are covered by
+    # the real-sandbox tests; mocked launches must not need them (macOS, containers, CI).
+    monkeypatch.setattr(runner, "probe_scope", lambda: None)
+    monkeypatch.setattr(runner, "tmpfs_child", lambda run: Path(tempfile.mkdtemp(prefix="agent-run-test-child-")))
 
 
 @pytest.fixture
@@ -5322,6 +5326,10 @@ def test_local_ask_offers_bash_and_worker_does_not():
 
 
 def test_local_sandbox_clears_the_environment(audit_sandbox, monkeypatch):
+    try:
+        runner.probe_scope()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
     monkeypatch.setenv("AGENT_RUN_FAKE_SECRET", "s3cret")
     monkeypatch.setenv("OMP_AUTH_BROKER_TOKEN", "broker")
     command = runner.local_sandbox(audit_sandbox[1], audit_sandbox[2], shell=True)
@@ -5355,13 +5363,15 @@ def test_local_guard_starts_the_sandbox_in_a_limited_scope(monkeypatch):
         return Proc()
 
     monkeypatch.setattr(runner.sys, "platform", "linux")
-    monkeypatch.setattr(runner.shutil, "which", lambda name, path=None: "/usr/bin/systemd-run" if name == "systemd-run" else None)
+    monkeypatch.setattr(runner.shutil, "which", lambda name, path=None: {"systemd-run": "/usr/bin/systemd-run",
+                                                                       "prlimit": "/usr/bin/prlimit"}.get(name))
     monkeypatch.setattr(runner.subprocess, "Popen", popen)
     monkeypatch.setattr(runner, "process_start", lambda pid: "start")
     sandbox = ["/usr/bin/bwrap", "--die-with-parent", "omp-local", "--tools", "read,grep,glob,bash", "x"]
-    assert runner.local_guard(sandbox) == 0
+    assert runner.local_guard(sandbox, shell=True) == 0
     argv = seen["argv"]
-    assert argv[0] == "/usr/bin/systemd-run" and argv[argv.index("--") + 1:] == sandbox
+    assert argv[0] == "/usr/bin/systemd-run" and argv[-len(sandbox):] == sandbox
+    assert argv[argv.index("--") + 1:argv.index("--") + 3] == ["/usr/bin/prlimit", f"--fsize={runner.LOCAL_FILE_LIMIT}"]
     assert {"--user", "--scope", "--expand-environment=no"} <= set(argv)
     for limit in runner.LOCAL_SCOPE_LIMITS:
         assert ["-p", limit] in [argv[i:i + 2] for i in range(len(argv) - 1)]
@@ -5384,7 +5394,7 @@ def test_real_local_guard_runs_in_a_user_scope(audit_sandbox):
     command = runner.local_sandbox(worktree, run, shell=True) + [sys.executable, "-I", str(script), "--tools", "bash"]
     out = {}
     worker = threading.Thread(target=lambda: out.update(result=runner.execute(
-        command, worktree, run, {"lane": "local"}, time.monotonic() + 20, [False])))
+        command, worktree, run, {"lane": "local", "local_shell": True}, time.monotonic() + 20, [False])))
     worker.start()
     for _ in range(100):
         if (worktree / "cgroup.txt").exists():
@@ -5399,30 +5409,11 @@ def test_real_local_guard_runs_in_a_user_scope(audit_sandbox):
     assert limits == {"memory.max": str(8 * 1024 ** 3), "memory.swap.max": "0", "pids.max": "512"}
 
 
-def test_real_local_guard_stops_output_over_budget(audit_sandbox, monkeypatch):
-    import shutil
-    if not shutil.which("systemd-run", path="/usr/bin:/bin"):
-        pytest.skip("systemd-run unavailable")
-    _, worktree, run, _ = audit_sandbox
-    (run / "prompt.md").write_text("brief")
-    script = run / "child/fill.py"
-    script.write_text("import time\nfrom pathlib import Path\n"
-                      f"with open({str(run / 'child/big.bin')!r}, 'wb') as f:\n"
-                      "    for _ in range(160): f.write(b'x' * (1 << 20)); f.flush()\n"
-                      "time.sleep(30)\n")
-    command = runner.local_sandbox(None, run, audit_sandbox[0], shell=True) + [sys.executable, "-I", str(script), "--tools", "bash"]
-    started = time.monotonic()
-    code, _ = runner.execute(command, audit_sandbox[0], run, {"lane": "ask", "child": {"harness": "omp"}},
-                             time.monotonic() + 40, [False])
-    assert code != 0 and time.monotonic() - started < 15
-    (run / "child/big.bin").unlink()
-
-
 def test_local_guard_refuses_a_shell_without_a_scope(monkeypatch):
     monkeypatch.setattr(runner.sys, "platform", "linux")
     monkeypatch.setattr(runner.shutil, "which", lambda name, path=None: None)
     with pytest.raises(RuntimeError, match="needs systemd-run"):
-        runner.local_guard(["/usr/bin/bwrap", "--die-with-parent", "omp-local", "--tools", "read,bash", "x"])
+        runner.local_guard(["/usr/bin/bwrap", "--die-with-parent", "omp-local", "--tools", "read,bash", "x"], shell=True)
 
 
 def test_local_guard_worker_without_shell_has_no_scope(monkeypatch):
@@ -5443,23 +5434,7 @@ def test_local_guard_worker_without_shell_has_no_scope(monkeypatch):
     assert runner.local_guard(sandbox) == 0 and seen["argv"] == sandbox
 
 
-def test_over_budget_counts_blocks_and_entries(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_BYTES", 64 * 1024)
-    monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_ENTRIES", 50)
-    (tmp_path / "a").mkdir()
-    (tmp_path / "a/small").write_bytes(b"x" * 1024)
-    (tmp_path / "link").symlink_to("/usr")
-    assert not runner.over_budget([tmp_path])
-    (tmp_path / "a/big").write_bytes(b"x" * 128 * 1024)
-    assert runner.over_budget([tmp_path])
-    (tmp_path / "a/big").unlink()
-    for i in range(60):
-        (tmp_path / f"f{i}").touch()
-    assert runner.over_budget([tmp_path])
-
-
 def test_jsonl_caps_records_and_diagnostics(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, "MAX_JSONL_RECORDS", 50)
     path = tmp_path / "t.jsonl"
     path.write_text("not json\n" * 40)
     issues = []
@@ -5467,11 +5442,14 @@ def test_jsonl_caps_records_and_diagnostics(tmp_path, monkeypatch):
     assert len(issues) == runner.MAX_JSONL_ISSUES + 1 and "not listed" in issues[-1]
     path.write_text("{}\n" * 60)
     issues = []
-    assert len(list(runner.jsonl(path, issues))) == 50
+    assert len(list(runner.jsonl(path, issues, max_records=50))) == 50
     assert any("record limit" in issue for issue in issues)
+    issues = []
+    assert len(list(runner.jsonl(path, issues))) == 60 and not issues  # cloud lanes: no record cap
 
 
 def test_model_relay_caps_connections(monkeypatch):
+    monkeypatch.setattr(runner, "RELAY_MAX_CONNECTIONS", 8)
     import socket
     import threading
     upstream = socket.socket()
@@ -5518,3 +5496,62 @@ def test_verify_local_bash_events_by_lane(tmp_path, lane, ok):
     verification = runner.verify_local(tmp_path, meta)
     assert verification["tools_ok"] is ok
     assert any("bash" in issue for issue in verification["issues"]) is (not ok)
+
+
+def test_export_child_bounds_and_skips(tmp_path, monkeypatch):
+    import os
+    monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_BYTES", 64 * 1024)
+    source = tmp_path / "src"
+    (source / "sessions").mkdir(parents=True)
+    (source / "sessions/t.jsonl").write_text("{}\n")
+    (source / "link").symlink_to("/etc/passwd")
+    os.mkfifo(source / "fifo")
+    target = tmp_path / "child"
+    issue = runner.export_child(source, target)
+    assert (target / "sessions/t.jsonl").read_text() == "{}\n"
+    assert not (target / "link").exists() and not (target / "fifo").exists()
+    assert issue and "skipped" in issue and not source.exists()
+    source.mkdir()
+    (source / "big").write_bytes(b"x" * 128 * 1024)
+    issue = runner.export_child(source, tmp_path / "child2")
+    assert issue == "Local output exceeded its byte budget" and not source.exists()
+    assert not (tmp_path / "child2/big").exists()
+
+
+def test_execute_caps_shell_consult_streams(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "LOCAL_STREAM_BUDGET", 64 * 1024)
+    run = tmp_path / "run"
+    (run / "child").mkdir(parents=True)
+    (run / "prompt.md").write_text("")
+    command = [sys.executable, "-c", "import sys,time\nsys.stdout.write('x'*(1<<20)); sys.stdout.flush(); time.sleep(20)"]
+    started = time.monotonic()
+    code, reason = runner.execute(command, tmp_path, run, {"lane": "sol", "local_shell": True},
+                                  time.monotonic() + 30, [False])
+    assert reason == "failed" and time.monotonic() - started < 15
+    assert (run / "events.jsonl").stat().st_size <= 64 * 1024
+
+
+def test_model_relay_idle_is_per_connection(monkeypatch):
+    import socket
+    import threading
+    monkeypatch.setattr(runner, "RELAY_IDLE_SECONDS", 1)
+    upstream = socket.socket()
+    upstream.bind(("127.0.0.1", 0))
+    upstream.listen(4)
+
+    def stream():
+        conn, _ = upstream.accept()
+        for _ in range(6):  # 3 s of output while the client stays silent
+            conn.sendall(b"tok")
+            time.sleep(0.5)
+        conn.close()
+
+    threading.Thread(target=stream, daemon=True).start()
+    path = runner.model_relay(f"http://127.0.0.1:{upstream.getsockname()[1]}")
+    client = socket.socket(socket.AF_UNIX)
+    client.connect(str(path))
+    client.settimeout(10)
+    got = b""
+    while chunk := client.recv(64):
+        got += chunk
+    assert got == b"tok" * 6

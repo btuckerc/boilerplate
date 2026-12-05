@@ -94,12 +94,19 @@ def bwrap_available():
         return False
 
 
-@functools.cache
-def host_local_rootfs():
+def _resolve_host_local_rootfs():
     try:
         return runner.local_rootfs()
     except (RuntimeError, ValueError, OSError):
         return None
+
+
+# Resolve once from the real environment before any fixture redirects HOME or XDG_DATA_HOME.
+HOST_LOCAL_ROOTFS = _resolve_host_local_rootfs()
+
+
+def host_local_rootfs():
+    return HOST_LOCAL_ROOTFS
 
 
 def make_fake_rootfs(root):
@@ -5991,6 +5998,51 @@ def test_local_rootfs_validation(tmp_path, monkeypatch):
     real_py.chmod(0o755)
     py.symlink_to("python3.13")
     assert runner.local_rootfs() == rootfs.resolve()
+
+
+@pytest.mark.parametrize("source", ["home", "xdg", "override", "missing"])
+def test_host_local_rootfs_survives_fixture_env_redirection(tmp_path, monkeypatch, source):
+    monkeypatch.delenv("AGENT_RUN_LOCAL_ROOTFS", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    real_home = tmp_path / "real-home"
+    real_home.mkdir()
+    monkeypatch.setenv("HOME", str(real_home))
+
+    expected = None
+    if source == "home":
+        target = make_fake_rootfs(real_home / ".local/share/agent-run/local-rootfs/v1")
+        (target.parent / "current").symlink_to(target.name)
+        expected = target.resolve()
+    elif source == "xdg":
+        xdg_data = tmp_path / "xdg-data"
+        target = make_fake_rootfs(xdg_data / "agent-run/local-rootfs/v1")
+        (target.parent / "current").symlink_to(target.name)
+        monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+        expected = target.resolve()
+    elif source == "override":
+        target = make_fake_rootfs(tmp_path / "override-rootfs")
+        monkeypatch.setenv("AGENT_RUN_LOCAL_ROOTFS", str(target))
+        expected = target.resolve()
+
+    # Import under the real environment; fixtures only redirect HOME/XDG_DATA_HOME afterwards.
+    mod = load("test_agent_run_rootfs_probe", Path(__file__))
+
+    fake_home = tmp_path / "audit-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(fake_home / ".local/share"))
+    monkeypatch.delenv("AGENT_RUN_LOCAL_ROOTFS", raising=False)
+    monkeypatch.setattr(mod, "bwrap_available", lambda: True)
+
+    assert mod.host_local_rootfs() == expected
+    if expected is None:
+        with pytest.raises(pytest.skip.Exception, match="local rootfs unavailable"):
+            mod.require_shell_sandbox(monkeypatch, need_scope=False)
+        assert "AGENT_RUN_LOCAL_ROOTFS" not in os.environ
+    else:
+        assert mod.require_shell_sandbox(monkeypatch, need_scope=False) == expected
+        assert os.environ["AGENT_RUN_LOCAL_ROOTFS"] == str(expected)
+        assert runner.local_rootfs() == expected
 
 
 def test_local_shell_sandbox_rejects_state_overlap_and_channels_in_shown_trees(tmp_path, monkeypatch, mocked_bwrap_probe):

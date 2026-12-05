@@ -2719,17 +2719,20 @@ def _check_local_event_integrity(record, model, allowed, flag):
 
 
 def scan_local_events_integrity(run, meta, *, cancelled=None,
-                                max_records=LOCAL_INTEGRITY_SCAN_MAX_RECORDS,
-                                max_bytes=LOCAL_INTEGRITY_SCAN_MAX_BYTES):
+                                max_records=None,
+                                max_bytes=None):
     """Bounded integrity-only pass over events.jsonl already on disk.
 
     Capped by records and bytes, never by an expired run deadline, so a deadline aborting
     export or verification cannot hide a model/provider mismatch or prohibited tool already
-    captured in events.jsonl.
+    captured in events.jsonl. If a cap stops the pass before EOF, fail closed by reporting
+    that captured events could not be fully checked.
     """
+    if max_records is None:
+        max_records = LOCAL_INTEGRITY_SCAN_MAX_RECORDS
+    if max_bytes is None:
+        max_bytes = LOCAL_INTEGRITY_SCAN_MAX_BYTES
     path = run / "events.jsonl"
-    if not path.is_file():
-        return []
     allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
     model = meta.get("model")
     found = []
@@ -2741,10 +2744,12 @@ def scan_local_events_integrity(run, meta, *, cancelled=None,
             seen.add(issue)
             found.append(issue)
 
+    capped_reason = None
     try:
         with open_read(path) as src:
             total = 0
             n = 0
+            reached_eof = False
             while total < max_bytes and n < max_records:
                 if n % 64 == 0 and cancelled is not None and cancelled():
                     return []
@@ -2752,12 +2757,17 @@ def scan_local_events_integrity(run, meta, *, cancelled=None,
                 limit = min(MAX_JSONL_LINE + 1, remaining + 1)
                 line = src.readline(limit)
                 if not line:
+                    reached_eof = True
                     break
                 n += 1
                 total += len(line)
                 if len(line) >= 65536 and cancelled is not None and cancelled():
                     return []
-                if len(line) > MAX_JSONL_LINE or total > max_bytes:
+                if len(line) > MAX_JSONL_LINE:
+                    capped_reason = "line length cap"
+                    break
+                if total > max_bytes:
+                    capped_reason = "byte cap"
                     break
                 if not line.strip():
                     continue
@@ -2768,8 +2778,17 @@ def scan_local_events_integrity(run, meta, *, cancelled=None,
                 if not isinstance(record, dict):
                     continue
                 _check_local_event_integrity(record, model, allowed, flag)
-    except (OSError, ValueError):
-        pass
+            if not reached_eof and capped_reason is None:
+                if src.read(1):
+                    capped_reason = "byte cap" if total >= max_bytes else "record cap"
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        flag(f"captured local events could not be fully checked ({exc})")
+    if capped_reason is not None:
+        issue = f"captured local events could not be fully checked ({capped_reason} reached)"
+        if issue not in seen:
+            found.append(issue)
     return found
 
 
@@ -2913,6 +2932,7 @@ def has_local_integrity_issue(verification):
             "local offered tools ",
             "prohibited tool",
             "local events model mismatch",
+            "captured local events could not be fully checked",
             "assistant transcript model mismatch",
             "local transcript model mismatch",
             "local transcript effort mismatch",
@@ -3867,6 +3887,11 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     atomic_bytes(run / "stderr.log", b"")
     atomic_json(run / "schema.json", schema)
     network = bool(getattr(args, "net", False)) or harness == "agy"  # search_web; the model is remote
+    start_utc = dt.datetime.now(dt.timezone.utc)
+    start_mono = time.monotonic()
+    deadline = start_mono + args.timeout
+    deadline_utc = start_utc + dt.timedelta(seconds=args.timeout)
+    deadline_at = deadline_utc.isoformat(timespec="microseconds")
     meta = {"schema_version": 1, "run": run_id, "lane": lane, "model": model, "effort": effort,
             "pool": pool, "queued_seconds": queued_seconds,
             "sandbox": sandbox, "network": network, "repo": str(repo), "base": None, "worktree": None,
@@ -3874,7 +3899,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             "parent": parent_identity(os.environ),
             "child": {"harness": harness, "session_id": None, "transcript_path": None},
             "pid": None, "pgid": None, "runner_pid": os.getpid(), "runner_start": process_start(os.getpid()),
-            "started_at": now(), "ended_at": None,
+            "started_at": start_utc.isoformat(timespec="microseconds"),
+            "deadline_at": deadline_at, "decided_at": None, "ended_at": None,
             "state": "running", "exit_code": None, "tokens": None, "verification": blank_verification()}
     become_subreaper()
     if lane == "audit":
@@ -3891,7 +3917,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     def interrupted_handler(signum, frame):
         interrupted[0] = True
     old_handlers = {sig: signal.signal(sig, interrupted_handler) for sig in (signal.SIGTERM, signal.SIGINT)}
-    deadline = time.monotonic() + args.timeout
     is_cancelled = lambda: interrupted[0] or (run / "cancel.requested").exists()
     result = None
     terminal = None
@@ -4225,14 +4250,22 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         if interrupted[0] or (run / "cancel.requested").exists():
             terminal = "cancelled"
         state = terminal or "failed"
-        if state in {"ok", "blockers"} and time.monotonic() >= deadline:
+        # Final pre-publish deadline check: last computation before the atomic receipt write.
+        decision_mono = time.monotonic()
+        decided_utc = start_utc + dt.timedelta(seconds=max(0.0, decision_mono - start_mono))
+        if state in {"ok", "blockers"} and decision_mono >= deadline:
+            if decided_utc < deadline_utc:
+                decided_utc = deadline_utc
             state = "timeout"
             meta["error"] = meta.get("error") or "Run deadline exceeded before finalization"
             if lane != "audit":
                 result = None
                 with contextlib.suppress(OSError):
                     (run / "result.json").unlink()
-        meta.update(state=state, ended_at=now(), exit_code=child_code)
+        elif state in {"ok", "blockers"} and decided_utc > deadline_utc:
+            decided_utc = deadline_utc
+        decided_at = decided_utc.isoformat(timespec="microseconds")
+        meta.update(state=state, decided_at=decided_at, ended_at=decided_at, exit_code=child_code)
         atomic_json(run / "meta.json", meta)
         if lane == "audit":
             if not isinstance(result, dict):

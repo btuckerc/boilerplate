@@ -6344,8 +6344,18 @@ def test_local_rootfs_builder_cli_validation_and_robustness(tmp_path):
         "cmd=$1; shift\n"
         "case \"$cmd\" in\n"
         "  build)\n"
+        "    iidfile=''\n"
+        "    while [ \"$#\" -gt 0 ]; do\n"
+        "      case \"$1\" in\n"
+        "        --iidfile) iidfile=$2; shift 2 ;;\n"
+        "        --iidfile=*) iidfile=${1#--iidfile=}; shift ;;\n"
+        "        *) shift ;;\n"
+        "      esac\n"
+        "    done\n"
         "    [ \"${FAKE_BUILD_FAIL:-0}\" = 1 ] && exit 1\n"
-        "    echo \"${FAKE_IMAGE_ID:-sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789}\"\n"
+        "    if [ -n \"$iidfile\" ]; then\n"
+        "      printf '%s\\n' \"${FAKE_IMAGE_ID:-sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789}\" > \"$iidfile\"\n"
+        "    fi\n"
         "    ;;\n"
         "  create)\n"
         "    if [ \"$1\" = \"agent-run-local-rootfs:latest\" ]; then\n"
@@ -7879,7 +7889,17 @@ def test_local_rootfs_builder_digest_hidden_entries_and_prune(tmp_path):
         f"echo \"$*\" >> {str(log)!r}\n"
         "cmd=$1; shift\n"
         "case \"$cmd\" in\n"
-        "  build) echo \"${FAKE_IMAGE_ID}\" ;;\n"
+        "  build)\n"
+        "    iidfile=''\n"
+        "    while [ \"$#\" -gt 0 ]; do\n"
+        "      case \"$1\" in\n"
+        "        --iidfile) iidfile=$2; shift 2 ;;\n"
+        "        --iidfile=*) iidfile=${1#--iidfile=}; shift ;;\n"
+        "        *) shift ;;\n"
+        "      esac\n"
+        "    done\n"
+        "    [ -n \"$iidfile\" ] && printf '%s' \"${FAKE_IMAGE_ID}\" > \"$iidfile\"\n"
+        "    ;;\n"
         "  create) echo \"fake-cid-$1\" ;;\n"
         "  export) cat \"$FAKE_EXPORT_TAR\" ;;\n"
         "  rm) exit 0 ;;\n"
@@ -8287,8 +8307,16 @@ def test_local_rootfs_builder_lock_and_command_timeouts(tmp_path):
         "cmd=$1; shift\n"
         "case \"$cmd\" in\n"
         "  build)\n"
+        "    iidfile=''\n"
+        "    while [ \"$#\" -gt 0 ]; do\n"
+        "      case \"$1\" in\n"
+        "        --iidfile) iidfile=$2; shift 2 ;;\n"
+        "        --iidfile=*) iidfile=${1#--iidfile=}; shift ;;\n"
+        "        *) shift ;;\n"
+        "      esac\n"
+        "    done\n"
         "    if [ \"${STALL_CMD:-}\" = build ]; then exec sleep 30; fi\n"
-        "    echo \"${FAKE_IMAGE_ID}\"\n"
+        "    [ -n \"$iidfile\" ] && printf '%s\\n' \"${FAKE_IMAGE_ID}\" > \"$iidfile\"\n"
         "    ;;\n"
         "  create)\n"
         "    if [ \"${STALL_CMD:-}\" = create ]; then exec sleep 30; fi\n"
@@ -8652,7 +8680,8 @@ def test_local_deadline_runs_bounded_events_integrity_scan(
 
 
 def test_scan_local_events_integrity_respects_record_and_byte_caps(tmp_path):
-    # Direct unit test of scan_local_events_integrity bounds: caps stop the scan cleanly.
+    # Direct unit test of scan_local_events_integrity bounds: stopping at a cap before EOF
+    # fails closed with an issue (never silently clean); reaching EOF at or before the cap is clean.
     run = tmp_path / "run"
     run.mkdir()
     meta = {"lane": "ask", "model": "test-local"}
@@ -8662,14 +8691,26 @@ def test_scan_local_events_integrity_respects_record_and_byte_caps(tmp_path):
         "message": {"role": "assistant", "provider": "vllm", "model": "other-model", "content": []},
     }) + "\n"
     (run / "events.jsonl").write_text(filler * 10 + bad)
-    # Record cap before line 11 stops cleanly with no findings; cap >= 11 catches it.
-    assert runner.scan_local_events_integrity(run, meta, max_records=5) == []
+    # Record cap before line 11 fails closed; cap >= 11 catches the mismatch.
+    rec_capped = runner.scan_local_events_integrity(run, meta, max_records=5)
+    assert any("could not be fully checked" in i and "record cap" in i for i in rec_capped), rec_capped
+    rec_exact_before_bad = runner.scan_local_events_integrity(run, meta, max_records=10)
+    assert any("could not be fully checked" in i and "record cap" in i for i in rec_exact_before_bad), rec_exact_before_bad
     assert runner.scan_local_events_integrity(run, meta, max_records=20) == ["local events model mismatch"]
-    # Byte cap before the bad line stops cleanly; larger byte cap catches it.
-    assert runner.scan_local_events_integrity(run, meta, max_bytes=len(filler) * 5) == []
+    # Byte cap before the bad line fails closed; larger byte cap catches the mismatch.
+    byte_capped = runner.scan_local_events_integrity(run, meta, max_bytes=len(filler) * 5)
+    assert any("could not be fully checked" in i and "byte cap" in i for i in byte_capped), byte_capped
+    byte_mid_line = runner.scan_local_events_integrity(run, meta, max_bytes=len(filler) * 5 + 3)
+    assert any("could not be fully checked" in i and "byte cap" in i for i in byte_mid_line), byte_mid_line
     assert runner.scan_local_events_integrity(run, meta, max_bytes=len(filler) * 20 + len(bad)) == [
         "local events model mismatch"
     ]
+    # Clean file that reaches EOF exactly at the record or byte cap has no cap issue.
+    clean_run = tmp_path / "clean-run"
+    clean_run.mkdir()
+    (clean_run / "events.jsonl").write_text(filler * 5)
+    assert runner.scan_local_events_integrity(clean_run, meta, max_records=5) == []
+    assert runner.scan_local_events_integrity(clean_run, meta, max_bytes=len(filler) * 5) == []
 
 
 def test_local_rootfs_builder_refuses_short_or_malformed_digests(tmp_path, monkeypatch):
@@ -8691,7 +8732,17 @@ def test_local_rootfs_builder_refuses_short_or_malformed_digests(tmp_path, monke
         f"echo \"$*\" >> {str(log)!r}\n"
         "cmd=$1; shift\n"
         "case \"$cmd\" in\n"
-        "  build) echo \"${FAKE_IMAGE_ID}\" ;;\n"
+        "  build)\n"
+        "    iidfile=''\n"
+        "    while [ \"$#\" -gt 0 ]; do\n"
+        "      case \"$1\" in\n"
+        "        --iidfile) iidfile=$2; shift 2 ;;\n"
+        "        --iidfile=*) iidfile=${1#--iidfile=}; shift ;;\n"
+        "        *) shift ;;\n"
+        "      esac\n"
+        "    done\n"
+        "    [ -n \"$iidfile\" ] && printf '%s' \"${FAKE_IMAGE_ID}\" > \"$iidfile\"\n"
+        "    ;;\n"
         "  create) echo \"fake-cid-$1\" ;;\n"
         "  export) cat \"$FAKE_EXPORT_TAR\" ;;\n"
         "  rm) exit 0 ;;\n"
@@ -8770,11 +8821,19 @@ def test_local_rootfs_builder_group_cancel_stops_long_step_and_releases_lock(tmp
         "cmd=$1; shift\n"
         "case \"$cmd\" in\n"
         "  build)\n"
+        "    iidfile=''\n"
+        "    while [ \"$#\" -gt 0 ]; do\n"
+        "      case \"$1\" in\n"
+        "        --iidfile) iidfile=$2; shift 2 ;;\n"
+        "        --iidfile=*) iidfile=${1#--iidfile=}; shift ;;\n"
+        "        *) shift ;;\n"
+        "      esac\n"
+        "    done\n"
         "    if [ \"${HANG_STEP:-}\" = build ]; then\n"
         "      echo \"$$\" > \"$READY_FILE\"\n"
         "      exec sleep 30\n"
         "    fi\n"
-        "    echo \"${FAKE_IMAGE_ID}\"\n"
+        "    [ -n \"$iidfile\" ] && printf '%s\\n' \"${FAKE_IMAGE_ID}\" > \"$iidfile\"\n"
         "    ;;\n"
         "  create)\n"
         "    echo \"fake-cid-$1\"\n"
@@ -8859,6 +8918,383 @@ def test_local_rootfs_builder_group_cancel_stops_long_step_and_releases_lock(tmp
                 fcntl.flock(fh, fcntl.LOCK_UN)
         if step == "export":
             assert f"rm -f fake-cid-{digest}" in log.read_text(), log.read_text()
+
+
+# --- Release-audit round-3 repair tests ---
+
+def test_local_deadline_fallback_cap_fails_closed_on_100k_events(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe
+):
+    # Audit-3 item 1: 100,000 valid records followed by an assistant event with an unexpected
+    # model, deadline expired before export -> unverified both when the cap stops early (fail
+    # closed with an issue saying captured events could not be fully checked, never timeout)
+    # and when the cap is large enough to reach the event.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    valid_prefix = '{"type":"session","id":"s100k"}\n' + ('{"type":"message_update"}\n' * 99_999)
+    bad_tail = json.dumps({
+        "type": "message_end",
+        "message": {
+            "role": "assistant", "provider": "vllm", "model": "unexpected-cloud-model",
+            "stopReason": "stop", "content": [{"type": "text", "text": "oops"}],
+        },
+    }) + "\n"
+    events_100k_plus_bad = valid_prefix + bad_tail
+
+    def run_case(name, events_text, *, max_records=None, max_bytes=None):
+        if max_records is not None:
+            monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_RECORDS", max_records)
+        else:
+            monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_RECORDS", 100_000)
+        if max_bytes is not None:
+            monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_BYTES", max_bytes)
+        else:
+            monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_BYTES", 64 * 1024 * 1024)
+
+        clock = [4000.0]
+        monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+        def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+            meta["sandbox_argv"] = list(command)
+            run_path = Path(str(run))
+            (run_path / "events.jsonl").write_text(events_text)
+            (run_path / "stderr.log").write_text("")
+            _tar(run_path / "child-export.tar", [
+                ("sessions/2026_s100k.jsonl", "file", b""),
+                (".export-complete", "fifo", b""),
+            ])
+            # Deadline expires before extract_child_export runs.
+            clock[0] += 50.0
+            return -15, "timeout"
+
+        monkeypatch.setattr(runner, "execute", _exec)
+        runs_dir = tmp_path / f"runs-100k-{name}"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+        assert code == 1
+        return json.loads(next(runs_dir.glob("*/meta.json")).read_text())
+
+    # 1a. Default record cap (100,000) stops before the 100,001st event -> fails closed as unverified.
+    meta_rec_cap = run_case("record-cap", events_100k_plus_bad, max_records=100_000)
+    assert meta_rec_cap["state"] == "unverified", meta_rec_cap
+    assert any(
+        "could not be fully checked" in issue and "record cap" in issue
+        for issue in meta_rec_cap["verification"]["issues"]
+    ), meta_rec_cap["verification"]["issues"]
+
+    # 1b. Byte cap low enough to hit before EOF -> fails closed as unverified.
+    meta_byte_cap = run_case("byte-cap", events_100k_plus_bad, max_bytes=4096)
+    assert meta_byte_cap["state"] == "unverified", meta_byte_cap
+    assert any(
+        "could not be fully checked" in issue and "byte cap" in issue
+        for issue in meta_byte_cap["verification"]["issues"]
+    ), meta_byte_cap["verification"]["issues"]
+
+    # 1c. Cap large enough to scan past all 100,000 valid records finds the unexpected model -> unverified.
+    meta_found = run_case("found-event", events_100k_plus_bad, max_records=100_010)
+    assert meta_found["state"] == "unverified", meta_found
+    assert "local events model mismatch" in meta_found["verification"]["issues"], meta_found["verification"]["issues"]
+    assert not any("could not be fully checked" in issue for issue in meta_found["verification"]["issues"])
+
+    # 1d. Exactly 100,000 valid records with EOF right at the cap -> fully checked -> timeout.
+    meta_exact_clean = run_case("exact-100k-clean", valid_prefix, max_records=100_000)
+    assert meta_exact_clean["state"] == "timeout", meta_exact_clean
+    assert not any("could not be fully checked" in issue for issue in meta_exact_clean["verification"]["issues"])
+
+
+def test_local_rootfs_builder_iidfile_ignores_lingering_child(tmp_path):
+    # Audit-3 item 2: builder captures image digest via `docker build --iidfile <tmpfile>`
+    # (never a pipe a lingering child can hold open), and a stub child outliving the timeout
+    # or build step no longer delays the builder.
+    import fcntl
+    import signal as sig_mod
+
+    script = BIN / "executable_agent-run-local-rootfs"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    xdg_data = tmp_path / "xdg"
+    work_tmp = tmp_path / "tmp"
+    work_tmp.mkdir()
+    store = xdg_data / "agent-run/local-rootfs"
+    log = tmp_path / "docker.log"
+    tar_src = tmp_path / "export.tar"
+    _make_rootfs_tar(tar_src)
+
+    (fake_bin / "docker").write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {str(log)!r}\n"
+        "cmd=$1; shift\n"
+        "case \"$cmd\" in\n"
+        "  build)\n"
+        "    iidfile=''\n"
+        "    while [ \"$#\" -gt 0 ]; do\n"
+        "      case \"$1\" in\n"
+        "        --iidfile) iidfile=$2; shift 2 ;;\n"
+        "        --iidfile=*) iidfile=${1#--iidfile=}; shift ;;\n"
+        "        *) shift ;;\n"
+        "      esac\n"
+        "    done\n"
+        "    if [ \"${MODE:-}\" = build_timeout_linger ]; then\n"
+        "      # Spawn a child that inherits stdout/stderr and outlives the timeout.\n"
+        "      sleep 30 &\n"
+        "      echo \"$!\" > \"$LINGER_PID_FILE\"\n"
+        "      exec sleep 30\n"
+        "    fi\n"
+        "    if [ \"${MODE:-}\" = build_ok_linger ]; then\n"
+        "      sleep 30 &\n"
+        "      echo \"$!\" > \"$LINGER_PID_FILE\"\n"
+        "      echo 'noisy-stdout-not-a-digest'\n"
+        "      printf '%s' \"${FAKE_IMAGE_ID}\" > \"$iidfile\"\n"
+        "      exit 0\n"
+        "    fi\n"
+        "    if [ \"${MODE:-}\" = missing_iidfile ]; then\n"
+        "      echo \"${FAKE_IMAGE_ID}\"\n"
+        "      exit 0\n"
+        "    fi\n"
+        "    [ -n \"$iidfile\" ] && printf '%s' \"${FAKE_IMAGE_ID}\" > \"$iidfile\"\n"
+        "    ;;\n"
+        "  create)\n"
+        "    if [ \"${MODE:-}\" = create_timeout_linger ]; then\n"
+        "      sleep 30 &\n"
+        "      echo \"$!\" > \"$LINGER_PID_FILE\"\n"
+        "      exec sleep 30\n"
+        "    fi\n"
+        "    echo \"fake-cid-$1\"\n"
+        "    ;;\n"
+        "  export) cat \"$FAKE_EXPORT_TAR\" ;;\n"
+        "  rm) exit 0 ;;\n"
+        "esac\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    (fake_bin / "bwrap").write_text("#!/bin/sh\nexit 0\n")
+    (fake_bin / "bwrap").chmod(0o755)
+
+    def kill_recorded_pid(pid_file):
+        if pid_file.exists():
+            text = pid_file.read_text().strip()
+            if text.isdigit():
+                with contextlib.suppress(OSError):
+                    os.kill(int(text), sig_mod.SIGKILL)
+
+    def assert_lock_free():
+        lock_file = store / ".publish.lock"
+        if lock_file.exists():
+            with open(lock_file, "r+") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def run_builder(mode, digest, linger_pid_file):
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "XDG_DATA_HOME": str(xdg_data),
+            "TMPDIR": str(work_tmp),
+            "FAKE_EXPORT_TAR": str(tar_src),
+            "FAKE_IMAGE_ID": digest,
+            "MODE": mode,
+            "LINGER_PID_FILE": str(linger_pid_file),
+            "AGENT_RUN_ROOTFS_BUILD_TIMEOUT": "0.3",
+            "AGENT_RUN_ROOTFS_CMD_TIMEOUT": "0.3",
+            "AGENT_RUN_ROOTFS_KILL_GRACE": "0.2",
+        }
+        started = time.monotonic()
+        res = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, timeout=10)
+        return res, time.monotonic() - started
+
+    # 2a. docker build times out while its child (inheriting stdout & stderr) keeps running for 30s.
+    pid_a = tmp_path / "linger-build-timeout.pid"
+    digest_a = "sha256:aa00112233445566778899aabbccddeeff00112233445566778899aabbccdd01"
+    try:
+        log.write_text("")
+        res, elapsed = run_builder("build_timeout_linger", digest_a, pid_a)
+        assert res.returncode != 0 and elapsed < 4.0, (res.returncode, elapsed, res.stderr)
+        assert "timed out" in res.stderr, res.stderr
+        assert "--iidfile" in log.read_text(), log.read_text()
+        assert pid_a.exists() and pid_a.read_text().strip().isdigit()
+        # Confirm the lingering child really outlived the builder without delaying it.
+        os.kill(int(pid_a.read_text().strip()), 0)
+        assert not list(work_tmp.iterdir())
+        assert_lock_free()
+    finally:
+        kill_recorded_pid(pid_a)
+
+    # 2b. docker build succeeds via --iidfile (no trailing newline, noisy stdout) while child lingers.
+    pid_b = tmp_path / "linger-build-ok.pid"
+    digest_b = "sha256:bb00112233445566778899aabbccddeeff00112233445566778899aabbccdd02"
+    try:
+        log.write_text("")
+        res, elapsed = run_builder("build_ok_linger", digest_b, pid_b)
+        assert res.returncode == 0 and elapsed < 4.0, (res.returncode, elapsed, res.stderr)
+        built = Path(res.stdout.strip())
+        assert built.is_dir() and (built / ".agent-run-image-id").read_text().strip() == digest_b
+        assert os.readlink(store / "current") == built.name
+        assert pid_b.exists() and pid_b.read_text().strip().isdigit()
+        os.kill(int(pid_b.read_text().strip()), 0)
+        assert not list(work_tmp.iterdir())
+        assert_lock_free()
+    finally:
+        kill_recorded_pid(pid_b)
+
+    # 2c. docker create times out while its child (inheriting stdout & stderr) keeps running for 30s.
+    pid_c = tmp_path / "linger-create-timeout.pid"
+    digest_c = "sha256:cc00112233445566778899aabbccddeeff00112233445566778899aabbccdd03"
+    try:
+        log.write_text("")
+        res, elapsed = run_builder("create_timeout_linger", digest_c, pid_c)
+        assert res.returncode != 0 and elapsed < 4.0, (res.returncode, elapsed, res.stderr)
+        assert "timed out" in res.stderr, res.stderr
+        assert pid_c.exists() and pid_c.read_text().strip().isdigit()
+        os.kill(int(pid_c.read_text().strip()), 0)
+        assert not list(store.glob(".build-*")) and not list(work_tmp.iterdir())
+        assert_lock_free()
+    finally:
+        kill_recorded_pid(pid_c)
+
+    # 2d. Missing --iidfile (even if stdout prints a digest) is refused cleanly.
+    pid_d = tmp_path / "linger-missing-iid.pid"
+    digest_d = "sha256:dd00112233445566778899aabbccddeeff00112233445566778899aabbccdd04"
+    res, _ = run_builder("missing_iidfile", digest_d, pid_d)
+    assert res.returncode != 0 and "invalid image id" in res.stderr
+
+
+@pytest.mark.parametrize("lane", ["ask", "local"])
+def test_local_decision_time_and_final_deadline_check_ordering(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, lane
+):
+    # Audit-3 item 3: meta.json records UTC ISO decided_at and deadline_at; the final
+    # pre-publish deadline check is the last computation before the atomic receipt write
+    # (no profile re-read, hashing, or other I/O between check and write); ok receipts satisfy
+    # decided_at <= deadline_at, while decisions at/after the deadline record timeout.
+    import datetime as dt
+
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    if lane == "local":
+        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+
+    model = "test-local"
+    payload = {"paths": [], "checks_run": [], "summary": "verified", "blockers": []}
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-dec"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def run_scenario(tag, advance_after_second_snapshot):
+        clock = [7000.0]
+        trace = []
+        snap_count = [0]
+
+        def traced_monotonic():
+            trace.append("monotonic")
+            return clock[0]
+
+        def traced_profile_snapshot():
+            snap_count[0] += 1
+            trace.append(f"profile_snapshot:{snap_count[0]}")
+            if snap_count[0] == 2:
+                clock[0] += advance_after_second_snapshot
+            return {"local_profile_inputs": {"config.yml": "clean"}}
+
+        real_atomic_json = runner.atomic_json
+        real_sha256 = runner.hashlib.sha256
+
+        def traced_sha256(*args, **kwargs):
+            trace.append("sha256")
+            return real_sha256(*args, **kwargs)
+
+        def traced_atomic_json(path, value):
+            if str(path).endswith("meta.json") and isinstance(value, dict) and value.get("state") != "running":
+                trace.append("atomic_terminal_meta")
+            return real_atomic_json(path, value)
+
+        def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+            meta["sandbox_argv"] = list(command)
+            run_path = Path(str(run))
+            (run_path / "events.jsonl").write_text(events_text)
+            (run_path / "stderr.log").write_text("")
+            if meta.get("local_shell"):
+                _tar(run_path / "child-export.tar", [
+                    ("sessions/2026_s-dec.jsonl", "file", transcript_bytes),
+                    (".export-complete", "fifo", b""),
+                ])
+            else:
+                sess = run_path / "child/sessions"
+                sess.mkdir(parents=True, exist_ok=True)
+                (sess / "2026_s-dec.jsonl").write_bytes(transcript_bytes)
+            clock[0] += 3.0  # 3s into a 10s budget
+            return 0, None
+
+        monkeypatch.setattr(runner.time, "monotonic", traced_monotonic)
+        monkeypatch.setattr(runner, "profile_snapshot", traced_profile_snapshot)
+        monkeypatch.setattr(runner.hashlib, "sha256", traced_sha256)
+        monkeypatch.setattr(runner, "atomic_json", traced_atomic_json)
+        monkeypatch.setattr(runner, "execute", _exec)
+
+        runs_dir = tmp_path / f"runs-dec-{lane}-{tag}"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+        argv = (
+            ["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"]
+            if lane == "ask"
+            else ["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10"]
+        )
+        code = runner.main(argv)
+        meta_path = next(runs_dir.glob("*/meta.json"))
+        return code, json.loads(meta_path.read_text()), meta_path.parent, trace
+
+    # 3a. Ok receipt: decided_at <= deadline_at and no profile re-read or hashing between check and write.
+    code_ok, meta_ok, run_ok, trace_ok = run_scenario("ok", advance_after_second_snapshot=2.0)
+    assert code_ok == 0 and meta_ok["state"] == "ok", meta_ok
+    decided_ok = dt.datetime.fromisoformat(meta_ok["decided_at"])
+    deadline_ok = dt.datetime.fromisoformat(meta_ok["deadline_at"])
+    assert decided_ok.tzinfo == dt.timezone.utc and deadline_ok.tzinfo == dt.timezone.utc
+    assert decided_ok <= deadline_ok
+    assert meta_ok["decided_at"] <= meta_ok["deadline_at"]
+    assert (run_ok / "result.json").is_file()
+    term_idx = trace_ok.index("atomic_terminal_meta")
+    snap2_idx = trace_ok.index("profile_snapshot:2")
+    assert snap2_idx < term_idx
+    assert trace_ok[term_idx - 1] == "monotonic", trace_ok[snap2_idx:term_idx + 1]
+    assert not any(ev.startswith("profile_snapshot") or ev == "sha256" for ev in trace_ok[term_idx - 1:term_idx])
+
+    # 3b. Decision after the deadline records timeout with decided_at > deadline_at and removes result.json.
+    code_late, meta_late, run_late, _ = run_scenario("after-deadline", advance_after_second_snapshot=12.0)
+    assert code_late == 1 and meta_late["state"] == "timeout", meta_late
+    decided_late = dt.datetime.fromisoformat(meta_late["decided_at"])
+    deadline_late = dt.datetime.fromisoformat(meta_late["deadline_at"])
+    assert decided_late.tzinfo == dt.timezone.utc and deadline_late.tzinfo == dt.timezone.utc
+    assert decided_late > deadline_late
+    assert not (run_late / "result.json").exists()
+
+    # 3c. Decision exactly at the deadline (3s + 7s == 10s) records timeout with decided_at == deadline_at.
+    code_exact, meta_exact, run_exact, _ = run_scenario("exact-deadline", advance_after_second_snapshot=7.0)
+    assert code_exact == 1 and meta_exact["state"] == "timeout", meta_exact
+    assert meta_exact["decided_at"] == meta_exact["deadline_at"]
+    assert not (run_exact / "result.json").exists()
+
 
 
 

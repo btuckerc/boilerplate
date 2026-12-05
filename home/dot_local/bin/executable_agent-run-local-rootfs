@@ -87,8 +87,15 @@ run_timed() {
   label=$1
   limit=$2
   shift 2
+  step_err="$work/step.err"
+  rm -f "$step_err"
+  : > "$step_err"
   rc=0
-  timeout --foreground -k "$kill_grace" "$limit" "$@" 9>&- || rc=$?
+  timeout --foreground -k "$kill_grace" "$limit" "$@" </dev/null 2>"$step_err" 9>&- || rc=$?
+  if [ -s "$step_err" ]; then
+    cat "$step_err" >&2
+  fi
+  rm -f "$step_err"
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "agent-run-local-rootfs: $label timed out after ${limit}s" >&2
   fi
@@ -184,7 +191,7 @@ verify_rootfs() {
       return 1
     fi
   done
-  run_timed "bwrap verification" "$cmd_timeout" bwrap "$@" -- /bin/sh -c 'exec /usr/local/bin/python3 -I -c "import ssl, json, tarfile, sqlite3"'
+  run_timed "bwrap verification" "$cmd_timeout" bwrap "$@" -- /bin/sh -c 'exec /usr/local/bin/python3 -I -c "import ssl, json, tarfile, sqlite3"' >/dev/null
 }
 
 work=$(mktemp -d)
@@ -205,7 +212,7 @@ cleanup() {
   # Release the publication lock before bounded container cleanup so a docker stall never holds it.
   exec 9>&- 2>/dev/null || true
   if [ -n "$cid" ]; then
-    timeout --foreground -k "$kill_grace" "$cmd_timeout" docker rm -f "$cid" >/dev/null 2>&1 || true
+    timeout --foreground -k "$kill_grace" "$cmd_timeout" docker rm -f "$cid" </dev/null >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -213,14 +220,23 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-cat > "$work/Dockerfile" <<'DOCKER'
+mkdir -p "$work/ctx"
+cat > "$work/ctx/Dockerfile" <<'DOCKER'
 FROM python:3.13-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ripgrep procps file ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 DOCKER
 
-build_out=$(run_timed "docker build" "$build_timeout" docker build -q -t agent-run-local-rootfs:latest "$work")
+iid_file="$work/image.id"
+rm -f "$iid_file"
+run_timed "docker build" "$build_timeout" docker build --iidfile "$iid_file" -q -t agent-run-local-rootfs:latest "$work/ctx" >/dev/null
+if [ ! -f "$iid_file" ] || [ -L "$iid_file" ]; then
+  echo "agent-run-local-rootfs: invalid image id (expected sha256:<64 hex>): <missing iidfile>" >&2
+  exit 1
+fi
+build_out=$(cat -- "$iid_file")
+rm -f "$iid_file"
 case "$build_out" in
   sha256:*)
     raw_id=${build_out#sha256:}
@@ -277,12 +293,20 @@ fi
 if [ -z "$gen" ]; then
   tmp=$(mktemp -d "$store/.build-XXXXXX")
   export_tar="$work/rootfs.tar"
-  cid=$(run_timed "docker create" "$cmd_timeout" docker create "$image_id")
+  cid_file="$work/container.id"
+  rm -f "$cid_file"
+  run_timed "docker create" "$cmd_timeout" docker create "$image_id" > "$cid_file"
+  cid=$(cat -- "$cid_file")
+  rm -f "$cid_file"
+  if [ -z "$cid" ]; then
+    echo "agent-run-local-rootfs: docker create returned empty container id" >&2
+    exit 1
+  fi
   run_timed "docker export" "$cmd_timeout" docker export "$cid" > "$export_tar"
   run_timed "docker rm" "$cmd_timeout" docker rm "$cid" >/dev/null
   cid=""
   run_timed "tar extract" "$cmd_timeout" tar -x -f "$export_tar" -C "$tmp" --no-same-owner --no-same-permissions \
-    --exclude='dev' --exclude='dev/*' --exclude='./dev' --exclude='./dev/*'
+    --exclude='dev' --exclude='dev/*' --exclude='./dev' --exclude='./dev/*' >/dev/null
   rm -f "$export_tar"
   # Only regular files, directories and symlinks; no setuid/setgid; nothing writable but by us.
   find "$tmp" \( -type s -o -type p -o -type b -o -type c \) -exec rm -f {} +

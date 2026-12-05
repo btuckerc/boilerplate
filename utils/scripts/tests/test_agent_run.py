@@ -3495,7 +3495,8 @@ def test_local_worker_mounts_and_director_acceptance(repo, environment, monkeypa
                        for _, src, _ in mounts)
         assert ("--bind", str(cwd), str(cwd)) in mounts
         assert ("--ro-bind", "/dev/null", str(cwd / ".git")) in mounts  # no git metadata inside
-        assert command[command.index("--max-time") + 1] == "1800"
+        max_time = int(command[command.index("--max-time") + 1])
+        assert 1760 <= max_time <= runner.local_max_time(1800) < 1800
         assert not any(Path(src).is_relative_to(repo / ".git") for _, src, _ in mounts)
         assert set(command[command.index("--tools") + 1].split(",")) == {"read", "edit", "write", "grep", "glob"}
         assert set(runner.LOCAL_TOOLS) == {"read", "edit", "write", "grep", "glob"}
@@ -4413,11 +4414,14 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
         assert all(source != str(brief.parent) for _, source, _ in mounts)
         assert cwd == export and command[command.index("--chdir") + 1] == str(export)
         assert command[command.index("--tools") + 1] == "read,grep,glob,bash"
-        assert command[command.index("--max-time") + 1] == "1800"
+        max_time = int(command[command.index("--max-time") + 1])
+        assert 1760 <= max_time <= runner.local_max_time(1800) < 1800
         assert meta["lane"] == "ask" and meta["sandbox"] == "bwrap" and meta["child"]["harness"] == "omp"
         assert meta["model"] == "test-local" and meta["worktree"] is None
         prompt = runner.read_bytes(run / "prompt.md").decode()
         assert "read-only consult" in prompt and "checks_run list" not in prompt
+        assert "private writable copies" in prompt and "read-only inputs" not in prompt
+        assert f"127.0.0.1:{runner.RELAY_PORT} is reserved for the model" in prompt
         overlay = runner.read_bytes(Path(command[command.index("--config") + 1])).decode()
         assert "fetch:\n  enabled: false\n" in overlay  # no URL reads over the shared network
         assert "mcp:\n  enableProjectConfig: false\n" in overlay and "tools:\n  xdev: false\n" in overlay
@@ -5311,16 +5315,19 @@ def test_local_sandbox_skips_a_mise_shim_and_refuses_dotdot(tmp_path, monkeypatc
     (tmp_path / "mise").write_text("")
     (shims / "omp").symlink_to(tmp_path / "mise")
     (real / "omp").write_text("")
+    (real / "sibling-secret.txt").write_text("do-not-expose")
     monkeypatch.setenv("PATH", f"{shims}{os.pathsep}{real}{os.pathsep}/usr/bin")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "run").mkdir()
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
     command = runner.local_sandbox(None, tmp_path / "run", tmp_path / "b")
-    assert ["--ro-bind", str(real), str(real)] == command[command.index(str(real)) - 1:command.index(str(real)) + 2]
+    mounts = [command[i:i + 3] for i in range(len(command) - 2) if command[i] == "--ro-bind"]
+    assert ["--ro-bind", str(real / "omp"), "/run/agent-run-bin/omp"] in mounts
+    assert not any(src == str(real) for _, src, _ in mounts)
     path_at = next(i for i in range(len(command) - 1) if command[i:i + 2] == ["--setenv", "PATH"])
     assert str(shims) not in command[:path_at] and str(tmp_path / "mise") not in command
-    assert command[path_at + 2].split(os.pathsep)[0] == str(real)
+    assert command[path_at + 2].split(os.pathsep)[0] == "/run/agent-run-bin"
     with pytest.raises(ValueError, match="contains '..'"):
         runner.local_sandbox(None, tmp_path / "run", tmp_path / "a/../b")
 
@@ -6133,3 +6140,645 @@ def test_verify_local_extracts_2000_line_json_after_prose(tmp_path):
     text = "Checked the tree:\n{note in prose}\nHere is the full JSON:\n" + pretty
     _local_reply(tmp_path, text)
     assert json.loads((tmp_path / "result.json").read_text()) == payload
+
+
+# --- Council round-1 fixes tests ---
+
+def _make_rootfs_tar(tar_path, *, include_dev=True, include_fifo=True, include_python=True, include_sh=True,
+                     corrupt=False):
+    import io
+    import tarfile
+    if corrupt:
+        tar_path.write_bytes(b"not a valid tar archive at all")
+        return
+    with tarfile.open(tar_path, "w") as tar:
+        if include_dev:
+            d = tarfile.TarInfo("dev")
+            d.type = tarfile.DIRTYPE
+            d.mode = 0o755
+            tar.addfile(d)
+            n = tarfile.TarInfo("dev/null")
+            n.type = tarfile.REGTYPE
+            n.size = 4
+            tar.addfile(n, io.BytesIO(b"nope"))
+        if include_fifo:
+            f = tarfile.TarInfo("etc/host.fifo")
+            f.type = tarfile.FIFOTYPE
+            tar.addfile(f)
+        for rel, body, present in (
+            ("usr/local/bin/python3", b"#!/bin/sh\nexit 0\n", include_python),
+            ("bin/sh", b"#!/bin/sh\nexit 0\n", include_sh),
+        ):
+            if present:
+                ti = tarfile.TarInfo(rel)
+                ti.type = tarfile.REGTYPE
+                ti.mode = 0o755
+                ti.size = len(body)
+                tar.addfile(ti, io.BytesIO(body))
+
+
+def test_local_rootfs_builder_cli_validation_and_robustness(tmp_path):
+    script = BIN / "executable_agent-run-local-rootfs"
+    text = script.read_text()
+    assert "AGENT_RUN_LOCAL_ROOTFS" in text and "local_rootfs()" in text
+
+    # -h / --help and unknown arg rejection
+    for flag in ("-h", "--help"):
+        res = subprocess.run(["sh", str(script), flag], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        assert "AGENT_RUN_LOCAL_ROOTFS" in res.stdout and "local-rootfs" in res.stdout
+    for bad in (["--bogus"], ["-h", "extra"]):
+        res = subprocess.run(["sh", str(script), *bad], capture_output=True, text=True)
+        assert res.returncode != 0
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    xdg_data = tmp_path / "xdg"
+    work_tmp = tmp_path / "tmp"
+    work_tmp.mkdir()
+    store = xdg_data / "agent-run/local-rootfs"
+    log = tmp_path / "docker.log"
+    tar_src = tmp_path / "export.tar"
+
+    # Stub docker and bwrap driven by env vars.
+    (fake_bin / "docker").write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {str(log)!r}\n"
+        "cmd=$1; shift\n"
+        "case \"$cmd\" in\n"
+        "  build)\n"
+        "    [ \"${FAKE_BUILD_FAIL:-0}\" = 1 ] && exit 1\n"
+        "    echo \"${FAKE_IMAGE_ID:-sha256:abcdef0123456789abcdef0123456789}\"\n"
+        "    ;;\n"
+        "  create)\n"
+        "    echo fake-cid-1\n"
+        "    ;;\n"
+        "  export)\n"
+        "    [ \"${FAKE_EXPORT_FAIL:-0}\" = 1 ] && exit 1\n"
+        "    cat \"$FAKE_EXPORT_TAR\"\n"
+        "    ;;\n"
+        "  rm)\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "esac\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    (fake_bin / "bwrap").write_text(
+        "#!/bin/sh\n"
+        "[ \"${FAKE_SMOKE_FAIL:-0}\" = 1 ] && exit 1\n"
+        "case \"$*\" in\n"
+        "  *\"import ssl, json, tarfile, sqlite3\"*) exit 0 ;;\n"
+        "  *) echo \"missing python smoke: $*\" >&2; exit 1 ;;\n"
+        "esac\n"
+    )
+    (fake_bin / "bwrap").chmod(0o755)
+
+    def run_builder(**extra_env):
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "XDG_DATA_HOME": str(xdg_data),
+            "TMPDIR": str(work_tmp),
+            "FAKE_EXPORT_TAR": str(tar_src),
+            **extra_env,
+        }
+        return subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
+
+    # 1. Happy path: builds, excludes dev/, removes FIFO, verifies smoke, atomically swaps current.
+    _make_rootfs_tar(tar_src)
+    res = run_builder()
+    assert res.returncode == 0, res.stderr
+    built = store / "abcdef012345"
+    assert res.stdout.strip() == str(built)
+    assert os.readlink(store / "current") == "abcdef012345"
+    assert not (built / "dev").exists() and not (built / "etc/host.fifo").exists()
+    assert not list(store.glob(".build-*")) and not list(store.glob(".current.*"))
+    assert not list(work_tmp.iterdir())
+
+    # 2. Existing valid id is reused without docker export.
+    log.write_text("")
+    res = run_builder()
+    assert res.returncode == 0, res.stderr
+    assert "export" not in log.read_text()
+
+    # 3. Existing id failing verification (missing python3) is rebuilt.
+    (built / "usr/local/bin/python3").unlink()
+    log.write_text("")
+    res = run_builder()
+    assert res.returncode == 0, res.stderr
+    assert "export" in log.read_text() and (built / "usr/local/bin/python3").is_file()
+
+    # 4. Failures never touch current and clean up temp dirs & containers.
+    for case_env, corrupt in (
+        ({"FAKE_BUILD_FAIL": "1", "FAKE_IMAGE_ID": "sha256:1111111111112222"}, False),
+        ({"FAKE_IMAGE_ID": "sha256:../escape"}, False),
+        ({"FAKE_IMAGE_ID": "sha256:12345"}, False),
+        ({"FAKE_EXPORT_FAIL": "1", "FAKE_IMAGE_ID": "sha256:2222222222223333"}, False),
+        ({"FAKE_IMAGE_ID": "sha256:3333333333334444"}, True),
+        ({"FAKE_SMOKE_FAIL": "1", "FAKE_IMAGE_ID": "sha256:4444444444445555"}, False),
+    ):
+        _make_rootfs_tar(tar_src, corrupt=corrupt)
+        log.write_text("")
+        res = run_builder(**case_env)
+        assert res.returncode != 0, f"expected failure for {case_env}"
+        assert os.readlink(store / "current") == "abcdef012345"
+        assert not list(store.glob(".build-*")) and not list(store.glob(".current.*"))
+        assert not list(work_tmp.iterdir())
+        if case_env.get("FAKE_EXPORT_FAIL") == "1":
+            assert "rm -f fake-cid-1" in log.read_text()
+
+
+@pytest.mark.parametrize("shell", [False, True])
+def test_local_sandbox_binds_omp_and_wrapper_files_not_parent_dirs(tmp_path, monkeypatch, mocked_bwrap_probe, shell):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    omp_dir = tmp_path / "omp-dir"
+    wrap_dir = tmp_path / "wrap-dir"
+    omp_dir.mkdir()
+    wrap_dir.mkdir()
+    (omp_dir / "omp").write_text("#!/bin/sh\n")
+    (omp_dir / "omp").chmod(0o755)
+    (omp_dir / "unrelated-sibling.txt").write_text("secret")
+    (wrap_dir / "omp-local").write_text("#!/bin/sh\n")
+    (wrap_dir / "omp-local").chmod(0o755)
+    (wrap_dir / "other-tool.txt").write_text("secret")
+    monkeypatch.setenv("PATH", f"{wrap_dir}{os.pathsep}{omp_dir}{os.pathsep}/usr/bin:/bin")
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    run = tmp_path / "run"
+    run.mkdir()
+    cmd = runner.local_sandbox(None, run, caller, shell=shell)
+    mounts = [cmd[i:i + 3] for i in range(len(cmd) - 2) if cmd[i] == "--ro-bind"]
+    assert ["--ro-bind", str((omp_dir / "omp").resolve()), "/run/agent-run-bin/omp"] in mounts
+    assert ["--ro-bind", str((wrap_dir / "omp-local").resolve()), "/run/agent-run-bin/omp-local"] in mounts
+    assert not any(src in {str(omp_dir.resolve()), str(wrap_dir.resolve())} for _, src, _ in mounts)
+    path_at = next(i for i in range(len(cmd) - 1) if cmd[i:i + 2] == ["--setenv", "PATH"])
+    assert "/run/agent-run-bin" in cmd[path_at + 2].split(os.pathsep)
+
+
+def test_real_shell_sandbox_hides_unrelated_sibling_next_to_omp(audit_sandbox, monkeypatch):
+    require_shell_sandbox(monkeypatch)
+    caller, _, run, _ = audit_sandbox
+    omp_dir = caller.parent / "omp-install"
+    omp_dir.mkdir()
+    (omp_dir / "omp").write_text("#!/bin/sh\necho ok\n")
+    (omp_dir / "omp").chmod(0o755)
+    (omp_dir / "omp-local").write_text("#!/bin/sh\nexec omp \"$@\"\n")
+    (omp_dir / "omp-local").chmod(0o755)
+    sibling = omp_dir / "secret-sibling.txt"
+    sibling.write_text("host-secret")
+    monkeypatch.setenv("PATH", f"{omp_dir}{os.pathsep}/usr/bin:/bin")
+    script = caller / "check_omp.py"
+    script.write_text(
+        "import os, shutil\n"
+        "assert shutil.which('omp') == '/run/agent-run-bin/omp'\n"
+        "assert shutil.which('omp-local') == '/run/agent-run-bin/omp-local'\n"
+        f"assert not os.path.exists({str(sibling)!r})\n"
+        f"assert not os.path.exists({str(omp_dir)!r})\n"
+        "assert not os.path.exists('/run/agent-run-bin/secret-sibling.txt')\n"
+    )
+    command = runner.local_sandbox(None, run, caller, shell=True)
+    result = subprocess.run(command + [runner.LOCAL_ROOTFS_PYTHON, "-I", str(script)],
+                            env=runner.child_env(), capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_pack_input_tar_charges_skipped_entries_and_enforces_depth_file_and_fd_bounds(tmp_path, monkeypatch):
+    # Skipped entries (FIFOs and escaping links) count against LOCAL_INPUT_MAX_SCANNED.
+    src = tmp_path / "skipped"
+    src.mkdir()
+    for i in range(6):
+        os.mkfifo(src / f"p{i}.fifo")
+        (src / f"esc{i}").symlink_to("/etc/passwd")
+    tar_path = tmp_path / "out.tar"
+    monkeypatch.setattr(runner, "LOCAL_INPUT_MAX_SCANNED", 5)
+    with pytest.raises(ValueError, match="scanned entry limit"):
+        runner.pack_input_tar(src, tar_path)
+    assert not tar_path.exists() and not list(tmp_path.glob(".out.tar.*"))
+    monkeypatch.setattr(runner, "LOCAL_INPUT_MAX_SCANNED", 500_000)
+
+    # Depth limit enforced, no partial archive left.
+    deep = tmp_path / "deep"
+    cur = deep
+    for i in range(8):
+        cur = cur / f"d{i}"
+        cur.mkdir(parents=True)
+    (cur / "leaf.txt").write_text("ok")
+    monkeypatch.setattr(runner, "LOCAL_INPUT_MAX_DEPTH", 4)
+    with pytest.raises(ValueError, match="depth limit"):
+        runner.pack_input_tar(deep, tar_path)
+    assert not tar_path.exists() and not list(tmp_path.glob(".out.tar.*"))
+    monkeypatch.setattr(runner, "LOCAL_INPUT_MAX_DEPTH", 64)
+
+    # Per-file limit (LOCAL_FILE_LIMIT) enforced even when below LOCAL_INPUT_MAX_BYTES.
+    big = tmp_path / "big"
+    big.mkdir()
+    (big / "huge.bin").write_bytes(b"a" * 500)
+    monkeypatch.setattr(runner, "LOCAL_FILE_LIMIT", 200)
+    monkeypatch.setattr(runner, "LOCAL_INPUT_MAX_BYTES", 10_000)
+    with pytest.raises(ValueError, match="per-file limit"):
+        runner.pack_input_tar(big, tar_path)
+    assert not tar_path.exists() and not list(tmp_path.glob(".out.tar.*"))
+    monkeypatch.setattr(runner, "LOCAL_FILE_LIMIT", 256 * 1024 * 1024)
+
+    # Open descriptors stay O(1) even on a 25-deep tree.
+    deep25 = tmp_path / "deep25"
+    cur = deep25
+    for i in range(25):
+        cur = cur / f"l{i}"
+        cur.mkdir(parents=True)
+        (cur / "f.txt").write_text("x")
+    real_open, real_close, real_dup = os.open, os.close, os.dup
+    live = set()
+    peak = [0]
+
+    def track_open(*a, **k):
+        fd = real_open(*a, **k)
+        live.add(fd)
+        peak[0] = max(peak[0], len(live))
+        return fd
+
+    def track_dup(fd):
+        nfd = real_dup(fd)
+        live.add(nfd)
+        peak[0] = max(peak[0], len(live))
+        return nfd
+
+    def track_close(fd):
+        live.discard(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "dup", track_dup)
+    monkeypatch.setattr(os, "close", track_close)
+    runner.pack_input_tar(deep25, tar_path)
+    assert tar_path.is_file() and peak[0] <= 8
+
+
+def test_pack_input_tar_honours_deadline_and_cancellation(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    for i in range(10):
+        (src / f"f{i}.txt").write_text("hello" * 100)
+    tar_path = tmp_path / "out.tar"
+    with pytest.raises(TimeoutError, match="timed out"):
+        runner.pack_input_tar(src, tar_path, deadline=time.monotonic() - 1)
+    assert not tar_path.exists() and not list(tmp_path.glob(".out.tar.*"))
+
+    calls = [0]
+    def cancel_midway():
+        calls[0] += 1
+        return calls[0] >= 4
+    with pytest.raises(RuntimeError, match="cancelled"):
+        runner.pack_input_tar(src, tar_path, cancelled=cancel_midway)
+    assert not tar_path.exists() and not list(tmp_path.glob(".out.tar.*"))
+
+
+@pytest.mark.parametrize("escapes", [False, True])
+def test_local_input_path_internal_symlink_chain(tmp_path, escapes):
+    # Same internal-link fixture as test_accept_snapshot_resolves_staged_symlink_chain.
+    import tarfile
+    src = tmp_path / "src"
+    (src / "b").mkdir(parents=True)
+    (src / "a").symlink_to("b/link/../outside.txt")
+    (src / "b/link").symlink_to(".." if escapes else ".")
+    (src / "outside.txt").write_text("fixed\n")
+    (tmp_path / "outside.txt").write_text("host-secret\n")
+
+    tar_path = tmp_path / "input-0.tar"
+    runner.pack_input_tar(src, tar_path)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps([{"tar": str(tar_path), "dest": str(dest)}]))
+    out_dir = tmp_path / "child"
+    out_dir.mkdir()
+    res = subprocess.run(
+        [sys.executable, "-I", "-c", runner.SHELL_LAUNCHER, "-", "/dev/null", str(manifest),
+         "--export", "99", str(out_dir), "/bin/true"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    if escapes:
+        assert not os.path.lexists(dest / "a")
+        # Even if a crafted tar contains the escaping chain, SHELL_LAUNCHER's post-extract check refuses it.
+        crafted = tmp_path / "crafted.tar"
+        with tarfile.open(crafted, "w") as tar:
+            for name, target in (("b/link", ".."), ("a", "b/link/../outside.txt")):
+                ti = tarfile.TarInfo(name)
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = target
+                tar.addfile(ti)
+        dest2 = tmp_path / "dest2"
+        dest2.mkdir()
+        manifest.write_text(json.dumps([{"tar": str(crafted), "dest": str(dest2)}]))
+        bad = subprocess.run(
+            [sys.executable, "-I", "-c", runner.SHELL_LAUNCHER, "-", "/dev/null", str(manifest),
+             "--export", "99", str(out_dir), "/bin/true"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert bad.returncode != 0 and "escapes destination" in bad.stderr
+    else:
+        assert os.readlink(dest / "a") == "b/link/../outside.txt"
+        assert (dest / "a").read_text() == "fixed\n"
+
+
+@pytest.mark.parametrize("escapes", [False, True])
+def test_real_shell_sandbox_preserves_internal_symlink_chain(audit_sandbox, monkeypatch, escapes):
+    require_shell_sandbox(monkeypatch)
+    caller, _, run, _ = audit_sandbox
+    (caller / "b").mkdir()
+    (caller / "a").symlink_to("b/link/../outside.txt")
+    (caller / "b/link").symlink_to(".." if escapes else ".")
+    (caller / "outside.txt").write_text("fixed\n")
+    (caller.parent / "outside.txt").write_text("host-secret\n")
+    script = caller / "check_links.py"
+    if escapes:
+        script.write_text(f"import os\nassert not os.path.lexists({str(caller / 'a')!r})\n")
+    else:
+        script.write_text(
+            "import os, pathlib\n"
+            f"assert os.readlink({str(caller / 'a')!r}) == 'b/link/../outside.txt'\n"
+            f"assert pathlib.Path({str(caller / 'a')!r}).read_text() == 'fixed\\n'\n"
+        )
+    command = runner.local_sandbox(None, run, caller, shell=True)
+    result = subprocess.run(command + [runner.LOCAL_ROOTFS_PYTHON, "-I", str(script)],
+                            env=runner.child_env(), capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_shell_launcher_aborts_export_on_short_read_and_unreadable_middle_member(tmp_path):
+    # Case 1: deterministic short read on middle member b.txt between a.txt and c.txt.
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("[]")
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    (export_dir / "a.txt").write_text("first-file\n")
+    (export_dir / "b.txt").write_text("middle-short\n")
+    (export_dir / "c.txt").write_text("third-file-must-not-export\n")
+
+    # Wrapper runs the exact SHELL_LAUNCHER source while reporting inflated st_size for b.txt's fd.
+    harness = (
+        "import os, sys\n"
+        "target_ino = int(os.environ['SHORT_INO'])\n"
+        "_fstat = os.fstat\n"
+        "def fake_fstat(fd):\n"
+        "    st = _fstat(fd)\n"
+        "    if st.st_ino == target_ino:\n"
+        "        vals = list(st)\n"
+        "        vals[6] = st.st_size + 100\n"
+        "        return os.stat_result(vals)\n"
+        "    return st\n"
+        "os.fstat = fake_fstat\n"
+        "exec(compile(os.environ['LAUNCHER_SRC'], 'SHELL_LAUNCHER', 'exec'), {'__name__': '__main__'})\n"
+    )
+    rfd, wfd = os.pipe()
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", harness, "-", "/dev/null", str(manifest),
+             "--export", str(wfd), str(export_dir), "/bin/true"],
+            env={**os.environ, "SHORT_INO": str((export_dir / "b.txt").stat().st_ino),
+                 "LAUNCHER_SRC": runner.SHELL_LAUNCHER},
+            pass_fds=(wfd,), stderr=subprocess.PIPE,
+        )
+        os.close(wfd)
+        wfd = None
+        with os.fdopen(rfd, "rb") as reader:
+            data = reader.read()
+        rfd = None
+        proc.wait(timeout=30)
+    finally:
+        for fd in (rfd, wfd):
+            if fd is not None:
+                os.close(fd)
+
+    archive = tmp_path / "child-export.tar"
+    archive.write_bytes(data)
+    out = tmp_path / "extracted"
+    out.mkdir()
+    issue = runner.extract_child_export(archive, out)
+    assert issue is not None and issue.startswith("Local output export incomplete"), issue
+    assert not (out / "c.txt").exists()
+
+    # Case 2: unreadable middle member fails at member boundary -> still incomplete and c.txt absent.
+    (export_dir / "b.txt").chmod(0o000)
+    try:
+        rfd, wfd = os.pipe()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", runner.SHELL_LAUNCHER, "-", "/dev/null", str(manifest),
+                 "--export", str(wfd), str(export_dir), "/bin/true"],
+                pass_fds=(wfd,), stderr=subprocess.PIPE,
+            )
+            os.close(wfd)
+            wfd = None
+            with os.fdopen(rfd, "rb") as reader:
+                data2 = reader.read()
+            rfd = None
+            proc.wait(timeout=30)
+        finally:
+            for fd in (rfd, wfd):
+                if fd is not None:
+                    os.close(fd)
+    finally:
+        (export_dir / "b.txt").chmod(0o600)
+    archive2 = tmp_path / "child-export-2.tar"
+    archive2.write_bytes(data2)
+    out2 = tmp_path / "extracted2"
+    out2.mkdir()
+    issue2 = runner.extract_child_export(archive2, out2)
+    assert issue2 is not None and issue2.startswith("Local output export incomplete"), issue2
+    assert not (out2 / "c.txt").exists()
+
+
+def test_gc_run_removes_partial_inputs_and_child_export_and_reports_errors(tmp_path):
+    import fcntl
+    run_dir = tmp_path / "run-1"
+    run_dir.mkdir()
+    meta = {"run": "run-1", "state": "ok"}
+    (run_dir / "meta.json").write_text(json.dumps(meta))
+    artifacts = [
+        "inputs.json", ".inputs.json.deadbeef",
+        "input-0.tar", ".input-0.tar.1234567890abcdef",
+        "child-export.tar", ".child-export.tar.abcdef01",
+    ]
+    for name in artifacts:
+        (run_dir / name).write_bytes(b"partial")
+
+    # Holding runner.lock refuses gc even when meta says state=ok.
+    lock_file = run_dir / "runner.lock"
+    lock_file.write_text("")
+    with open(lock_file, "r+b") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with runner.pin_directory(run_dir) as pinned:
+            with pytest.raises(ValueError, match="running worker"):
+                runner.gc_run(pinned, dict(meta))
+        for name in artifacts:
+            assert (run_dir / name).exists()
+
+    # Once runner.lock is released, gc removes all partial archives and child-export.tar.
+    with runner.pin_directory(run_dir) as pinned:
+        cleared = dict(meta)
+        runner.gc_run(pinned, cleared)
+    assert cleared.get("gc_at")
+    for name in artifacts:
+        assert not (run_dir / name).exists()
+
+    # Cleanup error (directory at child-export.tar fails os.unlink) is reported and gc_at stays unset.
+    (run_dir / "child-export.tar").mkdir()
+    failed_meta = {"run": "run-1", "state": "ok"}
+    with runner.pin_directory(run_dir) as pinned:
+        with pytest.raises(RuntimeError, match="child-export.tar"):
+            runner.gc_run(pinned, failed_meta)
+    assert "child-export.tar" in failed_meta.get("gc_artifact_error", "")
+    assert "gc_at" not in failed_meta
+
+
+def test_model_relay_cleans_socket_dir_on_bind_failure_and_uses_xdg_runtime_dir(tmp_path, monkeypatch):
+    import stat as stat_mod
+    xdg_rt = tmp_path / "rt"
+    xdg_rt.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_rt))
+
+    # Startup failure leaves no directory behind.
+    real_socket = runner.socket.socket
+    class FailingUnixSocket:
+        def __init__(self, family=socket.AF_INET, *a, **k):
+            if family == socket.AF_UNIX:
+                self._unix = True
+            else:
+                self._sock = real_socket(family, *a, **k)
+                self._unix = False
+        def bind(self, addr):
+            raise OSError("simulated bind failure")
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runner.socket, "socket", FailingUnixSocket)
+    with pytest.raises(OSError, match="simulated bind failure"):
+        runner.model_relay("http://127.0.0.1:18080/v1")
+    assert list(xdg_rt.iterdir()) == []
+
+    # Normal startup creates a 0700 directory in XDG_RUNTIME_DIR (needs short path < 108 B for AF_UNIX).
+    monkeypatch.setattr(runner.socket, "socket", real_socket)
+    short_rt = tmp_path / "r"
+    cleanup_short = False
+    if len(str(short_rt)) > 85:
+        short_rt = Path(tempfile.gettempdir()) / f"r{os.getpid() % 100}"
+        cleanup_short = True
+    short_rt.mkdir(mode=0o700, exist_ok=True)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_rt))
+    try:
+        sock_path = runner.model_relay("http://127.0.0.1:18080/v1")
+        assert sock_path.parent.parent == short_rt
+        assert stat_mod.S_IMODE(os.lstat(sock_path.parent).st_mode) == 0o700
+        shutil.rmtree(sock_path.parent, ignore_errors=True)
+    finally:
+        if cleanup_short:
+            shutil.rmtree(short_rt, ignore_errors=True)
+    assert runner.RELAY_PORT != 8080 and 1024 < runner.RELAY_PORT < 65536
+    assert not (32768 <= runner.RELAY_PORT <= 60999)
+
+
+def test_local_truthful_copy_help_and_visible_channels_message(tmp_path, monkeypatch):
+    ask_help = runner.LANE_HELP["ask"]
+    assert "agent-run-local-rootfs" in ask_help
+    assert "private writable" in ask_help and "read-only inputs" not in ask_help
+    assert "command-writable" in ask_help
+
+    root = tmp_path / "tree"
+    root.mkdir()
+    for i in range(4):
+        (root / f"f{i}").write_text("x")
+    monkeypatch.setattr(runner, "LOCAL_INPUT_SCAN_LIMIT", 2)
+    with pytest.raises(ValueError, match="host trees") as exc:
+        runner.visible_channels([root], strict=[root])
+    assert "smaller input" not in str(exc.value)
+
+
+def test_verify_local_checks_omp_tools_after_executable_and_shell_flags(tmp_path):
+    # 1. Spoofed --tools in --setenv before omp-local cannot bypass verification.
+    def run_verify(sub, argv, *, local_shell=False, offered_tools=None):
+        case = tmp_path / sub
+        case.mkdir()
+        (case / "child/sessions").mkdir(parents=True)
+        write_records(case / "child/sessions/t_s1.jsonl", [
+            {"type": "model_change", "model": "vllm/m", "resolvedModelIsFallback": False},
+            {"type": "thinking_level_change", "thinkingLevel": "medium"},
+            {"type": "message", "message": {"role": "assistant", "model": "m", "provider": "vllm",
+                                            "stopReason": "stop", "content": [{"type": "text", "text": '{"ok": true}'}]}},
+        ])
+        write_records(case / "events.jsonl", [
+            {"type": "session", "id": "s1"},
+            {"type": "message_end", "message": {"role": "assistant", "model": "m", "provider": "vllm",
+                                                "stopReason": "stop", "content": [{"type": "text", "text": '{"ok": true}'}]}},
+        ])
+        meta = {"lane": "ask", "model": "m", "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
+                "local_shell": local_shell, "sandbox_argv": argv, "child": {"transcript_path": None}}
+        if offered_tools is not None:
+            meta["offered_tools"] = offered_tools
+        return runner.verify_local(case, meta)
+
+    # Env value spoofing --tools read,grep,glob,bash while omp-local actually gets edit/write.
+    v = run_verify("spoof_env", [
+        "/usr/bin/bwrap", "--ro-bind", "/", "/",
+        "--setenv", "FAKE1", "--tools", "--setenv", "FAKE2", "read,grep,glob,bash",
+        "omp-local", "--tools", "read,edit,write,grep,glob",
+    ], offered_tools="read,grep,glob,bash")
+    assert not v["tools_ok"] and any("local offered tools" in i for i in v["issues"])
+
+    # local_shell=True requires --clearenv and --disable-userns as real bwrap flags (not env values).
+    v_missing_clear = run_verify("missing_clear", [
+        "/usr/bin/bwrap", "--ro-bind", "/", "/", "--disable-userns",
+        "--setenv", "FAKE", "--clearenv",
+        "omp-local", "--tools", "read,grep,glob,bash",
+    ], local_shell=True, offered_tools="read,grep,glob,bash")
+    assert not v_missing_clear["sandbox_ok"]
+
+    v_missing_userns = run_verify("missing_userns", [
+        "/usr/bin/bwrap", "--ro-bind", "/", "/", "--clearenv",
+        "--setenv", "FAKE", "--disable-userns",
+        "omp-local", "--tools", "read,grep,glob,bash",
+    ], local_shell=True, offered_tools="read,grep,glob,bash")
+    assert not v_missing_userns["sandbox_ok"]
+
+    # Full SHELL_LAUNCHER argv with --clearenv and --disable-userns passes both checks.
+    v_ok = run_verify("full_shell_ok", [
+        "/usr/bin/bwrap", "--die-with-parent", "--unshare-user", "--disable-userns", "--clearenv",
+        "--ro-bind", "/r/usr", "/usr", "--remount-ro", "/",
+        runner.LOCAL_ROOTFS_PYTHON, "-I", "-c", runner.SHELL_LAUNCHER,
+        str(runner.RELAY_PORT), runner.RELAY_INSIDE, "/run/agent-run-inputs/manifest.json",
+        "--export", str(runner.LOCAL_EXPORT_FD), "/tmp/child",
+        "omp-local", "-p", "--mode", "json", "--tools", "read,grep,glob,bash",
+    ], local_shell=True, offered_tools="read,grep,glob,bash")
+    assert v_ok["sandbox_ok"] and v_ok["tools_ok"] and not v_ok["issues"]
+
+
+def test_local_max_time_headroom_and_floor(tmp_path, environment, monkeypatch, mocked_bwrap_probe):
+    assert runner.local_max_time(1800) == 1770
+    assert runner.local_max_time(900) == 870
+    assert runner.local_max_time(120) == 90
+    assert runner.local_max_time(60) == 36
+    assert runner.local_max_time(30) == 18
+    assert runner.local_max_time(11) == 7
+    assert runner.local_max_time(10) == 6
+    assert runner.local_max_time(1) == 1
+
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    seen = []
+    def inspect(command, *args, **kwargs):
+        seen.append(int(command[command.index("--max-time") + 1]))
+        raise ValueError("inspected")
+    monkeypatch.setattr(runner, "execute", inspect)
+    runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "60"])
+    assert len(seen) == 1 and 34 <= seen[0] <= 36
+

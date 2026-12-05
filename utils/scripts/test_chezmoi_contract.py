@@ -158,7 +158,8 @@ class ChezmoiContract(unittest.TestCase):
         self.assertIn("hearth/AGENTS.md", managed)
         self.assertNotIn(".bashrc", managed)
         for expected in (".gemini/GEMINI.md", ".gemini/antigravity-cli/settings.json",
-                         ".gemini/config/hooks.json", ".gemini/config/skills.json"):
+                         ".gemini/config/hooks.json", ".gemini/config/skills.json",
+                         ".local/bin/agent-run", ".local/bin/agent-run-local-rootfs"):
             self.assertIn(expected, managed)
         unmanaged = set(subprocess.run([*cmd, "unmanaged", str(self.dest / ".gemini")], stdin=subprocess.DEVNULL,
                                        capture_output=True, text=True, check=True).stdout.splitlines())

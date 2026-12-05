@@ -1,30 +1,158 @@
 #!/bin/sh
 # Build the root filesystem agent-run's Local consult runs commands in (see agent-run
-# LOCAL_ROOTFS): its own /usr, /etc and tools, so no host system or service directory is visible.
-# Usage: agent-run-local-rootfs   (needs docker; prints the new rootfs path)
+# AGENT_RUN_LOCAL_ROOTFS / local_rootfs()): its own /usr, /etc and tools, so no host
+# system or service directory is visible.
+# Usage: agent-run-local-rootfs [-h|--help]   (needs docker and bwrap; prints the new rootfs path)
 set -eu
+
 store="${XDG_DATA_HOME:-$HOME/.local/share}/agent-run/local-rootfs"
+
+usage() {
+  cat <<EOF
+Usage: agent-run-local-rootfs [-h|--help]
+
+Build the root filesystem for agent-run's Local shell consult (see local_rootfs()
+in agent-run). Needs docker and bwrap; prints the new rootfs path.
+
+Store path: $store
+Override:   AGENT_RUN_LOCAL_ROOTFS=/path/to/rootfs
+EOF
+}
+
+if [ "$#" -gt 0 ]; then
+  case "$1" in
+    -h|--help)
+      if [ "$#" -ne 1 ]; then
+        echo "agent-run-local-rootfs: unexpected arguments" >&2
+        usage >&2
+        exit 2
+      fi
+      usage
+      exit 0
+      ;;
+    *)
+      echo "agent-run-local-rootfs: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+fi
+
+verify_rootfs() {
+  dir=$1
+  [ -d "$dir" ] || return 1
+  [ -x "$dir/usr/local/bin/python3" ] || return 1
+  [ -x "$dir/bin/sh" ] || return 1
+  set -- --die-with-parent --unshare-net --clearenv --setenv PATH /usr/local/bin:/usr/bin:/bin \
+    --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run
+  for entry in "$dir"/*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name=${entry##*/}
+    case "$name" in
+      dev|proc|sys|tmp|run|home|root|mnt|media|srv|boot|var) continue ;;
+    esac
+    if [ -L "$entry" ]; then
+      link_target=$(readlink "$entry") || return 1
+      set -- "$@" --symlink "$link_target" "/$name"
+    elif [ -d "$entry" ]; then
+      set -- "$@" --ro-bind "$entry" "/$name"
+    fi
+  done
+  bwrap "$@" -- /bin/sh -c 'exec /usr/local/bin/python3 -I -c "import ssl, json, tarfile, sqlite3"'
+}
+
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+tmp=""
+cid=""
+link_tmp=""
+cleanup() {
+  if [ -n "$cid" ]; then
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$tmp" ]; then
+    chmod -R u+rwX "$tmp" 2>/dev/null || true
+    rm -rf "$tmp"
+  fi
+  if [ -n "$link_tmp" ]; then
+    rm -f "$link_tmp"
+  fi
+  if [ -n "$work" ]; then
+    rm -rf "$work"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 cat > "$work/Dockerfile" <<'DOCKER'
 FROM python:3.13-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ripgrep procps file ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 DOCKER
-id=$(docker build -q -t agent-run-local-rootfs:latest "$work" | sed 's/^sha256://' | cut -c1-12)
+
+raw_id=$(docker build -q -t agent-run-local-rootfs:latest "$work")
+case "$raw_id" in
+  sha256:*) raw_id=${raw_id#sha256:} ;;
+esac
+case "$raw_id" in
+  ""|*[!0-9a-fA-F]*)
+    echo "agent-run-local-rootfs: invalid image id: $raw_id" >&2
+    exit 1
+    ;;
+esac
+rest=${raw_id#????????????}
+id=${raw_id%"$rest"}
+if [ "${#id}" -ne 12 ]; then
+  echo "agent-run-local-rootfs: invalid image id (expected 12 hex): $raw_id" >&2
+  exit 1
+fi
+
 target="$store/$id"
-if [ ! -d "$target" ]; then
+need_build=1
+if [ -d "$target" ]; then
+  if verify_rootfs "$target" >/dev/null 2>&1; then
+    need_build=0
+  fi
+fi
+
+if [ "$need_build" -eq 1 ]; then
   mkdir -p "$store"
   tmp=$(mktemp -d "$store/.build-XXXXXX")
+  export_tar="$work/rootfs.tar"
   cid=$(docker create agent-run-local-rootfs:latest)
-  docker export "$cid" | tar -x -C "$tmp" --no-same-owner --no-same-permissions 2>/dev/null || true
+  docker export "$cid" > "$export_tar"
   docker rm "$cid" >/dev/null
+  cid=""
+  tar -x -f "$export_tar" -C "$tmp" --no-same-owner --no-same-permissions \
+    --exclude='dev' --exclude='dev/*' --exclude='./dev' --exclude='./dev/*'
+  rm -f "$export_tar"
   # Only regular files, directories and symlinks; no setuid/setgid; nothing writable but by us.
   find "$tmp" \( -type s -o -type p -o -type b -o -type c \) -exec rm -f {} +
   chmod -R u+rwX,go-w,ug-s "$tmp"
-  test -x "$tmp/usr/local/bin/python3" && test -x "$tmp/bin/sh"
-  mv "$tmp" "$target"
+  verify_rootfs "$tmp"
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    old_target="$store/.stale-$id-$$"
+    chmod -R u+rwX "$old_target" 2>/dev/null || true
+    rm -rf "$old_target"
+    mv "$target" "$old_target"
+    if ! mv "$tmp" "$target"; then
+      mv "$old_target" "$target" || true
+      exit 1
+    fi
+    tmp=""
+    chmod -R u+rwX "$old_target" 2>/dev/null || true
+    rm -rf "$old_target"
+  else
+    mv "$tmp" "$target"
+    tmp=""
+  fi
 fi
-ln -sfn "$id" "$store/current"
+
+link_tmp="$store/.current.$$"
+rm -f "$link_tmp"
+ln -s "$id" "$link_tmp"
+mv -T "$link_tmp" "$store/current"
+link_tmp=""
 echo "$target"

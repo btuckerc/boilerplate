@@ -52,11 +52,15 @@ As the non-voting probe (`--name <run>-local-probe-rN`), add before the budget
 line: `Non-voting probe: run the changed code to check concrete behaviour. Report
 a blocker or should only with the exact command you ran and its observed
 output; anything you could not run is a nit. Your score and verdict are not
-counted.` Launch it with the cloud seats; do not wait for it to close a round.
+counted.` The command-and-output rule applies to probe and code reviews, not
+when Local sits as the sole seat on prose or design. Launch the probe with the
+cloud seats; do not wait for it to close a round.
 Verify each repro before adopting a finding: read the command, then rerun it in
-a Local consult whose brief is that command (same sandbox and limits), never
-directly on the host or in a worker, since it runs the reviewed code. Record it in the ledger
-under seat `local` with disposition `probe-verified`, `probe-false` or
+a Local consult (same sandbox and limits) whose brief asks it to run that exact
+command and report the exit code and output — never directly on the host or in a
+worker, since it runs the reviewed code. Compare the `bash` tool result in that
+rerun's `events.jsonl`, not the model's prose. Record it in the ledger under
+seat `local` with disposition `probe-verified`, `probe-false` or
 `probe-unverifiable`.
 
 ## Schemas
@@ -147,7 +151,8 @@ council-yield add <run> <lines> <seat>=<alone>/<shared>/<declined> ... [<name> .
 ```
 
 One counted entry per seat that sat a scored round; bare run names
-(`<run>-tiebreak-1`, `<run>-<seat>-design`) for the rest. `lines` is
+(`<run>-tiebreak-1`, `<run>-<seat>-design`, `<run>-local-probe-rN` — never
+`local=...` for a non-voting probe) for the rest. `lines` is
 insertions plus deletions from `git diff --shortstat <base> <tree>` for round
 1; alone and shared count the seat's verified blockers and shoulds; declined
 counts its findings you rejected or downgraded. It appends to

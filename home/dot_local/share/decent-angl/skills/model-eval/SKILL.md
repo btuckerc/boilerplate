@@ -19,7 +19,7 @@ skill produces the decision and its evidence.
 | Consults | `agent-run ask --model <by question>` | per model | Neon fast, Astra design/lifecycle, Sol repro, Opus skeptic, Fable visual (director rules) |
 | Release audit | `agent-run audit` | Codex | GPT-6.2 Sol xhigh |
 | Extraction | `agent-run ask --model luna` | Codex | Luna low |
-| Council seats | `agent-run ask --model astra/sol/neon/opus/fable` | per seat | Astra high, Sol xhigh, Neon high, Opus high, Fable high; Local only when named |
+| Council seats | `agent-run ask --model astra/sol/neon/opus/fable/local` | per seat | Astra high, Sol xhigh, Neon high, Opus high, Fable high; Local sits by default as a non-voting probe on code the probe image can run (voting only when named or under `AGENT_LOCAL_ONLY`) |
 | Local worker | `agent-run local`, `ask --model local`, `omp-local` | nous GPU, no quota | Qwen4-35B-A3B (vllm-rdna4; llama.cpp and DaisyRose-27B archived) |
 | Legacy OMP roles | `config.yml` roles | Codex | Sol high default, Luna `task`/`vision` |
 

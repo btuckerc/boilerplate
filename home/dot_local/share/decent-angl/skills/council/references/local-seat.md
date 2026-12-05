@@ -38,18 +38,20 @@ HEAD; CPython guards it); pk-5e1 still 0/5 at should level (one root cause flagg
 nit). The cap removed the blank answers; recall and execution-free stdlib guesses remain.
 
 Execution in the consult (2026-12-05): `agent-run ask --model local` now offers
-`bash` inside its bwrap sandbox (no network but the model relay, read-only inputs,
-cleared environment, a systemd user scope of 8 GiB/no swap/512 tasks, 128 MiB of
-output). Its transcript, and so its model/effort attestation, is writable by those
-commands: treat the receipt as the model's own record, not independent evidence.
+`bash` inside its bwrap sandbox (its own rootfs built by `agent-run-local-rootfs`,
+no network but the model relay, private writable copies of the inputs whose
+changes are discarded and never touch the host, cleared environment, a systemd
+user scope of 8 GiB/no swap/512 tasks, 128 MiB of output). Its transcript, and
+so its model/effort attestation, is command-writable: treat the receipt as the
+model's own record, not independent evidence.
 
 ## Probe seat (2026-12-05)
 
 Decision (promotion council `2026-12-05-local-seat-promotion`, round 0: Astra,
 Opus and Neon for a default non-voting seat, Sol for an opt-in trial): Local
-sits by default in `council` and `full council` as a non-voting probe on code
-that runs on Linux, with the probe emphasis and rules in SKILL.md and the
-procedure. Evidence: with execution, 0 false blockers or shoulds in 9 admission
+sits by default in `council` and `full council` as a non-voting probe only when
+the change is code the probe image can run (Python stdlib/scripts or POSIX
+shell), with the probe emphasis and rules in SKILL.md and the procedure. Evidence: with execution, 0 false blockers or shoulds in 9 admission
 runs (before: 2 in 8), one new verified should (`GET http://[::1` crashes the
 pk-5e1 server), the 2,531-line reaper diff completed; recall on subtle
 path-semantics blockers is still low (pk-c0a blocker missed twice), so its

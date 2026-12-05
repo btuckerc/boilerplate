@@ -25,14 +25,16 @@ If the user did not say "council", stop: your own consult is one
 | Neon | `neon` | Prose & clarity: first-time reader or user view—copy, typography and visual/information hierarchy, docs/CLI clarity and blind spots |
 | Opus | `opus` | Skeptic: packet assumptions, evidence gaps, scope drift and complexity the change adds without need |
 | Fable | `fable` | Design & craft: visual, layout, interaction ergonomics and structural quality against existing patterns; improve intended capabilities rather than cutting them |
-| Local | `local` | Probe: run the changed code to reproduce or refute concrete behaviour (crashes, types, modes, stdlib and runtime claims); every blocker or should carries the command and its observed output |
+| Local | `local` | Probe: run the changed code to reproduce or refute concrete behaviour (crashes, types, modes, stdlib and runtime claims); in probe and code reviews, every blocker or should carries the command and its observed output (not required when Local sits alone on prose or design) |
 
 - `council` seats Astra, Sol, Neon and Opus, plus Fable when the work is
   visual or interactive (UI design, or a packet with captures). `full council` seats all
   five cloud seats. "Sol high council" seats Sol alone; named seats replace
   the set. `council` and `full council` also seat Local as a non-voting probe
-  when the change is code that runs on Linux (not a design question, prose-only
-  work or code for another platform). The probe's verdict and score never count;
+  only when the change is code the probe image can run (Python stdlib/scripts
+  or POSIX shell; not a design question, prose-only work, code for another
+  platform, or code needing packages or runtimes absent from the probe image).
+  The probe's verdict and score never count;
   only its reproduced findings do, after the director reruns each repro in a
   sandbox. It never
   holds a round, and it never counts toward current, done, incomplete or a

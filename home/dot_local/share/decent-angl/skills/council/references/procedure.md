@@ -54,7 +54,7 @@ concrete findings beats no answer.`
 `schema-r0.json`:
 
 ```json
-{"type":"object","additionalProperties":false,"required":["approach","objection","cut"],"properties":{"approach":{"type":"string"},"objection":{"type":"string"},"cut":{"type":"string"}}}
+{"type":"object","additionalProperties":false,"required":["approach","objection","cut"],"properties":{"approach":{"type":"string","minLength":1},"objection":{"type":"string","minLength":1},"cut":{"type":"string","minLength":1}}}
 ```
 
 Round-0 brief: the packet path, the seat's emphasis, and "Answer with your
@@ -64,7 +64,7 @@ while keeping requested capabilities ("none" if nothing)."
 `schema.json`:
 
 ```json
-{"type":"object","additionalProperties":false,"required":["score","verdict","top_risk","raise","basis","findings"],"properties":{"score":{"type":"number","minimum":0,"maximum":10},"verdict":{"type":"string","enum":["APPROVE","CHANGES"]},"top_risk":{"type":"string"},"raise":{"type":"string"},"basis":{"type":["array","null"],"items":{"type":"string"}},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","status","severity","location","claim","fix"],"properties":{"id":{"type":"string"},"status":{"type":["string","null"],"enum":["new","resolved","open",null]},"severity":{"type":"string","enum":["blocker","should","nit"]},"location":{"type":"string"},"claim":{"type":"string"},"fix":{"type":"string"}}}}}}
+{"type":"object","additionalProperties":false,"required":["score","verdict","top_risk","raise","basis","findings"],"properties":{"score":{"type":"number","minimum":0,"maximum":10},"verdict":{"type":"string","enum":["APPROVE","CHANGES"]},"top_risk":{"type":"string","minLength":1},"raise":{"type":"string"},"basis":{"type":["array","null"],"items":{"type":"string"}},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","status","severity","location","claim","fix"],"properties":{"id":{"type":"string"},"status":{"type":["string","null"],"enum":["new","resolved","open",null]},"severity":{"type":"string","enum":["blocker","should","nit"]},"location":{"type":"string"},"claim":{"type":"string"},"fix":{"type":"string"}}}}}}
 ```
 
 ## Briefs

@@ -2141,6 +2141,16 @@ def test_council_schemas_are_strict():
     assert len(schemas) == 3  # round 0, scored rounds, tiebreak ruling
     for schema in schemas:
         runner.strict_schema(schema)
+    design, scored = schemas[0], schemas[1]
+    # A seat that ran out of reasoning budget once answered with a blank placeholder;
+    # it must fail its receipt, not count as a review with no findings.
+    blank = {"score": 0, "verdict": "CHANGES", "top_risk": "", "raise": "", "basis": None, "findings": []}
+    with pytest.raises(ValueError):
+        runner.validate(blank, scored)
+    runner.validate(dict(blank, score=9.1, verdict="APPROVE", top_risk="none found"), scored)
+    with pytest.raises(ValueError):
+        runner.validate({"approach": "", "objection": "", "cut": ""}, design)
+    runner.validate({"approach": "SKIP", "objection": "x", "cut": "none"}, design)
 
 
 @pytest.mark.parametrize("model", ["luna", "opus"])

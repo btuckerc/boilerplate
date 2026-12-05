@@ -28,3 +28,9 @@ schemas now reject (non-empty `top_risk`, round-0 fields). Council (Astra,
 Sol, Neon, Opus) unanimous: keep opt-in. Reconsider on real opt-in councils
 with repeated verified findings the default seats missed, at most about 10%
 false blockers or shoulds, and a 1,000+ line packet completed.
+
+Light rerun at a 65,536-token cap with the server thinking budget (2026-12-05, one run
+each): pk-c0a now returns a full review (the 16K run was blank) but misses the
+symlink-hop blocker and repeats a false should (claims `send_error` writes a body on
+HEAD; CPython guards it); pk-5e1 still 0/5 at should level (one root cause flagged as a
+nit). The cap removed the blank answers; recall and execution-free stdlib guesses remain.

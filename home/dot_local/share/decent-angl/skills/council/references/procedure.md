@@ -48,6 +48,14 @@ Local: `--timeout 900 --wait 0` (its exit 75 or timeout is a skip) and end its
 brief with `Budget: answer within 12 tool calls. Read the diff first and open
 other files only to confirm a specific suspicion; a partial review with
 concrete findings beats no answer.`
+As the non-voting probe (`--name <run>-local-probe-rN`), add before the budget
+line: `Non-voting probe: run the changed code to check concrete behaviour. Report
+a blocker or should only with the exact command you ran and its observed
+output; anything you could not run is a nit. Your score and verdict are not
+counted.` Launch it with the cloud seats; do not wait for it to close a round.
+Rerun each repro on the host before adopting a finding, and record it in the
+ledger under seat `local` with disposition `probe-verified`, `probe-false` or
+`probe-unverifiable`.
 
 ## Schemas
 

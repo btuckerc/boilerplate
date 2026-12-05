@@ -25,13 +25,18 @@ If the user did not say "council", stop: your own consult is one
 | Neon | `neon` | Prose & clarity: first-time reader or user view—copy, typography and visual/information hierarchy, docs/CLI clarity and blind spots |
 | Opus | `opus` | Skeptic: packet assumptions, evidence gaps, scope drift and complexity the change adds without need |
 | Fable | `fable` | Design & craft: visual, layout, interaction ergonomics and structural quality against existing patterns; improve intended capabilities rather than cutting them |
-| Local | `local` | Fact-check: compare what the change says with what its code does |
+| Local | `local` | Probe: run the changed code to reproduce or refute concrete behaviour (crashes, types, modes, stdlib and runtime claims); every blocker or should carries the command and its observed output |
 
 - `council` seats Astra, Sol, Neon and Opus, plus Fable when the work is
   visual or interactive (UI design, or a packet with captures). `full council` seats all
   five cloud seats. "Sol high council" seats Sol alone; named seats replace
-  the set. Local sits only when named or under `AGENT_LOCAL_ONLY` (then it is
-  the only seat); see [references/local-seat.md](references/local-seat.md).
+  the set. `council` and `full council` also seat Local as a non-voting probe
+  when the change is code that runs on Linux (not a design question, prose-only
+  work or code for another platform). The probe's verdict and score never count;
+  only its reproduced findings do, after the director reruns each repro. It never
+  holds a round, and it never counts toward current, done, incomplete or a
+  target. Local is a regular seat only when named or under `AGENT_LOCAL_ONLY`
+  (then it is the only seat). See [references/local-seat.md](references/local-seat.md).
 - Seats are read-only and `agent-run` fixes model, effort and sandbox. A usable
   receipt has `model_ok`, `effort_ok` and `sandbox_ok` true.
 - Exit 75 (no slot within `--wait`): relaunch the seat once; a second 75 makes

@@ -2,9 +2,11 @@
 
 Local (whatever nous serves through the local OMP profile) left the default
 seats on 2026-12-04 after its trial with DaisyRose-27B: 13 councils, 1 verified
-finding alone, 17 shared, 45% declined, about 15 active minutes each. It sits
-only when named or under `AGENT_LOCAL_ONLY`. A new local model reruns the
-admission pair and may be proposed for re-admission through `model-eval`.
+finding alone, 17 shared, 45% declined, about 15 active minutes each. As a
+voting seat it sits only when named or under `AGENT_LOCAL_ONLY`; since
+2026-12-05 it also sits by default as a non-voting probe (see "Probe seat"
+below). A new local model reruns the admission pair and may be proposed for
+re-admission through `model-eval`.
 
 Measured 2026-11-30 (`~/.local/state/council/measure-2026-11-30/numbers.md`):
 
@@ -40,3 +42,26 @@ Execution in the consult (2026-12-05): `agent-run ask --model local` now offers
 cleared environment, a systemd user scope of 8 GiB/no swap/512 tasks, 128 MiB of
 output). Its transcript, and so its model/effort attestation, is writable by those
 commands: treat the receipt as the model's own record, not independent evidence.
+
+## Probe seat (2026-12-05)
+
+Decision (promotion council `2026-12-05-local-seat-promotion`, round 0: Astra,
+Opus and Neon for a default non-voting seat, Sol for an opt-in trial): Local
+sits by default in `council` and `full council` as a non-voting probe on code
+that runs on Linux, with the probe emphasis and rules in SKILL.md and the
+procedure. Evidence: with execution, 0 false blockers or shoulds in 9 admission
+runs (before: 2 in 8), one new verified should (`GET http://[::1` crashes the
+pk-5e1 server), the 2,531-line reaper diff completed; recall on subtle
+path-semantics blockers is still low (pk-c0a blocker missed twice), so its
+APPROVE carries no signal.
+
+Graduation to a voting seat: on a predeclared sample of the next 10 probe
+councils, at least 2 distinct councils with a verified blocker or should the
+cloud seats missed, and at most about 10% of its reported blockers and shoulds
+false (counted per finding, from the ledgers' `probe-*` rows). Back to opt-in if
+those 10 councils yield nothing unique or its findings cost more director time
+than they return.
+
+Dissent (Sol): keep Local opt-in and trial it only on councils that opt in, so a
+default seat cannot add latency or noise before real-council evidence exists.
+

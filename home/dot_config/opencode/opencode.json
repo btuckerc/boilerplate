@@ -14,7 +14,7 @@
           "name": "Nous Qwen4 35B-A3B",
           "limit": {
             "context": 262144,
-            "output": 16384
+            "output": 65536
           },
           "attachment": true,
           "modalities": {

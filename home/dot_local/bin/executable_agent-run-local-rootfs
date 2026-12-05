@@ -2,27 +2,33 @@
 # Build the root filesystem agent-run's Local consult runs commands in (see agent-run
 # AGENT_RUN_LOCAL_ROOTFS / local_rootfs()): its own /usr, /etc and tools, so no host
 # system or service directory is visible.
-# Usage: agent-run-local-rootfs [-h|--help]   (needs docker and bwrap; prints the new rootfs path)
+# Usage: agent-run-local-rootfs [--prune] [-h|--help]   (needs docker and bwrap; prints the new rootfs path)
 set -eu
 
 store="${XDG_DATA_HOME:-$HOME/.local/share}/agent-run/local-rootfs"
 
 usage() {
   cat <<EOF
-Usage: agent-run-local-rootfs [-h|--help]
+Usage: agent-run-local-rootfs [--prune] [-h|--help]
 
 Build the root filesystem for agent-run's Local shell consult (see local_rootfs()
 in agent-run). Needs docker and bwrap; prints the new rootfs path.
+
+Options:
+  --prune   After publishing, remove generations other than current and the
+            newest two. A running consult may still use an older generation,
+            so pass --prune only when no consult is running.
 
 Store path: $store (XDG_DATA_HOME sets the store path)
 Override:   AGENT_RUN_LOCAL_ROOTFS=/path/to/rootfs (overrides what agent-run reads)
 EOF
 }
 
-if [ "$#" -gt 0 ]; then
+prune=0
+while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help)
-      if [ "$#" -ne 1 ]; then
+      if [ "$prune" -ne 0 ] || [ "$#" -ne 1 ]; then
         echo "agent-run-local-rootfs: unexpected arguments" >&2
         usage >&2
         exit 2
@@ -30,13 +36,22 @@ if [ "$#" -gt 0 ]; then
       usage
       exit 0
       ;;
+    --prune)
+      if [ "$prune" -ne 0 ]; then
+        echo "agent-run-local-rootfs: duplicate argument: $1" >&2
+        usage >&2
+        exit 2
+      fi
+      prune=1
+      shift
+      ;;
     *)
       echo "agent-run-local-rootfs: unknown argument: $1" >&2
       usage >&2
       exit 2
       ;;
   esac
-fi
+done
 
 my_uid=$(id -u)
 
@@ -48,6 +63,56 @@ check_owner_mode() {
   mode=${meta#* }
   [ "$uid" = "$my_uid" ] || return 1
   [ $(( 0$mode & 022 )) -eq 0 ] || return 1
+}
+
+has_exact_digest() {
+  dir=$1
+  want=$2
+  meta_file="$dir/.agent-run-image-id"
+  [ -f "$meta_file" ] && [ ! -L "$meta_file" ] || return 1
+  meta=$(LC_ALL=C stat -c '%u %a' -- "$meta_file" 2>/dev/null) || return 1
+  uid=${meta%% *}
+  mode=${meta#* }
+  [ "$uid" = "$my_uid" ] || return 1
+  [ $(( 0$mode & 022 )) -eq 0 ] || return 1
+  recorded=$(cat -- "$meta_file" 2>/dev/null) || return 1
+  [ "$recorded" = "$want" ]
+}
+
+is_generation_name() {
+  case "$1" in
+    *[!0-9a-fA-F-]*) return 1 ;;
+    [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|\
+    [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-?*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+prune_generations() {
+  keep_current=$1
+  gen_list=$(
+    for entry in "$store"/*; do
+      [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+      name=${entry##*/}
+      is_generation_name "$name" || continue
+      ts=$(LC_ALL=C find "$entry" -maxdepth 0 -printf '%T@' 2>/dev/null) || ts=$(LC_ALL=C stat -c '%Y' -- "$entry" 2>/dev/null) || ts=0
+      printf '%s %s\n' "$ts" "$name"
+    done | LC_ALL=C sort -k1,1nr -k2,2r
+  )
+  kept=0
+  printf '%s\n' "$gen_list" | while IFS=' ' read -r _ts name; do
+    [ -n "$name" ] || continue
+    kept=$((kept + 1))
+    if [ "$kept" -le 2 ] || [ "$name" = "$keep_current" ]; then
+      continue
+    fi
+    chmod -R u+rwX -- "$store/$name" 2>/dev/null || true
+    rm -rf -- "$store/$name"
+  done
 }
 
 verify_rootfs() {
@@ -63,7 +128,7 @@ verify_rootfs() {
   [ -x "$dir/bin/sh" ] || return 1
   set -- --die-with-parent --unshare-net --clearenv --setenv PATH /usr/local/bin:/usr/bin:/bin \
     --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run
-  for entry in "$dir"/*; do
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name=${entry##*/}
     case "$name" in
@@ -147,7 +212,7 @@ if [ -L "$store/current" ]; then
   case "$cur_name" in
     */*) cur_name="" ;;
     "$id"|"$id"-*)
-      if verify_rootfs "$store/$cur_name" >/dev/null 2>&1; then
+      if has_exact_digest "$store/$cur_name" "$image_id" && verify_rootfs "$store/$cur_name" >/dev/null 2>&1; then
         gen=$cur_name
       fi
       ;;
@@ -157,7 +222,7 @@ fi
 if [ -z "$gen" ]; then
   for cand in "$store/$id"-* "$store/$id"; do
     [ -d "$cand" ] && [ ! -L "$cand" ] || continue
-    if verify_rootfs "$cand" >/dev/null 2>&1; then
+    if has_exact_digest "$cand" "$image_id" && verify_rootfs "$cand" >/dev/null 2>&1; then
       gen=${cand##*/}
       break
     fi
@@ -176,6 +241,8 @@ if [ -z "$gen" ]; then
   rm -f "$export_tar"
   # Only regular files, directories and symlinks; no setuid/setgid; nothing writable but by us.
   find "$tmp" \( -type s -o -type p -o -type b -o -type c \) -exec rm -f {} +
+  rm -rf -- "$tmp/.agent-run-image-id"
+  printf '%s\n' "$image_id" > "$tmp/.agent-run-image-id"
   chmod -R u+rwX,go-w,ug-s "$tmp"
   verify_rootfs "$tmp"
   while :; do
@@ -192,4 +259,7 @@ rm -f "$link_tmp"
 ln -s "$gen" "$link_tmp"
 mv -T "$link_tmp" "$store/current"
 link_tmp=""
+if [ "$prune" -eq 1 ]; then
+  prune_generations "$gen"
+fi
 echo "$store/$gen"

@@ -5676,6 +5676,9 @@ def _tar(path, entries):
             elif kind == "dir":
                 info.type = tarfile.DIRTYPE
                 tar.addfile(info)
+            elif kind == "fifo":
+                info.type = tarfile.FIFOTYPE
+                tar.addfile(info)
 
 
 def test_extract_child_export_regular_files_only(tmp_path, monkeypatch):
@@ -5683,7 +5686,7 @@ def test_extract_child_export_regular_files_only(tmp_path, monkeypatch):
     target.mkdir()
     _tar(archive, [("sessions/t.jsonl", "file", b"{}\n"), ("link", "symlink", "/etc/passwd"),
                    ("../escape", "file", b"x"), ("/abs", "file", b"x"), ("d", "dir", None),
-                   (".export-complete", "file", b"")])
+                   (".export-complete", "fifo", None)])
     issue = runner.extract_child_export(archive, target)
     assert (target / "sessions/t.jsonl").read_bytes() == b"{}\n"
     assert not (target / ".export-complete").exists()
@@ -5694,15 +5697,33 @@ def test_extract_child_export_regular_files_only(tmp_path, monkeypatch):
     target_no_sentinel.mkdir()
     _tar(archive, [("sessions/t.jsonl", "file", b"{}\n")])
     assert runner.extract_child_export(archive, target_no_sentinel) == "Local output export incomplete"
-    # Members after .export-complete are rejected as incomplete.
+    # Regular file named .export-complete is NOT the completion sentinel (still incomplete without FIFO sentinel).
+    target_reg_only = tmp_path / "child_reg_only"
+    target_reg_only.mkdir()
+    _tar(archive, [(".export-complete", "file", b"real-data\n")])
+    assert runner.extract_child_export(archive, target_reg_only) == "Local output export incomplete"
+    # Regular file named .export-complete followed by FIFO sentinel extracts the regular file normally.
+    target_reg_ok = tmp_path / "child_reg_ok"
+    target_reg_ok.mkdir()
+    _tar(archive, [(".export-complete", "file", b"real-data\n"), (".export-complete", "fifo", None)])
+    assert runner.extract_child_export(archive, target_reg_ok) is None
+    assert (target_reg_ok / ".export-complete").read_bytes() == b"real-data\n"
+    # A FIFO with any other name is skipped as a non-regular entry, not treated as completion.
+    target_other_fifo = tmp_path / "child_other_fifo"
+    target_other_fifo.mkdir()
+    _tar(archive, [("other.fifo", "fifo", None), (".export-complete", "fifo", None)])
+    other_issue = runner.extract_child_export(archive, target_other_fifo)
+    assert other_issue and "skipped" in other_issue
+    assert not (target_other_fifo / "other.fifo").exists()
+    # Members after .export-complete FIFO sentinel are rejected as incomplete.
     target_after = tmp_path / "child_after"
     target_after.mkdir()
-    _tar(archive, [(".export-complete", "file", b""), ("late.txt", "file", b"x")])
+    _tar(archive, [(".export-complete", "fifo", None), ("late.txt", "file", b"x")])
     assert runner.extract_child_export(archive, target_after) == "Local output export incomplete"
     monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_BYTES", 10)
     target2 = tmp_path / "child2"
     target2.mkdir()
-    _tar(archive, [("a", "file", b"x" * 8), ("b", "file", b"y" * 8), (".export-complete", "file", b"")])
+    _tar(archive, [("a", "file", b"x" * 8), ("b", "file", b"y" * 8), (".export-complete", "fifo", None)])
     assert runner.extract_child_export(archive, target2) == "Local output exceeded its byte budget"
     archive.write_bytes(archive.read_bytes()[:700])
     target3 = tmp_path / "child3"
@@ -5783,7 +5804,7 @@ def test_real_shell_sandbox_hides_run_metadata_and_input_sockets(audit_sandbox, 
 def test_extract_child_export_counts_directories_and_depth(tmp_path, monkeypatch):
     archive = tmp_path / "x.tar"
     deep = "/".join(f"d{i}" for i in range(20)) + "/f"
-    _tar(archive, [(deep, "file", b"x"), (".export-complete", "file", b"")])
+    _tar(archive, [(deep, "file", b"x"), (".export-complete", "fifo", None)])
     target = tmp_path / "child"
     target.mkdir()
     assert "skipped" in (runner.extract_child_export(archive, target) or "")
@@ -5791,7 +5812,7 @@ def test_extract_child_export_counts_directories_and_depth(tmp_path, monkeypatch
     monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_ENTRIES", 10)
     _tar(archive, [("/".join(f"a{j}" for j in range(8)) + "/f", "file", b"x"),
                    ("/".join(f"b{j}" for j in range(8)) + "/f", "file", b"x"),
-                   (".export-complete", "file", b"")])
+                   (".export-complete", "fifo", None)])
     target2 = tmp_path / "child2"
     target2.mkdir()
     assert runner.extract_child_export(archive, target2) == "Local output exceeded its entry budget"
@@ -6797,9 +6818,44 @@ def test_shell_launcher_aborts_export_on_short_read_and_unreadable_middle_member
     assert issue2 == "Local output export incomplete", issue2
     assert not (out2 / "c.txt").exists()
 
-    # Case 3 (item 7): child-planted .export-complete cannot spoof completion when another file fails.
-    (export_dir / ".export-complete").write_text("")
-    (export_dir / "c.txt").chmod(0o000)
+    # Case 3: child-planted regular file or FIFO named .export-complete cannot spoof completion when another file fails.
+    for planted_kind in ("file", "fifo"):
+        planted = export_dir / ".export-complete"
+        if planted_kind == "file":
+            planted.write_text("user-file-body\n")
+        else:
+            os.mkfifo(planted)
+        (export_dir / "c.txt").chmod(0o000)
+        try:
+            rfd, wfd = os.pipe()
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-c", runner.SHELL_LAUNCHER, "-", "/dev/null", str(manifest),
+                     "--export", str(wfd), str(export_dir), "/bin/true"],
+                    pass_fds=(wfd,), stderr=subprocess.PIPE,
+                )
+                os.close(wfd)
+                wfd = None
+                with os.fdopen(rfd, "rb") as reader:
+                    data3 = reader.read()
+                rfd = None
+                proc.wait(timeout=30)
+            finally:
+                for fd in (rfd, wfd):
+                    if fd is not None:
+                        os.close(fd)
+        finally:
+            (export_dir / "c.txt").chmod(0o600)
+            planted.unlink()
+        archive3 = tmp_path / f"child-export-3-{planted_kind}.tar"
+        archive3.write_bytes(data3)
+        out3 = tmp_path / f"extracted3-{planted_kind}"
+        out3.mkdir()
+        assert runner.extract_child_export(archive3, out3) == "Local output export incomplete"
+
+    # Case 4: successful export ends with FIFO-type .export-complete and exports a real regular file .export-complete normally.
+    import tarfile
+    (export_dir / ".export-complete").write_text("real-output-payload\n")
     try:
         rfd, wfd = os.pipe()
         try:
@@ -6811,7 +6867,7 @@ def test_shell_launcher_aborts_export_on_short_read_and_unreadable_middle_member
             os.close(wfd)
             wfd = None
             with os.fdopen(rfd, "rb") as reader:
-                data3 = reader.read()
+                data_ok = reader.read()
             rfd = None
             proc.wait(timeout=30)
         finally:
@@ -6819,16 +6875,25 @@ def test_shell_launcher_aborts_export_on_short_read_and_unreadable_middle_member
                 if fd is not None:
                     os.close(fd)
     finally:
-        (export_dir / "c.txt").chmod(0o600)
         (export_dir / ".export-complete").unlink()
-    archive3 = tmp_path / "child-export-3.tar"
-    archive3.write_bytes(data3)
-    out3 = tmp_path / "extracted3"
-    out3.mkdir()
-    assert runner.extract_child_export(archive3, out3) == "Local output export incomplete"
+    archive_ok = tmp_path / "child-export-ok.tar"
+    archive_ok.write_bytes(data_ok)
+    with tarfile.open(archive_ok, "r") as tar:
+        members = tar.getmembers()
+    assert [(m.name, m.type) for m in members] == [
+        (".export-complete", tarfile.REGTYPE),
+        ("a.txt", tarfile.REGTYPE),
+        ("b.txt", tarfile.REGTYPE),
+        ("c.txt", tarfile.REGTYPE),
+        (".export-complete", tarfile.FIFOTYPE),
+    ]
+    out_ok = tmp_path / "extracted_ok"
+    out_ok.mkdir()
+    assert runner.extract_child_export(archive_ok, out_ok) is None
+    assert (out_ok / "c.txt").read_text() == "third-file-must-not-export\n"
+    assert (out_ok / ".export-complete").read_text() == "real-output-payload\n"
 
-    # Case 4 (item 7): successful export ends with .export-complete and extracts cleanly without leaking sentinel.
-    import tarfile
+    # Without a regular file named .export-complete, no .export-complete is leaked into target.
     rfd, wfd = os.pipe()
     try:
         proc = subprocess.Popen(
@@ -6839,23 +6904,19 @@ def test_shell_launcher_aborts_export_on_short_read_and_unreadable_middle_member
         os.close(wfd)
         wfd = None
         with os.fdopen(rfd, "rb") as reader:
-            data_ok = reader.read()
+            data_plain = reader.read()
         rfd = None
         proc.wait(timeout=30)
     finally:
         for fd in (rfd, wfd):
             if fd is not None:
                 os.close(fd)
-    archive_ok = tmp_path / "child-export-ok.tar"
-    archive_ok.write_bytes(data_ok)
-    with tarfile.open(archive_ok, "r") as tar:
-        names = tar.getnames()
-    assert names == ["a.txt", "b.txt", "c.txt", ".export-complete"]
-    out_ok = tmp_path / "extracted_ok"
-    out_ok.mkdir()
-    assert runner.extract_child_export(archive_ok, out_ok) is None
-    assert (out_ok / "c.txt").read_text() == "third-file-must-not-export\n"
-    assert not (out_ok / ".export-complete").exists()
+    archive_plain = tmp_path / "child-export-plain.tar"
+    archive_plain.write_bytes(data_plain)
+    out_plain = tmp_path / "extracted_plain"
+    out_plain.mkdir()
+    assert runner.extract_child_export(archive_plain, out_plain) is None
+    assert not (out_plain / ".export-complete").exists()
 
 
 def test_gc_run_removes_partial_inputs_and_child_export_and_reports_errors(tmp_path):
@@ -7115,7 +7176,7 @@ def test_local_max_time_headroom_and_floor(tmp_path, repo, environment, monkeypa
     assert seen == [36, 60, 60]
 
 
-def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, environment, monkeypatch, mocked_bwrap_probe):
+def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe):
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -7126,8 +7187,69 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, environm
     caller.mkdir()
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
 
-    # Case 1: fake OMP sleeps past --max-time (before agent-run's outer deadline) and exits without a valid result -> timeout.
+    def latest_meta(run_home):
+        metas = sorted(run_home.glob("*/meta.json"))
+        assert len(metas) == 1
+        return json.loads(metas[0].read_text())
+
+    def make_launcher_executor(fake_omp, *, slow_export_seconds=0.0, mutate_meta=None, force_terminal=None):
+        """Run the real SHELL_LAUNCHER (without bwrap) against fake_omp and pipe export to child-export.tar."""
+        manifest = tmp_path / "empty-manifest.json"
+        manifest.write_text("[]")
+        wrapper = (
+            "import os, time\n"
+            "delay = float(os.environ.get('TEST_SLOW_EXPORT', '0'))\n"
+            "if delay > 0:\n"
+            "    _real_walk = os.walk\n"
+            "    def _slow_walk(*a, **kw):\n"
+            "        time.sleep(delay)\n"
+            "        return _real_walk(*a, **kw)\n"
+            "    os.walk = _slow_walk\n"
+            "exec(compile(os.environ['LAUNCHER_SRC'], 'SHELL_LAUNCHER', 'exec'), {'__name__': '__main__'})\n"
+        )
+
+        def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+            meta["sandbox_argv"] = list(command)
+            if mutate_meta is not None:
+                mutate_meta(meta)
+            omp_idx = command.index("omp-local")
+            run_path = Path(str(run))
+            export_dir = run_path / "sandbox-child"
+            export_dir.mkdir(exist_ok=True)
+            omp_args = [str(fake_omp), *command[omp_idx + 1:]]
+            # Redirect --session-dir to export_dir/sessions so SHELL_LAUNCHER exports it.
+            if "--session-dir" in omp_args:
+                si = omp_args.index("--session-dir")
+                omp_args[si + 1] = str(export_dir / "sessions")
+            rfd, wfd = os.pipe()
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-c", wrapper, "-", "/dev/null", str(manifest),
+                     "--export", str(wfd), str(export_dir), *omp_args],
+                    env={**os.environ, "LAUNCHER_SRC": runner.SHELL_LAUNCHER,
+                         "TEST_SLOW_EXPORT": str(slow_export_seconds)},
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=(wfd,),
+                )
+                os.close(wfd)
+                wfd = None
+                with os.fdopen(rfd, "rb") as reader:
+                    export_bytes = reader.read()
+                rfd = None
+                stdout, stderr = proc.communicate(timeout=30)
+            finally:
+                for fd in (rfd, wfd):
+                    if fd is not None:
+                        os.close(fd)
+            (run_path / "events.jsonl").write_text(stdout)
+            (run_path / "stderr.log").write_text(stderr)
+            (run_path / "child-export.tar").write_bytes(export_bytes)
+            return proc.returncode, force_terminal
+
+        return _exec
+
     fake_omp = tmp_path / "fake-omp-local"
+
+    # Case 1: OMP runs at least its --max-time -> SHELL_LAUNCHER exits 124 -> runner labels timeout.
     fake_omp.write_text(
         "#!/usr/bin/env python3\n"
         "import sys, time\n"
@@ -7137,32 +7259,15 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, environm
         "sys.exit(1)\n"
     )
     fake_omp.chmod(0o755)
-
-    def run_fake_omp(command, cwd, run, meta, deadline, interrupted, **kwargs):
-        omp_idx = command.index("omp-local")
-        omp_args = [str(fake_omp), *command[omp_idx + 1:]]
-        proc = subprocess.run(omp_args, capture_output=True, text=True)
-        run_path = Path(str(run))
-        (run_path / "events.jsonl").write_text(proc.stdout)
-        (run_path / "stderr.log").write_text(proc.stderr)
-        _tar(run_path / "child-export.tar", [(".export-complete", "file", b"")])
-        return proc.returncode, None
-
-    def latest_meta(run_home):
-        metas = sorted(run_home.glob("*/meta.json"))
-        assert len(metas) == 1
-        return json.loads(metas[0].read_text())
-
-    monkeypatch.setattr(runner, "execute", run_fake_omp)
-    # timeout=1.5 -> local_max_time(1.5) == 1 s, outer deadline is 1.5 s; fake OMP sleeps 1.05 s.
+    monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp))
     runs1 = tmp_path / "runs-timeout"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs1))
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
     assert code == 1
     meta = latest_meta(runs1)
-    assert meta["state"] == "timeout", meta
+    assert meta["state"] == "timeout" and meta["exit_code"] == runner.LOCAL_OMP_TIMEOUT_EXIT, meta
 
-    # Case 1b: fake OMP sleeps past --max-time and emits JSON with non-stop stopReason (verification issues) -> still timeout, not unverified.
+    # Case 1b: OMP hits --max-time and emits JSON with non-stop stopReason (no integrity issue) -> timeout.
     fake_omp.write_text(
         "#!/usr/bin/env python3\n"
         "import json, sys, time\n"
@@ -7175,35 +7280,191 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, environm
         "print(json.dumps({'type': 'message_end', 'message': msg}))\n"
         "sys.exit(0)\n"
     )
-    runs1b = tmp_path / "runs-timeout-unverified"
+    runs1b = tmp_path / "runs-timeout-aborted"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs1b))
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
     assert code == 1
     meta = latest_meta(runs1b)
-    assert meta["state"] == "timeout", meta
+    assert meta["state"] == "timeout" and meta["exit_code"] == runner.LOCAL_OMP_TIMEOUT_EXIT, meta
 
-    # Control: exiting immediately (before --max-time) without a valid result is NOT timeout.
-    fake_omp.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
-    runs2 = tmp_path / "runs-early-fail"
+    # Case 2: OMP exits with code 2 early (well before --max-time), then slow export pushes total elapsed past --max-time -> failed (not timeout).
+    fake_omp.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys, time\n"
+        "time.sleep(0.05)\n"
+        "sys.exit(2)\n"
+    )
+    monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp, slow_export_seconds=1.1))
+    runs2 = tmp_path / "runs-early-exit2-slow-export"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs2))
-    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    # timeout=1.5 -> omp_max_time=1s; OMP runs 0.05s and exits 2, export sleeps 1.1s (total > 1s).
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
     assert code == 1
     meta = latest_meta(runs2)
-    assert meta["state"] in {"failed", "unverified"}, meta
+    assert meta["state"] == "failed" and meta["exit_code"] == 2, meta
 
-    # Case 2: remaining deadline expires during input-extraction probe (subprocess.TimeoutExpired) -> timeout.
+    # Case 2b: child exiting 124 early (before --max-time) cannot spoof launcher timeout signal (remapped to 125 -> failed).
+    fake_omp.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(124)\n")
+    monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp))
+    runs2b = tmp_path / "runs-spoof-124"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs2b))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    assert code == 1
+    meta = latest_meta(runs2b)
+    assert meta["state"] == "failed" and meta["exit_code"] == 125, meta
+
+    # Case 2c: OMP exits 0 early, export fails (incomplete) after sleeping past --max-time -> unverified (not timeout).
+    fake_omp.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+    def late_export_fail(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text("")
+        (run_path / "stderr.log").write_text("")
+        time.sleep(1.1)
+        _tar(run_path / "child-export.tar", [("partial.txt", "file", b"hi")])  # missing FIFO sentinel
+        return 0, None
+    monkeypatch.setattr(runner, "execute", late_export_fail)
+    runs2c = tmp_path / "runs-late-export-fail"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs2c))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
+    assert code == 1
+    meta = latest_meta(runs2c)
+    assert meta["state"] == "unverified" and meta.get("child_export_issue") == "Local output export incomplete", meta
+
+    # Case 3: integrity issues near/at the limit are NEVER relabeled as timeout -> unverified.
+    # 3a: sandbox_ok false (missing --clearenv in sandbox_argv) when OMP hits --max-time.
+    fake_omp.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys, time\n"
+        "args = sys.argv[1:]\n"
+        "mt = int(args[args.index('--max-time') + 1])\n"
+        "time.sleep(mt + 0.05)\n"
+        "sys.exit(1)\n"
+    )
+    monkeypatch.setattr(
+        runner, "execute",
+        make_launcher_executor(fake_omp, mutate_meta=lambda m: m["sandbox_argv"].remove("--clearenv")),
+    )
+    runs3a = tmp_path / "runs-integrity-sandbox"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs3a))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
+    assert code == 1
+    meta = latest_meta(runs3a)
+    assert meta["state"] == "unverified" and meta["verification"]["sandbox_ok"] is False, meta
+
+    # 3b: argv mismatch (--tools tampered in sandbox_argv) when OMP hits --max-time.
+    def tamper_tools(m):
+        ti = m["sandbox_argv"].index("--tools")
+        m["sandbox_argv"][ti + 1] = "read,edit,write,grep,glob"
+
+    monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp, mutate_meta=tamper_tools))
+    runs3b = tmp_path / "runs-integrity-argv"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs3b))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
+    assert code == 1
+    meta = latest_meta(runs3b)
+    assert meta["state"] == "unverified" and any("local offered tools" in i for i in meta["verification"]["issues"]), meta
+
+    # 3c: prohibited tool (tools_ok false) emitted in events right as runner deadline fires.
+    fake_omp.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "msg = {'role': 'assistant', 'provider': 'vllm', 'model': 'test-local', 'stopReason': 'aborted',\n"
+        "       'content': [{'type': 'toolCall', 'name': 'write', 'arguments': {}}]}\n"
+        "print(json.dumps({'type': 'session', 'id': 's1'}))\n"
+        "print(json.dumps({'type': 'message_end', 'message': msg}))\n"
+        "sys.exit(1)\n"
+    )
+    monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp, force_terminal="timeout"))
+    runs3c = tmp_path / "runs-integrity-tools"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs3c))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    assert code == 1
+    meta = latest_meta(runs3c)
+    assert meta["state"] == "unverified" and meta["verification"]["tools_ok"] is False, meta
+
+    # Case 4: input-extraction probe consuming the run deadline -> timeout; hitting only its 60s cap -> failed.
     real_run = subprocess.run
+    seen_timeouts = []
     def probe_timeout(command, *args, **kwargs):
         if command[0] == "/fake/bwrap":
+            seen_timeouts.append(kwargs.get("timeout"))
             raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 1))
         return real_run(command, *args, **kwargs)
     monkeypatch.setattr(subprocess, "run", probe_timeout)
-    runs3 = tmp_path / "runs-probe-timeout"
-    monkeypatch.setenv("AGENT_RUN_HOME", str(runs3))
+    runs4 = tmp_path / "runs-shell-probe-deadline"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs4))
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
     assert code == 1
-    meta = latest_meta(runs3)
+    meta = latest_meta(runs4)
     assert meta["state"] == "timeout", meta
+    assert seen_timeouts[-1] <= 10
+
+    # Case 5: worker bwrap probe hitting its 60 s cap in an 1800 s run -> failed (not timeout).
+    seen_timeouts.clear()
+    runs5 = tmp_path / "runs-worker-probe-cap"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs5))
+    code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "1800"])
+    assert code == 1
+    meta = latest_meta(runs5)
+    assert meta["state"] == "failed", meta
+    assert seen_timeouts == [60]
+
+    # Case 5b: worker bwrap probe consuming a short run deadline (10 s) -> timeout.
+    seen_timeouts.clear()
+    runs5b = tmp_path / "runs-worker-probe-deadline"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs5b))
+    code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10"])
+    assert code == 1
+    meta = latest_meta(runs5b)
+    assert meta["state"] == "timeout", meta
+    assert len(seen_timeouts) == 1 and seen_timeouts[0] <= 10
+
+
+def test_local_scope_probe_deadline_and_cap(tmp_path, environment, monkeypatch):
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    monkeypatch.setattr(runner, "scope_prefix", lambda: (["/fake/systemd-run", "--user", "--scope", "--"], dict(os.environ)))
+
+    def latest_meta(run_home):
+        metas = sorted(run_home.glob("*/meta.json"))
+        assert len(metas) == 1
+        return json.loads(metas[0].read_text())
+
+    real_run = subprocess.run
+    scope_timeouts = []
+    def scope_probe_timeout(command, *args, **kwargs):
+        if command[0] == "/fake/systemd-run":
+            scope_timeouts.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 1))
+        return real_run(command, *args, **kwargs)
+    monkeypatch.setattr(subprocess, "run", scope_probe_timeout)
+
+    # Scope probe consuming the run deadline (10 s <= 30 s cap) -> timeout.
+    runs_deadline = tmp_path / "runs-scope-probe-deadline"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_deadline))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    assert code == 1
+    meta = latest_meta(runs_deadline)
+    assert meta["state"] == "timeout", meta
+    assert len(scope_timeouts) == 1 and scope_timeouts[0] <= 10
+
+    # Scope probe hitting only its 30 s cap in an 1800 s run -> failed.
+    scope_timeouts.clear()
+    runs_cap = tmp_path / "runs-scope-probe-cap"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_cap))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1800"])
+    assert code == 1
+    meta = latest_meta(runs_cap)
+    assert meta["state"] == "failed", meta
+    assert scope_timeouts == [30]
 
 
 def test_local_input_symlinks_resolve_actually_not_lexically(tmp_path):
@@ -7368,4 +7629,347 @@ def test_visible_channels_incremental_and_honours_deadline_and_cancellation(tmp_
         runner.local_sandbox(None, run, caller, shell=True, deadline=time.monotonic() - 1)
     with pytest.raises(RuntimeError, match="scan cancelled"):
         runner.local_sandbox(None, run, caller, shell=True, cancelled=lambda: True)
+
+
+def test_local_worker_and_nonshell_relay_without_xdg_runtime_dir(tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe):
+    import stat as stat_mod
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    endpoint = "http://127.0.0.1:18080/v1"
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", endpoint))
+
+    # Track bwrap probe calls and clean up any relay socket dirs created by model_relay.
+    probes = []
+    created_relay_dirs = []
+    real_run = subprocess.run
+    def spy_run(cmd, *a, **kw):
+        if cmd and cmd[0] == "/fake/bwrap" and cmd[-1] == "/bin/true":
+            probes.append(list(cmd))
+            # Extract the host socket path bound to RELAY_INSIDE.
+            for i in range(len(cmd) - 2):
+                if cmd[i] == "--ro-bind" and cmd[i + 2] == runner.RELAY_INSIDE:
+                    created_relay_dirs.append(Path(cmd[i + 1]).parent)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    monkeypatch.setattr(runner, "execute", lambda *a, **kw: (0, "failed"))
+
+    try:
+        # 1. Worker path with configured endpoint and XDG_RUNTIME_DIR unset reaches the sandbox probe.
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        runs_unset = tmp_path / "runs-worker-unset"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_unset))
+        runner.main(["local", "--repo", str(repo), "--brief", str(brief)])
+        assert len(probes) == 1
+        assert len(created_relay_dirs) == 1
+        assert stat_mod.S_IMODE(os.lstat(created_relay_dirs[-1]).st_mode) == 0o700
+
+        # 2. Worker path with configured endpoint and a foreign XDG_RUNTIME_DIR ignores foreign dir and reaches probe.
+        foreign_rt = tmp_path / "foreign-rt"
+        foreign_rt.mkdir(mode=0o700)
+        os.chmod(foreign_rt, 0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(foreign_rt))
+        real_lstat = os.lstat
+        def fake_lstat(p, *a, **kw):
+            st = real_lstat(p, *a, **kw)
+            if Path(p) == foreign_rt:
+                vals = list(st)
+                vals[4] = os.getuid() + 1  # st_uid != our uid
+                return os.stat_result(vals)
+            return st
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+        runs_foreign = tmp_path / "runs-worker-foreign"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_foreign))
+        runner.main(["local", "--repo", str(repo), "--brief", str(brief)])
+        assert len(probes) == 2
+        assert len(created_relay_dirs) == 2
+        assert created_relay_dirs[-1].parent != foreign_rt
+        assert list(foreign_rt.iterdir()) == []
+        assert stat_mod.S_IMODE(real_lstat(created_relay_dirs[-1]).st_mode) == 0o700
+        monkeypatch.setattr(os, "lstat", real_lstat)
+
+        # 3. Non-shell ask with XDG_RUNTIME_DIR unset also succeeds and reaches probe.
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        caller = tmp_path / "caller"
+        caller.mkdir()
+        run_ns = tmp_path / "run-nonshell"
+        run_ns.mkdir()
+        cmd = runner.local_sandbox(None, run_ns, caller, (), endpoint, shell=False)
+        assert len(probes) == 3 and runner.RELAY_INSIDE in cmd
+
+        # 4. Shell consult still strictly refuses unset or foreign XDG_RUNTIME_DIR.
+        run_sh = tmp_path / "run-shell"
+        run_sh.mkdir()
+        with pytest.raises(RuntimeError, match="XDG_RUNTIME_DIR"):
+            runner.local_sandbox(None, run_sh, caller, (), endpoint, shell=True)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(foreign_rt))
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+        with pytest.raises(RuntimeError, match="owned by uid"):
+            runner.local_sandbox(None, run_sh, caller, (), endpoint, shell=True)
+        monkeypatch.setattr(os, "lstat", real_lstat)
+
+        # 5. Fallback path registers atexit cleanup immediately after mkdtemp (before chmod/bind).
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        events = []
+        real_atexit = runner.atexit.register
+        real_chmod = os.chmod
+        monkeypatch.setattr(runner.atexit, "register", lambda fn, *a, **kw: (events.append("atexit"), real_atexit(fn, *a, **kw))[1])
+        def fail_chmod(p, mode):
+            events.append("chmod")
+            raise PermissionError("simulated fallback chmod failure")
+        monkeypatch.setattr(os, "chmod", fail_chmod)
+        with pytest.raises(PermissionError, match="simulated fallback chmod failure"):
+            runner.model_relay(endpoint, require_runtime_dir=False)
+        assert events == ["atexit", "chmod"]
+        monkeypatch.setattr(os, "chmod", real_chmod)
+        monkeypatch.setattr(runner.atexit, "register", real_atexit)
+    finally:
+        for d in created_relay_dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def test_local_input_symlinks_through_omitted_omp_and_skipped_entries(tmp_path):
+    import tarfile
+    src = tmp_path / "src"
+    (src / "inside/nested").mkdir(parents=True)
+    (src / "keep.txt").write_text("keep-body\n")
+    (src / "inside/alt.txt").write_text("alt-body\n")
+    (tmp_path / "keep.txt").write_text("host-outside-secret\n")
+
+    # Top-level .omp is omitted; links resolving through .omp must be dropped instead of aborting extraction.
+    (src / ".omp").symlink_to("inside/nested")
+    (src / "shortcut").symlink_to(".omp/../../keep.txt")
+    (src / "indirect").symlink_to(".omp/../alt.txt")
+    # Valid links that do NOT depend on omitted entries stay valid and keep their link text.
+    (src / "deep").symlink_to("inside/nested")
+    (src / "valid_shortcut").symlink_to("deep/../../keep.txt")
+    # Link through an omitted FIFO and link chained through a dropped escaping link are also dropped.
+    os.mkfifo(src / "chan.fifo")
+    (src / "via_fifo").symlink_to("chan.fifo/../keep.txt")
+    (src / "bad_esc").symlink_to("../outside_dir/a/b")
+    (src / "via_bad").symlink_to("bad_esc/../../keep.txt")
+
+    # On host, shortcut resolves inside src (to keep.txt), demonstrating why host realpath was wrong.
+    assert (src / "shortcut").read_text() == "keep-body\n"
+
+    tar_path = tmp_path / "inputs.tar"
+    runner.pack_input_tar(src, tar_path)
+    with tarfile.open(tar_path, "r") as tar:
+        members = {m.name: m for m in tar.getmembers()}
+    assert ".omp" not in members
+    assert "shortcut" not in members
+    assert "indirect" not in members
+    assert "via_fifo" not in members
+    assert "bad_esc" not in members and "via_bad" not in members
+    assert "keep.txt" in members
+    assert "valid_shortcut" in members and members["valid_shortcut"].linkname == "deep/../../keep.txt"
+    assert "deep" in members and members["deep"].linkname == "inside/nested"
+
+    # SHELL_LAUNCHER extracts cleanly without aborting and preserves valid link text.
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps([{"tar": str(tar_path), "dest": str(dest)}]))
+    out_dir = tmp_path / "child"
+    out_dir.mkdir()
+    res = subprocess.run(
+        [sys.executable, "-I", "-c", runner.SHELL_LAUNCHER, "-", "/dev/null", str(manifest),
+         "--export", "99", str(out_dir), "/bin/true"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    assert not os.path.lexists(dest / ".omp")
+    assert not os.path.lexists(dest / "shortcut")
+    assert not os.path.lexists(dest / "indirect")
+    assert os.readlink(dest / "valid_shortcut") == "deep/../../keep.txt"
+    assert (dest / "valid_shortcut").read_text() == "keep-body\n"
+
+    # Post-extraction confinement check in SHELL_LAUNCHER still refuses a crafted tar with shortcut -> .omp/../../keep.txt.
+    crafted = tmp_path / "crafted-omp-shortcut.tar"
+    with tarfile.open(crafted, "w") as tar:
+        ti = tarfile.TarInfo("shortcut")
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = ".omp/../../keep.txt"
+        tar.addfile(ti)
+    dest2 = tmp_path / "dest2"
+    dest2.mkdir()
+    manifest.write_text(json.dumps([{"tar": str(crafted), "dest": str(dest2)}]))
+    bad = subprocess.run(
+        [sys.executable, "-I", "-c", runner.SHELL_LAUNCHER, "-", "/dev/null", str(manifest),
+         "--export", "99", str(out_dir), "/bin/true"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert bad.returncode != 0 and "escapes destination" in bad.stderr
+
+
+def test_local_rootfs_builder_digest_hidden_entries_and_prune(tmp_path):
+    script = BIN / "executable_agent-run-local-rootfs"
+
+    # --help documents --prune and warns about running consults; invalid flag combos fail.
+    help_res = subprocess.run(["sh", str(script), "--help"], capture_output=True, text=True)
+    assert help_res.returncode == 0, help_res.stderr
+    assert "--prune" in help_res.stdout
+    assert "running consult" in help_res.stdout
+    for bad in (["--prune", "--prune"], ["--prune", "-h"], ["-h", "--prune"], ["--prune", "extra"]):
+        res = subprocess.run(["sh", str(script), *bad], capture_output=True, text=True)
+        assert res.returncode == 2
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    xdg_data = tmp_path / "xdg"
+    work_tmp = tmp_path / "tmp"
+    work_tmp.mkdir()
+    store = xdg_data / "agent-run/local-rootfs"
+    log = tmp_path / "docker.log"
+    tar_src = tmp_path / "export.tar"
+    _make_rootfs_tar(tar_src)
+
+    (fake_bin / "docker").write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {str(log)!r}\n"
+        "cmd=$1; shift\n"
+        "case \"$cmd\" in\n"
+        "  build) echo \"${FAKE_IMAGE_ID}\" ;;\n"
+        "  create) echo \"fake-cid-$1\" ;;\n"
+        "  export) cat \"$FAKE_EXPORT_TAR\" ;;\n"
+        "  rm) exit 0 ;;\n"
+        "esac\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    (fake_bin / "bwrap").write_text("#!/bin/sh\nexit 0\n")
+    (fake_bin / "bwrap").chmod(0o755)
+
+    def run_builder(*args, **extra_env):
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "XDG_DATA_HOME": str(xdg_data),
+            "TMPDIR": str(work_tmp),
+            "FAKE_EXPORT_TAR": str(tar_src),
+            **extra_env,
+        }
+        return subprocess.run(["sh", str(script), *args], env=env, capture_output=True, text=True)
+
+    # 5a: Exact full digest match reuses; same 12-hex prefix with different full digest NEVER reuses.
+    digest_a = "sha256:aabbccddeeff0000000000000000000000000000000000000000000000000001"
+    digest_b = "sha256:aabbccddeeff0000000000000000000000000000000000000000000000000002"
+    res = run_builder(FAKE_IMAGE_ID=digest_a)
+    assert res.returncode == 0, res.stderr
+    gen_a = Path(res.stdout.strip())
+    assert (gen_a / ".agent-run-image-id").read_text().strip() == digest_a
+
+    # Exact digest match reuses without docker export.
+    log.write_text("")
+    res = run_builder(FAKE_IMAGE_ID=digest_a)
+    assert res.returncode == 0 and Path(res.stdout.strip()) == gen_a
+    assert "export" not in log.read_text()
+
+    # Different full digest with identical 12-hex prefix builds a new generation (prefix match never reuses).
+    log.write_text("")
+    res = run_builder(FAKE_IMAGE_ID=digest_b)
+    assert res.returncode == 0, res.stderr
+    gen_b = Path(res.stdout.strip())
+    assert gen_b != gen_a and gen_b.name.startswith("aabbccddeeff-")
+    assert "export" in log.read_text()
+    assert (gen_b / ".agent-run-image-id").read_text().strip() == digest_b
+    assert gen_a.is_dir()  # old generation left in place
+
+    # Legacy generation without recorded digest is never reused (left in place for readers).
+    legacy_digest = "sha256:1122334455660000000000000000000000000000000000000000000000000099"
+    legacy_dir = store / "112233445566"
+    shutil.copytree(gen_a, legacy_dir)
+    (legacy_dir / ".agent-run-image-id").unlink()
+    os.unlink(store / "current")
+    os.symlink(legacy_dir.name, store / "current")
+    log.write_text("")
+    res = run_builder(FAKE_IMAGE_ID=legacy_digest)
+    assert res.returncode == 0, res.stderr
+    gen_new_legacy = Path(res.stdout.strip())
+    assert gen_new_legacy != legacy_dir and gen_new_legacy.name.startswith("112233445566-")
+    assert "export" in log.read_text()
+    assert legacy_dir.is_dir() and not (legacy_dir / ".agent-run-image-id").exists()
+
+    # 5b: Hidden top-level entries validated for ownership/mode/channels before reuse.
+    # Group-writable .hidden dir -> not reused.
+    (gen_new_legacy / ".hidden").mkdir()
+    os.chmod(gen_new_legacy / ".hidden", 0o775)
+    log.write_text("")
+    res = run_builder(FAKE_IMAGE_ID=legacy_digest)
+    assert res.returncode == 0, res.stderr
+    gen_h1 = Path(res.stdout.strip())
+    assert gen_h1 != gen_new_legacy and "export" in log.read_text()
+
+    # Group-writable ..hidden dir -> not reused.
+    (gen_h1 / "..hidden").mkdir()
+    os.chmod(gen_h1 / "..hidden", 0o775)
+    log.write_text("")
+    res = run_builder(FAKE_IMAGE_ID=legacy_digest)
+    assert res.returncode == 0, res.stderr
+    gen_h2 = Path(res.stdout.strip())
+    assert gen_h2 != gen_h1 and "export" in log.read_text()
+
+    # Hidden FIFO .chan -> not reused.
+    os.mkfifo(gen_h2 / ".chan")
+    log.write_text("")
+    res = run_builder(FAKE_IMAGE_ID=legacy_digest)
+    assert res.returncode == 0, res.stderr
+    gen_h3 = Path(res.stdout.strip())
+    assert gen_h3 != gen_h2 and "export" in log.read_text()
+
+    # Foreign-owned hidden dir .foreign -> not reused.
+    (gen_h3 / ".foreign").mkdir(mode=0o755)
+    stat_bin = tmp_path / "stat-hidden-bin"
+    stat_bin.mkdir()
+    real_stat = shutil.which("stat")
+    (stat_bin / "stat").write_text(
+        "#!/bin/sh\n"
+        "case \"$*\" in *\".foreign\"*) echo '0 755'; exit 0 ;; esac\n"
+        f"exec {real_stat!r} \"$@\"\n"
+    )
+    (stat_bin / "stat").chmod(0o755)
+    log.write_text("")
+    res = run_builder(
+        FAKE_IMAGE_ID=legacy_digest,
+        PATH=f"{stat_bin}:{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+    )
+    assert res.returncode == 0, res.stderr
+    gen_h4 = Path(res.stdout.strip())
+    assert gen_h4 != gen_h3 and "export" in log.read_text()
+
+    # 5c: Opt-in --prune removes generations other than current and the newest two.
+    # First confirm default (no --prune) kept all previous generations.
+    all_gens = [p for p in store.iterdir() if p.is_dir() and not p.is_symlink()]
+    assert len(all_gens) >= 6
+
+    # Set distinct mtimes so ordering is deterministic:
+    # legacy_dir (t=100), gen_a (t=200), gen_b (t=300), gen_new_legacy (t=400),
+    # gen_h1 (t=500), gen_h2 (t=600), gen_h3 (t=700), gen_h4 (t=800).
+    ordered = [legacy_dir, gen_a, gen_b, gen_new_legacy, gen_h1, gen_h2, gen_h3, gen_h4]
+    for idx, g in enumerate(ordered, 1):
+        os.utime(g, (1_700_000_000 + idx * 10, 1_700_000_000 + idx * 10))
+
+    # Case A: current is gen_a (older, reused via exact digest match), newest two are gen_h4 and gen_h3.
+    # --prune must keep current (gen_a) AND the newest two (gen_h4, gen_h3), removing all others.
+    res = run_builder("--prune", FAKE_IMAGE_ID=digest_a)
+    assert res.returncode == 0, res.stderr
+    assert Path(res.stdout.strip()) == gen_a
+    remaining = {p.name for p in store.iterdir() if p.is_dir() and not p.is_symlink()}
+    assert remaining == {gen_a.name, gen_h3.name, gen_h4.name}
+    assert os.readlink(store / "current") == gen_a.name
+    assert (store / ".publish.lock").exists()
+
+    # Case B: building a brand-new generation with --prune makes current the newest -> keeps only newest two (gen_c, gen_h4).
+    digest_c = "sha256:9988776655440000000000000000000000000000000000000000000000000003"
+    res = run_builder("--prune", FAKE_IMAGE_ID=digest_c)
+    assert res.returncode == 0, res.stderr
+    gen_c = Path(res.stdout.strip())
+    assert gen_c.name.startswith("998877665544-")
+    remaining2 = {p.name for p in store.iterdir() if p.is_dir() and not p.is_symlink()}
+    assert remaining2 == {gen_c.name, gen_h4.name}
+    assert os.readlink(store / "current") == gen_c.name
+
 

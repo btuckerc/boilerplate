@@ -154,6 +154,7 @@ LOCAL_CHILD_TMPFS_BYTES = 256 * 1024 * 1024
 LOCAL_CHILD_BUDGET_BYTES = 128 * 1024 * 1024
 LOCAL_CHILD_BUDGET_ENTRIES = 20_000
 LOCAL_EXPORT_FD = 63
+LOCAL_OMP_TIMEOUT_EXIT = 124  # SHELL_LAUNCHER signals OMP ran at least its --max-time; non-timeout 124 remaps to 125
 LOCAL_STREAM_BUDGET = 128 * 1024 * 1024
 LOCAL_FILE_LIMIT = 256 * 1024 * 1024
 LOCAL_MAX_JSONL_RECORDS = 500_000  # Local transcripts so far peak near 75,000 records
@@ -396,14 +397,47 @@ os.execvp(sys.argv[3], sys.argv[3:])
 # /usr/local/bin/python3 -I -c SHELL_LAUNCHER <port|-> <socket> <manifest> --export <fd> <dir> <command...>
 # Extracts copied input tars into their tmpfs mounts preserving validated relative link text
 # and verifying every extracted symlink stays inside its destination, optionally starts the
-# detached non-dumpable model relay, runs the command, then streams regular files from
-# run/child over the export pipe, ending with .export-complete only if every member succeeded.
+# detached non-dumpable model relay, runs the command (tracking whether OMP ran at least its
+# --max-time before export starts), then streams regular files from run/child over the export
+# pipe, ending with a FIFO-type .export-complete sentinel only if every member succeeded.
 SHELL_LAUNCHER = """
-import ctypes, json, os, pathlib, socket, stat, sys, tarfile, threading
+import ctypes, json, os, pathlib, socket, stat, sys, tarfile, threading, time
 relay_port, relay_sock, manifest_path = sys.argv[1], sys.argv[2], sys.argv[3]
 if sys.argv[4] != "--export":
     raise SystemExit("missing --export")
 export_fd, export_dir, command = int(sys.argv[5]), sys.argv[6], sys.argv[7:]
+def _omp_max_time(cmd):
+    if not cmd:
+        return None
+    val_flags = {"--mode", "--model", "--thinking", "--config", "--session-dir", "--tools", "--profile"}
+    i = 1
+    found = None
+    while i < len(cmd):
+        tok = cmd[i]
+        if tok == "--":
+            break
+        if tok == "--max-time":
+            if i + 1 < len(cmd):
+                try:
+                    v = float(cmd[i + 1])
+                    if v > 0:
+                        found = v
+                except ValueError:
+                    pass
+                i += 2
+                continue
+        elif tok.startswith("--max-time="):
+            try:
+                v = float(tok.split("=", 1)[1])
+                if v > 0:
+                    found = v
+            except ValueError:
+                pass
+        elif tok in val_flags:
+            i += 2
+            continue
+        i += 1
+    return found
 def archive_member(member, path):
     if member.issym():
         if os.path.isabs(member.linkname):
@@ -483,10 +517,14 @@ try:
 except OSError:  # no export pipe (the runner's sandbox probe): run the command, export nothing
     export_fd = None
 libc.prctl(4, 0, 0, 0, 0)
+omp_max_time = _omp_max_time(command)
+omp_started = time.monotonic()
 child = os.fork()
 if child == 0:
     os.execvp(command[0], command)
 status = os.waitpid(child, 0)[1]
+omp_elapsed = time.monotonic() - omp_started
+omp_timed_out = omp_max_time is not None and omp_elapsed >= omp_max_time
 if export_fd is not None:
     raw = None
     try:
@@ -499,8 +537,6 @@ if export_fd is not None:
                 for name in sorted(files):
                     path = os.path.join(top, name)
                     rel = os.path.relpath(path, export_dir)
-                    if rel == ".export-complete":
-                        continue
                     st = os.lstat(path)
                     if not stat.S_ISREG(st.st_mode):
                         continue
@@ -518,6 +554,7 @@ if export_fd is not None:
                     finally:
                         os.close(fd)
             done = tarfile.TarInfo(".export-complete")
+            done.type = tarfile.FIFOTYPE
             done.size = 0
             tar.addfile(done)
     except BaseException:
@@ -533,7 +570,12 @@ if export_fd is not None:
             except OSError:
                 pass
 code = os.waitstatus_to_exitcode(status)
-sys.exit(code if code >= 0 else 128 - code)
+code = code if code >= 0 else 128 - code
+if omp_timed_out:
+    sys.exit(124)
+if code == 124:
+    sys.exit(125)
+sys.exit(code)
 """
 
 
@@ -552,34 +594,61 @@ def relay_target(endpoint):
     return url.hostname, port
 
 
-def model_relay(endpoint):
-    """Serve a private Unix socket that relays to the local model endpoint (daemon threads)."""
-    host, port = relay_target(endpoint)
-    # Exception to keeping run artifacts under run/: AF_UNIX sun_path is capped at 108 bytes,
-    # which ~/.local/state/agent-runs/<run-id>/... can exceed. Require a private, user-owned,
-    # mode-0700 XDG_RUNTIME_DIR and never fall back to shared TMPDIR.
+def _validate_runtime_dir():
+    """Validate XDG_RUNTIME_DIR as a user-owned, mode-0700 directory; return (Path, None) or (None, error)."""
     runtime_env = os.environ.get("XDG_RUNTIME_DIR")
     if not runtime_env:
-        raise RuntimeError(
-            "local model relay requires XDG_RUNTIME_DIR (a private 0700 directory owned by you)"
-        )
+        return None, "local model relay requires XDG_RUNTIME_DIR (a private 0700 directory owned by you)"
     runtime_dir = Path(runtime_env)
     try:
         rt_stat = os.lstat(runtime_dir)
     except OSError as exc:
-        raise RuntimeError(
-            f"local model relay requires a private XDG_RUNTIME_DIR ({runtime_dir}): {exc}"
-        ) from exc
+        return None, f"local model relay requires a private XDG_RUNTIME_DIR ({runtime_dir}): {exc}"
     if not stat.S_ISDIR(rt_stat.st_mode):
-        raise RuntimeError(f"local model relay XDG_RUNTIME_DIR {runtime_dir} must be a directory (not a symlink or file)")
+        return None, f"local model relay XDG_RUNTIME_DIR {runtime_dir} must be a directory (not a symlink or file)"
     if rt_stat.st_uid != os.getuid():
-        raise RuntimeError(f"local model relay XDG_RUNTIME_DIR {runtime_dir} must be owned by uid {os.getuid()}")
+        return None, f"local model relay XDG_RUNTIME_DIR {runtime_dir} must be owned by uid {os.getuid()}"
     if stat.S_IMODE(rt_stat.st_mode) != 0o700:
-        raise RuntimeError(
+        return None, (
             f"local model relay XDG_RUNTIME_DIR {runtime_dir} must have mode 0700 "
             f"(got {oct(stat.S_IMODE(rt_stat.st_mode))})"
         )
-    folder = Path(tempfile.mkdtemp(prefix="ar-", dir=str(runtime_dir)))
+    return runtime_dir, None
+
+
+def model_relay(endpoint, *, require_runtime_dir=True):
+    """Serve a private Unix socket that relays to the local model endpoint (daemon threads)."""
+    host, port = relay_target(endpoint)
+    # Exception to keeping run artifacts under run/: AF_UNIX sun_path is capped at 108 bytes,
+    # which ~/.local/state/agent-runs/<run-id>/... can exceed. Shell consult requires a private,
+    # user-owned, mode-0700 XDG_RUNTIME_DIR and never falls back to shared TMPDIR; worker and
+    # non-shell ask create a 0700 directory via mkdtemp under a short base when XDG_RUNTIME_DIR
+    # is unset or not ours.
+    runtime_dir, runtime_err = _validate_runtime_dir()
+    if require_runtime_dir:
+        if runtime_dir is None:
+            raise RuntimeError(runtime_err)
+        folder = Path(tempfile.mkdtemp(prefix="ar-", dir=str(runtime_dir)))
+    else:
+        max_base = 84 if sys.platform == "darwin" else 88  # AF_UNIX sun_path minus "/ar-xxxxxxxx/m.sock" and NUL
+        if runtime_dir is not None and len(os.fsencode(str(runtime_dir))) <= max_base:
+            bases = [str(runtime_dir)]
+        else:
+            tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
+            if len(os.fsencode(tmp)) <= max_base:
+                bases = list(dict.fromkeys([tmp, "/tmp", "/var/tmp"]))
+            else:
+                bases = list(dict.fromkeys(["/tmp", "/var/tmp", tmp]))
+        folder = None
+        last_err = None
+        for base in bases:
+            try:
+                folder = Path(tempfile.mkdtemp(prefix="ar-", dir=base))
+                break
+            except OSError as exc:
+                last_err = exc
+        if folder is None:
+            raise last_err or RuntimeError("cannot create private directory for local model relay")
     atexit.register(shutil.rmtree, folder, True)
     server = None
     try:
@@ -850,24 +919,46 @@ def pack_input_tar(root, tar_path, *, skip_omp_roots=None, budget=None, deadline
             cur_fd = nxt
         return cur_fd
 
-    def add_symlink(tar, cur_path, rel_parts, dirfd, name, st, arcname):
-        nonlocal estimated
-        target = os.readlink(name, dir_fd=dirfd)
-        if os.path.isabs(target):
-            return
-        link_dir = os.path.realpath(cur_path)
-        resolved_target = Path(os.path.realpath(os.path.join(link_dir, target)))
-        if not resolved_target.is_relative_to(root):
-            return
-        charge_entry()
-        info = tarfile.TarInfo(arcname)
-        info.type = tarfile.SYMTYPE
-        info.linkname = target
-        info.mtime = int(st.st_mtime)
-        info.uid = info.gid = 0
-        info.uname = info.gname = ""
-        tar.addfile(info)
-        estimated += 4096
+    def validate_symlink_in_copied_tree(link_rel, target, active_links, omitted):
+        """Resolve relative symlink target against the copied tree (omitted entries absent).
+
+        Returns True iff resolution stays inside root without depending on an omitted entry.
+        """
+        seen = {}
+
+        def resolve_from(base_parts, raw_target, depth):
+            if depth > 64:
+                return None
+            cur = list(base_parts)
+            for part in raw_target.split("/"):
+                check_abort()
+                if not part or part == ".":
+                    continue
+                if part == "..":
+                    if not cur:
+                        return None
+                    cur.pop()
+                    continue
+                cur.append(part)
+                key = tuple(cur)
+                if key in omitted:
+                    return None
+                if key in active_links:
+                    if key in seen:
+                        cached = seen[key]
+                        if cached is not None:
+                            cur = list(cached)
+                        # Cycle: matches posixpath.realpath, which stops expanding the loop component.
+                        continue
+                    seen[key] = None
+                    resolved = resolve_from(cur[:-1], active_links[key][0], depth + 1)
+                    if resolved is None:
+                        return None
+                    seen[key] = resolved
+                    cur = list(resolved)
+            return tuple(cur)
+
+        return resolve_from(link_rel[:-1], target, 0) is not None
 
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -876,6 +967,8 @@ def pack_input_tar(root, tar_path, *, skip_omp_roots=None, budget=None, deadline
             out_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
             try:
                 with os.fdopen(out_fd, "wb") as sink, tarfile.open(fileobj=sink, mode="w") as tar:
+                    omitted = set()
+                    pending_links = {}
                     stack = [()]
                     while stack:
                         rel_parts = stack.pop()
@@ -897,16 +990,21 @@ def pack_input_tar(root, tar_path, *, skip_omp_roots=None, budget=None, deadline
                                     check_abort()
                                     charge_scan()
                                     name = entry.name
+                                    rel_entry = (*rel_parts, name)
                                     if skip_here and name == ".omp":
+                                        omitted.add(rel_entry)
                                         continue
                                     try:
                                         st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
                                     except FileNotFoundError:
                                         continue
-                                    rel_entry = (*rel_parts, name)
                                     arcname = "/".join(rel_entry)
                                     if stat.S_ISLNK(st.st_mode):
-                                        add_symlink(tar, cur_path, rel_parts, dirfd, name, st, arcname)
+                                        target = os.readlink(name, dir_fd=dirfd)
+                                        if os.path.isabs(target):
+                                            omitted.add(rel_entry)
+                                        else:
+                                            pending_links[rel_entry] = (target, int(st.st_mtime))
                                     elif stat.S_ISDIR(st.st_mode):
                                         if len(rel_entry) > LOCAL_INPUT_MAX_DEPTH:
                                             raise ValueError(
@@ -927,6 +1025,7 @@ def pack_input_tar(root, tar_path, *, skip_omp_roots=None, budget=None, deadline
                                         try:
                                             fst = os.fstat(fd)
                                             if not stat.S_ISREG(fst.st_mode):
+                                                omitted.add(rel_entry)
                                                 continue
                                             if fst.st_size > LOCAL_FILE_LIMIT:
                                                 raise ValueError(
@@ -952,11 +1051,38 @@ def pack_input_tar(root, tar_path, *, skip_omp_roots=None, budget=None, deadline
                                             estimated += ((fst.st_size + 4095) // 4096) * 4096 + 4096
                                         finally:
                                             os.close(fd)
-                                    # Sockets, FIFOs, and device nodes are skipped (already charged to scan budget).
+                                    else:
+                                        # Sockets, FIFOs, and device nodes are skipped (already charged to scan budget).
+                                        omitted.add(rel_entry)
                         finally:
                             os.close(dirfd)
                         for sub in sorted(subdirs, reverse=True):
                             stack.append(sub)
+                    # Fixed-point symlink validation against the tree that will actually be copied.
+                    while pending_links:
+                        check_abort()
+                        dropped = []
+                        for link_rel, (target, _) in list(pending_links.items()):
+                            check_abort()
+                            if not validate_symlink_in_copied_tree(link_rel, target, pending_links, omitted):
+                                dropped.append(link_rel)
+                        if not dropped:
+                            break
+                        for link_rel in dropped:
+                            pending_links.pop(link_rel, None)
+                            omitted.add(link_rel)
+                    for link_rel in sorted(pending_links):
+                        check_abort()
+                        target, mtime = pending_links[link_rel]
+                        charge_entry()
+                        info = tarfile.TarInfo("/".join(link_rel))
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = target
+                        info.mtime = mtime
+                        info.uid = info.gid = 0
+                        info.uname = info.gname = ""
+                        tar.addfile(info)
+                        estimated += 4096
                 check_abort()
                 os.replace(tmp, out_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             finally:
@@ -1089,7 +1215,7 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
 
     socket_path = loopback = None
     if endpoint:
-        socket_path = model_relay(endpoint)
+        socket_path = model_relay(endpoint, require_runtime_dir=True)
         loopback = urllib.parse.urlparse(endpoint)._replace(netloc=f"127.0.0.1:{RELAY_PORT}").geturl()
 
     profile_inside = home / ".omp/profiles/local"
@@ -1228,30 +1354,41 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
             str(RELAY_PORT) if endpoint else "-", RELAY_INSIDE, manifest_inside,
             "--export", str(LOCAL_EXPORT_FD), str(child),
         ]
-        if cancelled is not None and cancelled():
-            raise RuntimeError("Local sandbox setup cancelled")
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Local sandbox setup timed out")
-            probe_timeout = min(60, remaining)
-        else:
-            probe_timeout = 60
-        try:
-            probe = subprocess.run(command + ["/bin/true"], env=child_env(), capture_output=True, text=True, cwd="/",
-                                   timeout=probe_timeout)
-        except subprocess.TimeoutExpired as exc:
-            if deadline is not None and (remaining <= 60 or time.monotonic() >= deadline):
-                raise TimeoutError("Local sandbox setup timed out") from exc
-            raise RuntimeError(f"local bwrap probe timed out after {probe_timeout:g} s") from exc
-        if probe.returncode:
-            raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr[-2000:].strip())
+        _run_bwrap_probe(command, cap=60, deadline=deadline, cancelled=cancelled)
         return command
     except BaseException:
         for created in created_files:
             with contextlib.suppress(OSError):
                 created.unlink()
         raise
+
+
+def _run_bwrap_probe(command, *, cap=60, deadline=None, cancelled=None):
+    """Run the bwrap /bin/true setup probe bounded by min(cap, remaining run deadline).
+
+    Raises TimeoutError only when the run deadline expires; hitting only the probe's
+    shorter cap is a setup failure (RuntimeError).
+    """
+    if cancelled is not None and cancelled():
+        raise RuntimeError("Local sandbox setup cancelled")
+    remaining = None
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Local sandbox setup timed out")
+        probe_timeout = min(cap, remaining)
+    else:
+        probe_timeout = cap
+    try:
+        # Absolute: a "true" on PATH could be the reviewed project's own executable.
+        probe = subprocess.run(command + ["/bin/true"], env=child_env(), capture_output=True, text=True, cwd="/",
+                               timeout=probe_timeout)
+    except subprocess.TimeoutExpired as exc:
+        if deadline is not None and (remaining <= cap or time.monotonic() >= deadline):
+            raise TimeoutError("Local sandbox setup timed out") from exc
+        raise RuntimeError(f"local bwrap probe timed out after {probe_timeout:g} s") from exc
+    if probe.returncode:
+        raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr[-2000:].strip())
 
 
 def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, shell=False, deadline=None, cancelled=None):
@@ -1392,7 +1529,7 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     if endpoint:
         # OMP reaches the model at 127.0.0.1:<port> inside; the profile files that name
         # the endpoint are replaced (in the sandbox only) with that loopback address.
-        socket_path = model_relay(endpoint)
+        socket_path = model_relay(endpoint, require_runtime_dir=False)
         loopback = urllib.parse.urlparse(endpoint)._replace(netloc=f"127.0.0.1:{RELAY_PORT}").geturl()
         bind("model relay socket", socket_path, RELAY_INSIDE, allow_private=True)
         for name in ("models.yml", "config.yml"):
@@ -1422,11 +1559,7 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     command += ["--remount-ro", "/"]
     if endpoint:
         command += [str(python), "-I", "-c", LAUNCHER, str(RELAY_PORT), RELAY_INSIDE]
-    # Absolute: a "true" on PATH could be the reviewed project's own executable.
-    probe = subprocess.run(command + ["/bin/true"], env=child_env(), capture_output=True, text=True, cwd="/",
-                           timeout=60)
-    if probe.returncode:
-        raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr[-2000:].strip())
+    _run_bwrap_probe(command, cap=60, deadline=deadline, cancelled=cancelled)
     return command
 
 
@@ -2523,6 +2656,7 @@ def verify_local(run, meta):
     verification.update(sandbox_ok=sandbox_ok,
                         tools_ok=False, sandbox_evidence="runner-bwrap",
                         attestation_evidence="omp-session-worker-writable")
+    meta["verification"] = verification
     if not verification["sandbox_ok"]:
         verification["issues"].append("local bwrap sandbox not attested")
     issues = verification["issues"]
@@ -2632,6 +2766,36 @@ def verify_local(run, meta):
         raise ValueError("Local result nesting limit exceeded")
     atomic_json(run / "result.json", result)
     return verification
+
+
+def has_local_integrity_issue(verification):
+    """True when Local verification found a sandbox/tools/argv/model integrity failure.
+
+    Integrity failures must never be relabeled as timeout. Missing/empty transcript on
+    a timeout with clean sandbox and argv is not an integrity failure.
+    """
+    if verification.get("sandbox_ok") is not True:
+        return True
+    issues = verification.get("issues") or []
+    if any(
+        issue.startswith((
+            "local bwrap sandbox not attested",
+            "local offered tools ",
+            "prohibited tool",
+            "local events model mismatch",
+        ))
+        for issue in issues
+    ):
+        return True
+    if verification.get("tools_ok") is False and not any(
+        issue in {
+            "missing, empty or zero-assistant transcript",
+            "local transcript not found by session id",
+        }
+        for issue in issues
+    ):
+        return True
+    return False
 
 
 LOCAL_RESULT_BYTES = 1024 * 1024
@@ -2852,13 +3016,27 @@ def scope_prefix():
             *(arg for limit in LOCAL_SCOPE_LIMITS for arg in ("-p", limit)), "--"], env
 
 
-def probe_scope(timeout=30):
-    """Fail fast (and within a bound) when the Local resource scope cannot be created."""
+def probe_scope(timeout=30, *, deadline=None):
+    """Fail fast (and within a bound) when the Local resource scope cannot be created.
+
+    Raises TimeoutError only when the run deadline expires; hitting only the probe's
+    shorter cap is a setup failure (RuntimeError).
+    """
     prefix, env = scope_prefix()
+    remaining = None
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Local resource scope probe timed out")
+        effective = min(timeout, remaining)
+    else:
+        effective = timeout
     try:
-        probe = subprocess.run(prefix + ["/bin/true"], env=env, capture_output=True, text=True, cwd="/", timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"Local resource scope (systemd-run --user) did not start within {timeout} s") from None
+        probe = subprocess.run(prefix + ["/bin/true"], env=env, capture_output=True, text=True, cwd="/", timeout=effective)
+    except subprocess.TimeoutExpired as exc:
+        if deadline is not None and (remaining <= timeout or time.monotonic() >= deadline):
+            raise TimeoutError("Local resource scope probe timed out") from exc
+        raise RuntimeError(f"Local resource scope (systemd-run --user) did not start within {effective:g} s") from None
     if probe.returncode:
         raise RuntimeError("Local resource scope (systemd-run --user) failed: " + probe.stderr.strip())
 
@@ -2867,8 +3045,8 @@ def extract_child_export(archive, target):
     """Extract the regular files of a Local consult's exported run/child tar into target.
 
     Returns an issue string when entries were skipped, the budget was exceeded or the stream was
-    incomplete (including missing final .export-complete sentinel), else None. Never follows links;
-    never writes outside target."""
+    incomplete (including missing final FIFO-type .export-complete sentinel), else None. Never
+    follows links; never writes outside target."""
     import tarfile
     issue = None
     size = entries = 0
@@ -2879,7 +3057,7 @@ def extract_child_export(archive, target):
             for member in tar:
                 if completed:
                     return "Local output export incomplete"
-                if member.name == ".export-complete" and member.isfile() and member.size == 0:
+                if member.name == ".export-complete" and member.isfifo() and member.size == 0:
                     completed = True
                     continue
                 entries += 1
@@ -3585,7 +3763,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     packet = None
     read_token = None
     omp_max_time = None
-    omp_budget_elapsed = False
+    omp_max_time_reached = False
+    initial_verification = meta["verification"]
     try:
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
                         "search_web granted; commands run without network; MCP refused" if harness == "agy" else
@@ -3674,13 +3853,16 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                                   "".join(f"  {role}: vllm/{meta['model']}:medium\n" for role in
                                           ("default", "slow", "plan", "vision", "task", "commit", "smol", "tiny"))).encode())
             if lane == "local":
-                sandbox_prefix = local_sandbox(cwd, run, endpoint=endpoint)
+                sandbox_prefix = local_sandbox(
+                    cwd, run, endpoint=endpoint, deadline=deadline,
+                    cancelled=lambda: interrupted[0] or (run / "cancel.requested").exists(),
+                )
             else:
                 consult = Path(args.repo or os.getcwd()).expanduser().absolute()
                 meta["local_shell"] = "bash" in LOCAL_ASK_TOOLS
                 meta["offered_tools"] = ",".join(LOCAL_ASK_TOOLS)
                 if meta["local_shell"]:
-                    probe_scope(timeout=min(30, max(1, args.timeout)))
+                    probe_scope(deadline=deadline)
                 sandbox_prefix = local_sandbox(
                     None, run, consult, [Path(d).expanduser() for d in args.add_dir], endpoint,
                     shell=meta["local_shell"], deadline=deadline,
@@ -3768,11 +3950,10 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["ignored_base"] = sorted(ignored_files(cwd))
             atomic_json(run / "meta.json", meta)
         if not terminal:
-            omp_started = time.monotonic() if meta.get("local_shell") else None
             child_code, terminal = execute(command, cwd, run, meta, deadline, interrupted,
                                            runner_lock=runner_lock, slot_lock=slot)
-            if meta.get("local_shell") and terminal is None and omp_started is not None and omp_max_time is not None:
-                omp_budget_elapsed = (time.monotonic() - omp_started) >= omp_max_time
+            if meta.get("local_shell") and terminal is None and child_code == LOCAL_OMP_TIMEOUT_EXIT:
+                omp_max_time_reached = True
             if meta.get("local_shell"):
                 # The sandbox is gone: its private run/child exists only as the capped export.
                 issue = ("Local output exceeded its byte budget" if meta.get("export_budget_exceeded") else
@@ -3816,19 +3997,17 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 if (run / "result.json").is_file():
                     result = strict_json.decode(read_bytes(run / "result.json").decode())
                 validate(result, schema)
-            if terminal is None:
-                if meta["verification"]["issues"]:
-                    if omp_budget_elapsed:
-                        terminal = "timeout"
-                        meta["error"] = meta.get("error") or "Local consult reached OMP --max-time"
-                    else:
-                        terminal = "unverified"
+            integrity_issue = omp and meta["verification"] is not initial_verification and has_local_integrity_issue(meta["verification"])
+            if integrity_issue and terminal != "cancelled":
+                terminal = "unverified"
+            elif terminal is None:
+                if omp_max_time_reached:
+                    terminal = "timeout"
+                    meta["error"] = meta.get("error") or "Local consult reached OMP --max-time"
+                elif meta["verification"]["issues"]:
+                    terminal = "unverified"
                 elif child_code:
-                    if omp_budget_elapsed:
-                        terminal = "timeout"
-                        meta["error"] = meta.get("error") or "Local consult reached OMP --max-time"
-                    else:
-                        terminal = "failed"
+                    terminal = "failed"
                 elif lane == "audit":
                     terminal = {"PASS": "ok", "BLOCK": "blockers"}.get(result.get("verdict"), "unverified")
                     if not result.get("accepted"):
@@ -3836,12 +4015,28 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 else:
                     terminal = "blockers" if isinstance(result, dict) and result.get("blockers") else "ok"
     except Exception as exc:
-        if isinstance(exc, ValueError) and "limit exceeded" in str(exc):
+        limit_issue = isinstance(exc, ValueError) and "limit exceeded" in str(exc)
+        if limit_issue:
             meta["verification"]["issues"].append(str(exc))
         meta["error"] = meta.get("error") or str(exc)
-        terminal = terminal or ("cancelled" if interrupted[0] else
-                                "timeout" if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or omp_budget_elapsed else
-                                "unverified" if meta["verification"]["issues"] else "failed")
+        integrity_issue = omp and meta["verification"] is not initial_verification and has_local_integrity_issue(meta["verification"])
+        if integrity_issue and terminal != "cancelled" and not interrupted[0]:
+            terminal = "unverified"
+        elif interrupted[0]:
+            terminal = terminal or "cancelled"
+        elif isinstance(exc, TimeoutError):
+            terminal = terminal or "timeout"
+        elif omp_max_time_reached and terminal is None:
+            terminal = "timeout"
+            meta["error"] = "Local consult reached OMP --max-time"
+        elif terminal is None:
+            if (omp and child_code and not limit_issue
+                    and not meta.get("child_export_issue") and not meta.get("output_budget_exceeded")):
+                terminal = "failed"
+            elif meta["verification"]["issues"]:
+                terminal = "unverified"
+            else:
+                terminal = "failed"
         if lane == "audit":
             result = {"accepted": False, "verdict": "UNVERIFIED", "release": True,
                       "candidate": args.candidate, "packet_sha256": meta.get("packet_sha256", meta["brief_sha256"]),

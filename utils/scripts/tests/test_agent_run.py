@@ -1168,13 +1168,14 @@ def test_launch_timeout_defaults_and_help(monkeypatch, capsys, lane, timeout):
 
 @pytest.mark.parametrize("parent, timeout, wait, refused", [
     ("claude", 5800, 1200, False), ("claude", 5800, 1201, True), ("claude", "5800.00001", 1200, True),
-    ("claude", 3600, 4000, True), ("attended", 9000, 1200, False), (None, 9000, 1200, False)])
-def test_unattended_claude_budget_fits_background_bash(environment, parent, timeout, wait, refused):
+    ("claude", "5800.000000000001", 1200, True), ("claude", 3600, 4000, True), ("attended", 9000, 1200, True),
+    (None, 9000, 1200, False)])
+def test_claude_budget_fits_background_bash(environment, parent, timeout, wait, refused):
     env, brief = environment
     env.pop("CLAUDE_CODE_SESSION_ATTENDED", None)
     if parent is None:
         env.pop("CLAUDE_CODE_SESSION_ID")
-    elif parent == "attended":
+    elif parent == "attended":  # remote sessions are attended yet time-limited
         env["CLAUDE_CODE_SESSION_ATTENDED"] = "1"
     p = invoke(environment, "ask", "--model", "luna", "--brief", brief, "--timeout", timeout, "--wait", wait)
     if refused:
@@ -1192,6 +1193,18 @@ def test_nested_environment_can_read_help_but_not_launch(environment, marker):
     assert p.returncode == 0 and "Omit --timeout" in p.stdout, p.stdout + p.stderr
     p = invoke(environment, "ask", "--model", "luna", "--brief", brief)
     assert p.returncode == 3 and "cannot launch agent-run" in p.stderr
+    p = invoke(environment, "gc", "--", "--help")
+    assert p.returncode == 3 and "cannot launch agent-run" in p.stderr
+
+
+def test_spent_budget_records_a_timeout_without_starting_the_worker(environment, monkeypatch, capsys):
+    env, brief = environment
+    monkeypatch.setattr(runner.os, "environ", env)
+    monkeypatch.setattr(runner, "worker_deadline", lambda args, now: (now, 0))
+    code = runner.main(["ask", "--model", "luna", "--brief", str(brief)])
+    _, meta = last_run(environment)
+    assert meta["state"] == "timeout" and meta["pid"] is None, (code, meta)
+    assert not Path(env["FAKE_CALLED"]).exists()
 
 
 def test_top_level_help_says_to_omit_timeout(capsys):
@@ -1203,7 +1216,6 @@ def test_top_level_help_says_to_omit_timeout(capsys):
 
 def test_slow_admission_cannot_push_the_worker_past_the_budget(environment, monkeypatch):
     env, _ = environment
-    env.pop("CLAUDE_CODE_SESSION_ATTENDED", None)
     monkeypatch.setattr(runner.os, "environ", env)
     monkeypatch.setattr(runner.time, "monotonic", lambda: 1000.0)
     def stop(args, root, pool):
@@ -1213,10 +1225,20 @@ def test_slow_admission_cannot_push_the_worker_past_the_budget(environment, monk
                                      ignore_quota=True)
     with pytest.raises(SystemExit, match=r"^budget_end=8000.0$"):
         runner.launch(args)
-    assert runner.worker_deadline(args, 1000.0) == 6800.0  # prompt admission: the full --timeout
-    assert runner.worker_deadline(args, 2500.0) == 8000.0  # 300 s of stalls past the wait: clipped
+    assert runner.worker_deadline(args, 1000.0) == (6800.0, 5800.0)  # prompt admission: the full --timeout
+    assert runner.worker_deadline(args, 2500.5) == (8000.0, 5499)  # 300.5 s past the wait: clipped and told so
+    assert runner.worker_deadline(args, 8100.0) == (8000.0, 0)
     args.budget_end = None
-    assert runner.worker_deadline(args, 2500.0) == 8300.0
+    assert runner.worker_deadline(args, 2500.0) == (8300.0, 5800.0)
+
+
+def test_unclipped_worker_is_told_its_full_timeout(environment):
+    env, brief = environment
+    p = invoke(environment, "ask", "--model", "luna", "--brief", brief, "--timeout", 6990, "--wait", 0)
+    assert p.returncode == 0, p.stdout + p.stderr
+    run, _ = last_run(environment)
+    limit = int(re.search(r"Time limit: (\d+) seconds", (run / "prompt.md").read_text()).group(1))
+    assert limit == 6990  # admitted promptly: the full --timeout
 
 
 @pytest.mark.parametrize("model", ["opus", "fable"])

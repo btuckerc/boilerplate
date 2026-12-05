@@ -2227,9 +2227,12 @@ def prepare(args, root, pool):
 
 
 def worker_deadline(args, now):
-    """The worker's deadline; slow admission never pushes it past an unattended Claude parent's budget."""
+    """The worker's deadline and the seconds it is told it has. Slow admission never pushes the deadline past
+    an unattended Claude parent's budget; a clipped worker is told the whole seconds left."""
     end = getattr(args, "budget_end", None)
-    return now + args.timeout if end is None else min(now + args.timeout, end)
+    if end is None or now + args.timeout <= end:
+        return now + args.timeout, args.timeout
+    return end, max(0, math.floor(end - now))
 
 
 def launch(args):
@@ -2239,13 +2242,13 @@ def launch(args):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", args.name):
         raise ValueError("name must be 1-128 letters, digits, underscores or hyphens")
     args.run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S") + f"-{args.lane}-{args.name}"
-    # An unattended Claude Code session stops background Bash at 7200 s; attended ones have no limit
-    # (code.claude.com/docs/en/tools-reference). CLAUDE_CODE_SESSION_ATTENDED is undocumented: absent means bound.
-    bash_bound = (parent_identity(os.environ)["harness"] == "claude"
-                  and os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") != "1")
+    # Claude Code stops background Bash at 7200 s in unattended sessions (code.claude.com/docs/en/tools-reference).
+    # Its attended marker does not prove there is no limit (remote sessions), so every Claude parent is bound.
+    bash_bound = parent_identity(os.environ)["harness"] == "claude"
     if bash_bound and args.timeout + args.wait > CLAUDE_BUDGET:
-        raise BudgetError(f"--timeout {args.timeout:.15g} + --wait {args.wait:.15g} exceeds {CLAUDE_BUDGET} s; an "
-                          "unattended Claude Code session stops background Bash at 7200 s")
+        num = lambda x: f"{x:g}" if float(x).is_integer() else repr(float(x))
+        raise BudgetError(f"--timeout {num(args.timeout)} + --wait {num(args.wait)} exceeds {CLAUDE_BUDGET} s; "
+                          "Claude Code can stop background Bash at 7200 s")
     args.budget_end = time.monotonic() + CLAUDE_BUDGET if bash_bound else None
     repo = prepare(args, root, pool)
     check_quota = pool != "local" and not args.ignore_quota
@@ -2356,7 +2359,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     def interrupted_handler(signum, frame):
         interrupted[0] = True
     old_handlers = {sig: signal.signal(sig, interrupted_handler) for sig in (signal.SIGTERM, signal.SIGINT)}
-    deadline = worker_deadline(args, time.monotonic())
+    deadline, allowance = worker_deadline(args, time.monotonic())
     result = None
     terminal = None
     child_code = None
@@ -2373,7 +2376,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                       "You have no shell or process execution; read the check output recorded in the brief or packet, "
                       "never claim a check you did not run, and name any check the director should run." if harness == "claude" else
                       "Run the brief's acceptance check yourself.")
-        prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {args.timeout:g} seconds. Network: {network_note}.\n"
+        prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {allowance:g} seconds. Network: {network_note}.\n"
         cwd = repo
         if lane in WORKER_LANES:
             base = git(repo, "rev-parse", "--verify", (args.base or "HEAD") + "^{commit}").decode().strip()
@@ -2450,7 +2453,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                        "--config", str(overlay), "--no-extensions", "--no-skills", "--no-rules",
                        "--no-context-files", "--no-lsp", "--no-title",
                        "--tools", ",".join(LOCAL_TOOLS if lane == "local" else LOCAL_ASK_TOOLS),
-                       "--session-dir", str(child / "sessions"), "--max-time", str(args.timeout),
+                       "--session-dir", str(child / "sessions"), "--max-time", str(allowance),
                        "@" + str(run / "prompt.md")]
             if lane == "local":
                 command = local_sandbox(cwd, run, endpoint=endpoint) + command
@@ -2513,7 +2516,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             command += ["-C", str(cwd), "--output-schema", str(run / "schema.json"),
                         "-o", str(child / "result.json"), "--json", "-"]
         atomic_json(run / "meta.json", meta)
-        if lane == "sol" and args.setup:
+        if allowance <= 0:  # admission used the whole budget: record a timeout without starting a worker
+            terminal = "timeout"
+        if lane == "sol" and args.setup and not terminal:
             child_code, terminal = execute(["/bin/sh", "-c", args.setup], cwd, run, meta, deadline, interrupted,
                                            setup=True, runner_lock=runner_lock, slot_lock=slot)
             if child_code and not terminal:
@@ -3212,8 +3217,8 @@ LANE_HELP = {
 DEFAULT_TIMEOUT = 1800
 AUDIT_TIMEOUT = 3600
 CLAUDE_BUDGET = 7000
-HELP_EPILOG = f"""Launch one worker per background tool call. An unattended Claude Code session stops background
-Bash at 7200 s, so there --timeout + --wait may not exceed {CLAUDE_BUDGET} s.
+HELP_EPILOG = f"""Launch one worker per background tool call. Claude Code can stop background Bash at 7200 s, so
+under it --timeout + --wait may not exceed {CLAUDE_BUDGET} s.
 Omit --timeout: the defaults ({DEFAULT_TIMEOUT} s, audit {AUDIT_TIMEOUT} s) fit over 99% of recorded runs; set it only for
 a step measured to need longer. The default --wait is 1200 s.
 Shared slots by provider ({", ".join(f"{pool} {size}" for pool, size in SLOT_POOLS.items())}).
@@ -3223,12 +3228,6 @@ Receipts live in $AGENT_RUN_HOME (default ~/.local/state/agent-runs); `agent-rep
 
 
 def main(argv=None):
-    nested = next((key for key in ("AGENT_RUN_CHILD", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED")
-                   if key in os.environ), None)
-    if nested and not {"-h", "--help"} & set(sys.argv[1:] if argv is None else argv):
-        print(f"agent-run: {nested} is set; worker environments cannot launch agent-run "
-              "(run it from a director session or a plain shell)", file=sys.stderr)
-        return 3
     parser = argparse.ArgumentParser(description=__doc__, epilog=HELP_EPILOG,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", action="store_true", help="machine-readable output")
@@ -3282,7 +3281,13 @@ def main(argv=None):
     sub.add_argument("--check-timeout", type=positive, default=900, metavar="SECONDS",
                      help="time limit passed to repo-check (default: 900 seconds)")
     sub.add_argument("--keep", action="store_true", help="keep the worker worktree after success")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv)  # help exits here, so nested environments can still read it
+    nested = next((key for key in ("AGENT_RUN_CHILD", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED")
+                   if key in os.environ), None)
+    if nested:
+        print(f"agent-run: {nested} is set; worker environments cannot launch agent-run "
+              "(run it from a director session or a plain shell)", file=sys.stderr)
+        return 3
     management_lanes = {"list", "show", "gc", "cancel", "accept"}
     if (os.environ.get("AGENT_LOCAL_ONLY") == "1" and args.lane not in management_lanes | {"local"}
             and getattr(args, "model", None) != "local"):

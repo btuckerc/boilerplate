@@ -397,7 +397,7 @@ os.execvp(sys.argv[3], sys.argv[3:])
 # Extracts copied input tars into their tmpfs mounts preserving validated relative link text
 # and verifying every extracted symlink stays inside its destination, optionally starts the
 # detached non-dumpable model relay, runs the command, then streams regular files from
-# run/child over the export pipe (aborting with a truncated stream on any read/open failure).
+# run/child over the export pipe, ending with .export-complete only if every member succeeded.
 SHELL_LAUNCHER = """
 import ctypes, json, os, pathlib, socket, stat, sys, tarfile, threading
 relay_port, relay_sock, manifest_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -405,8 +405,12 @@ if sys.argv[4] != "--export":
     raise SystemExit("missing --export")
 export_fd, export_dir, command = int(sys.argv[5]), sys.argv[6], sys.argv[7:]
 def archive_member(member, path):
-    filtered = tarfile.data_filter(member, path)
-    return filtered.replace(linkname=member.linkname) if member.issym() else filtered
+    if member.issym():
+        if os.path.isabs(member.linkname):
+            raise tarfile.AbsoluteLinkError(member)
+        filtered = tarfile.data_filter(member.replace(linkname="."), path)
+        return filtered.replace(linkname=member.linkname)
+    return tarfile.data_filter(member, path)
 with open(manifest_path, "r") as f:
     for item in json.load(f):
         dest = pathlib.Path(item["dest"])
@@ -414,10 +418,16 @@ with open(manifest_path, "r") as f:
             tar.extractall(dest, filter=archive_member)
         dest_root = dest.resolve()
         for top, dirs, files in os.walk(dest_root, followlinks=False):
+            link_dir = os.path.realpath(top)
             for name in dirs + files:
                 full = pathlib.Path(top, name)
-                if full.is_symlink() and not full.resolve().is_relative_to(dest_root):
-                    raise SystemExit(f"input symlink escapes destination: {full.relative_to(dest_root)}")
+                if full.is_symlink():
+                    target = os.readlink(full)
+                    if os.path.isabs(target):
+                        raise SystemExit(f"input symlink escapes destination: {full.relative_to(dest_root)}")
+                    resolved = pathlib.Path(os.path.realpath(os.path.join(link_dir, target)))
+                    if not resolved.is_relative_to(dest_root):
+                        raise SystemExit(f"input symlink escapes destination: {full.relative_to(dest_root)}")
 libc = ctypes.CDLL(None, use_errno=True)
 if relay_port != "-":
     def pump(src, dst):
@@ -479,8 +489,6 @@ if child == 0:
 status = os.waitpid(child, 0)[1]
 if export_fd is not None:
     raw = None
-    aborted = False
-    in_member = False
     try:
         raw = os.fdopen(export_fd, "wb")
         def _walk_err(err):
@@ -490,6 +498,9 @@ if export_fd is not None:
                 dirs.sort()
                 for name in sorted(files):
                     path = os.path.join(top, name)
+                    rel = os.path.relpath(path, export_dir)
+                    if rel == ".export-complete":
+                        continue
                     st = os.lstat(path)
                     if not stat.S_ISREG(st.st_mode):
                         continue
@@ -498,29 +509,23 @@ if export_fd is not None:
                         fst = os.fstat(fd)
                         if not stat.S_ISREG(fst.st_mode):
                             continue
-                        info = tarfile.TarInfo(os.path.relpath(path, export_dir))
+                        info = tarfile.TarInfo(rel)
                         info.size = fst.st_size
                         info.mode = fst.st_mode & 0o777
                         info.mtime = int(fst.st_mtime)
                         with os.fdopen(fd, "rb", closefd=False) as src:
-                            in_member = True
                             tar.addfile(info, src)
-                            in_member = False
                     finally:
                         os.close(fd)
+            done = tarfile.TarInfo(".export-complete")
+            done.size = 0
+            tar.addfile(done)
     except BaseException:
-        aborted = True
+        pass
     finally:
         if raw is not None:
             try:
                 raw.flush()
-                if aborted and not in_member:
-                    # Streaming tarfile ignores trailing garbage/EOF at a member boundary;
-                    # emit a valid header claiming 1 byte with no payload so the reader sees EOF.
-                    trunc = tarfile.TarInfo(".export-incomplete")
-                    trunc.size = 1
-                    raw.write(trunc.tobuf())
-                    raw.flush()
             except OSError:
                 pass
             try:
@@ -551,18 +556,41 @@ def model_relay(endpoint):
     """Serve a private Unix socket that relays to the local model endpoint (daemon threads)."""
     host, port = relay_target(endpoint)
     # Exception to keeping run artifacts under run/: AF_UNIX sun_path is capped at 108 bytes,
-    # which ~/.local/state/agent-runs/<run-id>/... can exceed. XDG_RUNTIME_DIR is a short,
-    # user-owned, mode-0700 runtime directory; mkdtemp creates the private 0700 subdirectory.
-    folder = Path(tempfile.mkdtemp(prefix="ar-", dir=os.environ.get("XDG_RUNTIME_DIR") or None))
-    os.chmod(folder, 0o700)
-    atexit.register(shutil.rmtree, folder, True)
-    path = folder / "m.sock"
-    server = socket.socket(socket.AF_UNIX)
+    # which ~/.local/state/agent-runs/<run-id>/... can exceed. Require a private, user-owned,
+    # mode-0700 XDG_RUNTIME_DIR and never fall back to shared TMPDIR.
+    runtime_env = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime_env:
+        raise RuntimeError(
+            "local model relay requires XDG_RUNTIME_DIR (a private 0700 directory owned by you)"
+        )
+    runtime_dir = Path(runtime_env)
     try:
+        rt_stat = os.lstat(runtime_dir)
+    except OSError as exc:
+        raise RuntimeError(
+            f"local model relay requires a private XDG_RUNTIME_DIR ({runtime_dir}): {exc}"
+        ) from exc
+    if not stat.S_ISDIR(rt_stat.st_mode):
+        raise RuntimeError(f"local model relay XDG_RUNTIME_DIR {runtime_dir} must be a directory (not a symlink or file)")
+    if rt_stat.st_uid != os.getuid():
+        raise RuntimeError(f"local model relay XDG_RUNTIME_DIR {runtime_dir} must be owned by uid {os.getuid()}")
+    if stat.S_IMODE(rt_stat.st_mode) != 0o700:
+        raise RuntimeError(
+            f"local model relay XDG_RUNTIME_DIR {runtime_dir} must have mode 0700 "
+            f"(got {oct(stat.S_IMODE(rt_stat.st_mode))})"
+        )
+    folder = Path(tempfile.mkdtemp(prefix="ar-", dir=str(runtime_dir)))
+    atexit.register(shutil.rmtree, folder, True)
+    server = None
+    try:
+        os.chmod(folder, 0o700)
+        path = folder / "m.sock"
+        server = socket.socket(socket.AF_UNIX)
         server.bind(str(path))
         server.listen(16)
     except BaseException:
-        server.close()
+        if server is not None:
+            server.close()
         shutil.rmtree(folder, ignore_errors=True)
         raise
 
@@ -640,18 +668,24 @@ def model_relay(endpoint):
 LOCAL_INPUT_SCAN_LIMIT = 2_000_000
 
 
-def visible_channels(roots, strict=()):
+def visible_channels(roots, strict=(), *, deadline=None, cancelled=None):
     """Socket and FIFO files in the host trees and files still directly shown to a Local shell
     sandbox (the rootfs directories, OMP/omp-local executables, and ~/.omp/natives; a socket bound
     by relative path is not in /proc/net/unix). A directory it can search but not list is refused
     under strict roots, and elsewhere unless root owns it and we cannot write it (then only root
-    placed anything inside); one it cannot search hides nothing reachable. Refuses trees too large
-    to scan."""
+    placed anything inside); one it cannot search hides nothing reachable. Enumerates
+    incrementally with os.scandir, charging each entry as it arrives and honouring setup
+    deadline/cancellation."""
     found, seen = [], 0
     strict = [Path(p) for p in strict]
 
-    def unlistable(error):
-        path = Path(error.filename)
+    def check_abort():
+        if cancelled is not None and cancelled():
+            raise RuntimeError("Local sandbox scan cancelled")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Local sandbox scan timed out")
+
+    def unlistable(path, error):
         with contextlib.suppress(OSError):
             if not os.access(path, os.X_OK):
                 return  # not searchable either: nothing inside is reachable from the sandbox
@@ -661,25 +695,45 @@ def visible_channels(roots, strict=()):
         raise ValueError(f"Local sandbox path {path} cannot be listed; refusing to start") from error
 
     for root in roots:
-        with contextlib.suppress(OSError):
-            mode = os.lstat(root).st_mode
-            if not stat.S_ISDIR(mode):  # a single runtime file
-                if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
-                    found.append(Path(root))
+        check_abort()
+        root_path = Path(root)
+        try:
+            mode = os.lstat(root_path).st_mode
+        except OSError:
+            continue
+        if not stat.S_ISDIR(mode):  # a single runtime file
+            if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
+                found.append(root_path)
+            continue
+        stack = [root_path]
+        while stack:
+            check_abort()
+            cur = stack.pop()
+            try:
+                it = os.scandir(cur)
+            except OSError as error:
+                unlistable(cur, error)
                 continue
-        for top, dirs, files in os.walk(root, onerror=unlistable):
-            for name in dirs + files:
-                seen += 1
-                if seen > LOCAL_INPUT_SCAN_LIMIT:
-                    raise ValueError(
-                        f"Local sandbox host trees (rootfs, OMP runtime, ~/.omp/natives) hold more than "
-                        f"{LOCAL_INPUT_SCAN_LIMIT} entries; refusing to start"
-                    )
-                path = Path(top, name)
-                with contextlib.suppress(OSError):
-                    mode = os.lstat(path).st_mode
+            subdirs = []
+            with it:
+                for entry in it:
+                    check_abort()
+                    seen += 1
+                    if seen > LOCAL_INPUT_SCAN_LIMIT:
+                        raise ValueError(
+                            f"Local sandbox host trees (rootfs, OMP runtime, ~/.omp/natives) hold more than "
+                            f"{LOCAL_INPUT_SCAN_LIMIT} entries; refusing to start"
+                        )
+                    path = Path(cur, entry.name)
+                    try:
+                        mode = entry.stat(follow_symlinks=False).st_mode
+                    except OSError:
+                        continue
                     if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
                         found.append(path)
+                    elif stat.S_ISDIR(mode):
+                        subdirs.append(path)
+            stack.extend(reversed(subdirs))
     return found
 
 
@@ -782,7 +836,9 @@ def pack_input_tar(root, tar_path, *, skip_omp_roots=None, budget=None, deadline
 
         def read(self, size=-1):
             check_abort()
-            return self._src.read(size)
+            data = self._src.read(size)
+            check_abort()
+            return data
 
     def open_rel_dir(root_fd, rel_parts):
         cur_fd = os.dup(root_fd)
@@ -799,11 +855,8 @@ def pack_input_tar(root, tar_path, *, skip_omp_roots=None, budget=None, deadline
         target = os.readlink(name, dir_fd=dirfd)
         if os.path.isabs(target):
             return
-        parent_rel = "/".join(rel_parts)
-        norm = os.path.normpath(os.path.join(parent_rel, target))
-        if norm == ".." or norm.startswith("../"):
-            return
-        resolved_target = Path(os.path.realpath(os.path.join(str(cur_path), target)))
+        link_dir = os.path.realpath(cur_path)
+        resolved_target = Path(os.path.realpath(os.path.join(link_dir, target)))
         if not resolved_target.is_relative_to(root):
             return
         charge_entry()
@@ -904,6 +957,7 @@ def pack_input_tar(root, tar_path, *, skip_omp_roots=None, budget=None, deadline
                             os.close(dirfd)
                         for sub in sorted(subdirs, reverse=True):
                             stack.append(sub)
+                check_abort()
                 os.replace(tmp, out_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             finally:
                 with contextlib.suppress(FileNotFoundError):
@@ -1028,7 +1082,8 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
     if omp_local_src is not None:
         scan_roots.append(omp_local_src)
     scan_roots.append(natives)
-    channels = visible_channels(dict.fromkeys(scan_roots), strict=scan_roots)
+    channels = visible_channels(dict.fromkeys(scan_roots), strict=scan_roots,
+                                deadline=deadline, cancelled=cancelled)
     if channels:
         raise ValueError(f"Local sandbox tree contains a host channel (socket or FIFO): {channels[0]}")
 
@@ -1182,8 +1237,13 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
             probe_timeout = min(60, remaining)
         else:
             probe_timeout = 60
-        probe = subprocess.run(command + ["/bin/true"], env=child_env(), capture_output=True, text=True, cwd="/",
-                               timeout=probe_timeout)
+        try:
+            probe = subprocess.run(command + ["/bin/true"], env=child_env(), capture_output=True, text=True, cwd="/",
+                                   timeout=probe_timeout)
+        except subprocess.TimeoutExpired as exc:
+            if deadline is not None and (remaining <= 60 or time.monotonic() >= deadline):
+                raise TimeoutError("Local sandbox setup timed out") from exc
+            raise RuntimeError(f"local bwrap probe timed out after {probe_timeout:g} s") from exc
         if probe.returncode:
             raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr[-2000:].strip())
         return command
@@ -2807,14 +2867,21 @@ def extract_child_export(archive, target):
     """Extract the regular files of a Local consult's exported run/child tar into target.
 
     Returns an issue string when entries were skipped, the budget was exceeded or the stream was
-    incomplete, else None. Never follows links; never writes outside target."""
+    incomplete (including missing final .export-complete sentinel), else None. Never follows links;
+    never writes outside target."""
     import tarfile
     issue = None
     size = entries = 0
     made = set()
+    completed = False
     try:
         with open_read(archive) as source, tarfile.open(fileobj=source, mode="r|") as tar:
             for member in tar:
+                if completed:
+                    return "Local output export incomplete"
+                if member.name == ".export-complete" and member.isfile() and member.size == 0:
+                    completed = True
+                    continue
                 entries += 1
                 if entries > LOCAL_CHILD_BUDGET_ENTRIES:
                     return "Local output exceeded its entry budget"
@@ -2853,6 +2920,8 @@ def extract_child_export(archive, target):
         return "Local output export missing"
     except (OSError, tarfile.TarError, ValueError) as exc:
         return f"Local output export incomplete: {str(exc)[:120]}"
+    if not completed:
+        return "Local output export incomplete"
     return issue
 
 
@@ -3515,6 +3584,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     child_code = None
     packet = None
     read_token = None
+    omp_max_time = None
+    omp_budget_elapsed = False
     try:
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
                         "search_web granted; commands run without network; MCP refused" if harness == "agy" else
@@ -3615,7 +3686,13 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     shell=meta["local_shell"], deadline=deadline,
                     cancelled=lambda: interrupted[0] or (run / "cancel.requested").exists(),
                 )
-            omp_max_time = local_max_time(max(1.0, deadline - time.monotonic()))
+            if meta.get("local_shell"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Local consult timed out before launch")
+                omp_max_time = local_max_time(remaining)
+            else:
+                omp_max_time = max(1, int(math.ceil(args.timeout)))
             command = sandbox_prefix + [
                 "omp-local", "-p", "--mode", "json", "--model", "vllm/" + meta["model"],
                 "--thinking", effort,
@@ -3691,8 +3768,11 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["ignored_base"] = sorted(ignored_files(cwd))
             atomic_json(run / "meta.json", meta)
         if not terminal:
+            omp_started = time.monotonic() if meta.get("local_shell") else None
             child_code, terminal = execute(command, cwd, run, meta, deadline, interrupted,
                                            runner_lock=runner_lock, slot_lock=slot)
+            if meta.get("local_shell") and terminal is None and omp_started is not None and omp_max_time is not None:
+                omp_budget_elapsed = (time.monotonic() - omp_started) >= omp_max_time
             if meta.get("local_shell"):
                 # The sandbox is gone: its private run/child exists only as the capped export.
                 issue = ("Local output exceeded its byte budget" if meta.get("export_budget_exceeded") else
@@ -3738,9 +3818,17 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 validate(result, schema)
             if terminal is None:
                 if meta["verification"]["issues"]:
-                    terminal = "unverified"
+                    if omp_budget_elapsed:
+                        terminal = "timeout"
+                        meta["error"] = meta.get("error") or "Local consult reached OMP --max-time"
+                    else:
+                        terminal = "unverified"
                 elif child_code:
-                    terminal = "failed"
+                    if omp_budget_elapsed:
+                        terminal = "timeout"
+                        meta["error"] = meta.get("error") or "Local consult reached OMP --max-time"
+                    else:
+                        terminal = "failed"
                 elif lane == "audit":
                     terminal = {"PASS": "ok", "BLOCK": "blockers"}.get(result.get("verdict"), "unverified")
                     if not result.get("accepted"):
@@ -3752,7 +3840,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["verification"]["issues"].append(str(exc))
         meta["error"] = meta.get("error") or str(exc)
         terminal = terminal or ("cancelled" if interrupted[0] else
-                                "timeout" if isinstance(exc, TimeoutError) else
+                                "timeout" if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or omp_budget_elapsed else
                                 "unverified" if meta["verification"]["issues"] else "failed")
         if lane == "audit":
             result = {"accepted": False, "verdict": "UNVERIFIED", "release": True,

@@ -14,8 +14,8 @@ Usage: agent-run-local-rootfs [-h|--help]
 Build the root filesystem for agent-run's Local shell consult (see local_rootfs()
 in agent-run). Needs docker and bwrap; prints the new rootfs path.
 
-Store path: $store
-Override:   AGENT_RUN_LOCAL_ROOTFS=/path/to/rootfs
+Store path: $store (XDG_DATA_HOME sets the store path)
+Override:   AGENT_RUN_LOCAL_ROOTFS=/path/to/rootfs (overrides what agent-run reads)
 EOF
 }
 
@@ -38,10 +38,28 @@ if [ "$#" -gt 0 ]; then
   esac
 fi
 
+my_uid=$(id -u)
+
+check_owner_mode() {
+  p=$1
+  [ -d "$p" ] && [ ! -L "$p" ] || return 1
+  meta=$(LC_ALL=C stat -c '%u %a' -- "$p" 2>/dev/null) || return 1
+  uid=${meta%% *}
+  mode=${meta#* }
+  [ "$uid" = "$my_uid" ] || return 1
+  [ $(( 0$mode & 022 )) -eq 0 ] || return 1
+}
+
 verify_rootfs() {
   dir=$1
-  [ -d "$dir" ] || return 1
-  [ -x "$dir/usr/local/bin/python3" ] || return 1
+  check_owner_mode "$dir" || return 1
+  dir_real=$(cd "$dir" && pwd -P) || return 1
+  py_real=$(readlink -f -- "$dir/usr/local/bin/python3" 2>/dev/null) || return 1
+  case "$py_real" in
+    "$dir_real"/*) ;;
+    *) return 1 ;;
+  esac
+  [ -f "$py_real" ] && [ ! -L "$py_real" ] && [ -x "$py_real" ] || return 1
   [ -x "$dir/bin/sh" ] || return 1
   set -- --die-with-parent --unshare-net --clearenv --setenv PATH /usr/local/bin:/usr/bin:/bin \
     --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run
@@ -55,7 +73,10 @@ verify_rootfs() {
       link_target=$(readlink "$entry") || return 1
       set -- "$@" --symlink "$link_target" "/$name"
     elif [ -d "$entry" ]; then
+      check_owner_mode "$entry" || return 1
       set -- "$@" --ro-bind "$entry" "/$name"
+    elif [ -S "$entry" ] || [ -p "$entry" ]; then
+      return 1
     fi
   done
   bwrap "$@" -- /bin/sh -c 'exec /usr/local/bin/python3 -I -c "import ssl, json, tarfile, sqlite3"'
@@ -92,36 +113,61 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 DOCKER
 
-raw_id=$(docker build -q -t agent-run-local-rootfs:latest "$work")
-case "$raw_id" in
-  sha256:*) raw_id=${raw_id#sha256:} ;;
+build_out=$(docker build -q -t agent-run-local-rootfs:latest "$work")
+case "$build_out" in
+  sha256:*)
+    raw_id=${build_out#sha256:}
+    image_id="sha256:$raw_id"
+    ;;
+  *)
+    raw_id=$build_out
+    image_id=$raw_id
+    ;;
 esac
 case "$raw_id" in
   ""|*[!0-9a-fA-F]*)
-    echo "agent-run-local-rootfs: invalid image id: $raw_id" >&2
+    echo "agent-run-local-rootfs: invalid image id: $build_out" >&2
     exit 1
     ;;
 esac
-rest=${raw_id#????????????}
-id=${raw_id%"$rest"}
-if [ "${#id}" -ne 12 ]; then
-  echo "agent-run-local-rootfs: invalid image id (expected 12 hex): $raw_id" >&2
+if [ "${#raw_id}" -lt 12 ]; then
+  echo "agent-run-local-rootfs: invalid image id (expected at least 12 hex): $build_out" >&2
   exit 1
 fi
+rest=${raw_id#????????????}
+id=${raw_id%"$rest"}
 
-target="$store/$id"
-need_build=1
-if [ -d "$target" ]; then
-  if verify_rootfs "$target" >/dev/null 2>&1; then
-    need_build=0
-  fi
+mkdir -p "$store"
+exec 9>"$store/.publish.lock"
+flock 9
+
+gen=""
+if [ -L "$store/current" ]; then
+  cur_name=$(readlink "$store/current" 2>/dev/null || true)
+  case "$cur_name" in
+    */*) cur_name="" ;;
+    "$id"|"$id"-*)
+      if verify_rootfs "$store/$cur_name" >/dev/null 2>&1; then
+        gen=$cur_name
+      fi
+      ;;
+  esac
 fi
 
-if [ "$need_build" -eq 1 ]; then
-  mkdir -p "$store"
+if [ -z "$gen" ]; then
+  for cand in "$store/$id"-* "$store/$id"; do
+    [ -d "$cand" ] && [ ! -L "$cand" ] || continue
+    if verify_rootfs "$cand" >/dev/null 2>&1; then
+      gen=${cand##*/}
+      break
+    fi
+  done
+fi
+
+if [ -z "$gen" ]; then
   tmp=$(mktemp -d "$store/.build-XXXXXX")
   export_tar="$work/rootfs.tar"
-  cid=$(docker create agent-run-local-rootfs:latest)
+  cid=$(docker create "$image_id")
   docker export "$cid" > "$export_tar"
   docker rm "$cid" >/dev/null
   cid=""
@@ -132,27 +178,18 @@ if [ "$need_build" -eq 1 ]; then
   find "$tmp" \( -type s -o -type p -o -type b -o -type c \) -exec rm -f {} +
   chmod -R u+rwX,go-w,ug-s "$tmp"
   verify_rootfs "$tmp"
-  if [ -e "$target" ] || [ -L "$target" ]; then
-    old_target="$store/.stale-$id-$$"
-    chmod -R u+rwX "$old_target" 2>/dev/null || true
-    rm -rf "$old_target"
-    mv "$target" "$old_target"
-    if ! mv "$tmp" "$target"; then
-      mv "$old_target" "$target" || true
-      exit 1
-    fi
-    tmp=""
-    chmod -R u+rwX "$old_target" 2>/dev/null || true
-    rm -rf "$old_target"
-  else
-    mv "$tmp" "$target"
-    tmp=""
-  fi
+  while :; do
+    nonce=$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n\t')
+    gen="$id-$nonce"
+    [ ! -e "$store/$gen" ] && [ ! -L "$store/$gen" ] && break
+  done
+  mv -T "$tmp" "$store/$gen"
+  tmp=""
 fi
 
 link_tmp="$store/.current.$$"
 rm -f "$link_tmp"
-ln -s "$id" "$link_tmp"
+ln -s "$gen" "$link_tmp"
 mv -T "$link_tmp" "$store/current"
 link_tmp=""
-echo "$target"
+echo "$store/$gen"

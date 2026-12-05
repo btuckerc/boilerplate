@@ -45,6 +45,8 @@ user scope of 8 GiB/no swap/512 tasks, 128 MiB of output). Its transcript, and
 so its model/effort attestation, is command-writable: treat the receipt as the
 model's own record, not independent evidence.
 
+Rootfs reruns (2026-12-05): pk-7f3 seeded blocker found and verified live, 23 bash calls, no false findings; pk-5e1 0/5 known defects, one should (EACCES on an in-root file reported as 404; plausible, the packet contract is silent on unreadable files) and nits, 48 bash calls.
+
 ## Probe seat (2026-12-05)
 
 Decision (promotion council `2026-12-05-local-seat-promotion`, round 0: Astra,

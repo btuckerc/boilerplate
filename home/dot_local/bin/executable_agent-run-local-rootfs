@@ -1,0 +1,30 @@
+#!/bin/sh
+# Build the root filesystem agent-run's Local consult runs commands in (see agent-run
+# LOCAL_ROOTFS): its own /usr, /etc and tools, so no host system or service directory is visible.
+# Usage: agent-run-local-rootfs   (needs docker; prints the new rootfs path)
+set -eu
+store="${XDG_DATA_HOME:-$HOME/.local/share}/agent-run/local-rootfs"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cat > "$work/Dockerfile" <<'DOCKER'
+FROM python:3.13-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ripgrep procps file ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+DOCKER
+id=$(docker build -q -t agent-run-local-rootfs:latest "$work" | sed 's/^sha256://' | cut -c1-12)
+target="$store/$id"
+if [ ! -d "$target" ]; then
+  mkdir -p "$store"
+  tmp=$(mktemp -d "$store/.build-XXXXXX")
+  cid=$(docker create agent-run-local-rootfs:latest)
+  docker export "$cid" | tar -x -C "$tmp" --no-same-owner --no-same-permissions 2>/dev/null || true
+  docker rm "$cid" >/dev/null
+  # Only regular files, directories and symlinks; no setuid/setgid; nothing writable but by us.
+  find "$tmp" \( -type s -o -type p -o -type b -o -type c \) -exec rm -f {} +
+  chmod -R u+rwX,go-w,ug-s "$tmp"
+  test -x "$tmp/usr/local/bin/python3" && test -x "$tmp/bin/sh"
+  mv "$tmp" "$target"
+fi
+ln -sfn "$id" "$store/current"
+echo "$target"

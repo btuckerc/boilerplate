@@ -6345,7 +6345,7 @@ def test_local_rootfs_builder_cli_validation_and_robustness(tmp_path):
         "case \"$cmd\" in\n"
         "  build)\n"
         "    [ \"${FAKE_BUILD_FAIL:-0}\" = 1 ] && exit 1\n"
-        "    echo \"${FAKE_IMAGE_ID:-sha256:abcdef0123456789abcdef0123456789}\"\n"
+        "    echo \"${FAKE_IMAGE_ID:-sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789}\"\n"
         "    ;;\n"
         "  create)\n"
         "    if [ \"$1\" = \"agent-run-local-rootfs:latest\" ]; then\n"
@@ -6392,7 +6392,7 @@ def test_local_rootfs_builder_cli_validation_and_robustness(tmp_path):
         return subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
 
     # 1. Happy path: builds from immutable image ID into immutable generation dir, excludes dev/, removes FIFO.
-    full_id = "sha256:abcdef0123456789abcdef0123456789"
+    full_id = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
     _make_rootfs_tar(tar_src)
     res = run_builder(FAKE_IMAGE_ID=full_id)
     assert res.returncode == 0, res.stderr
@@ -6469,7 +6469,7 @@ def test_local_rootfs_builder_cli_validation_and_robustness(tmp_path):
     assert "export" in log.read_text()
 
     # 5. Concurrent builders for a new ID serialize via flock and reuse the published generation.
-    conc_id = "sha256:99998888777766665555444433332222"
+    conc_id = "sha256:9999888877776666555544443333222299998888777766665555444433332222"
     log.write_text("")
     env_conc = {
         **os.environ,
@@ -6492,13 +6492,14 @@ def test_local_rootfs_builder_cli_validation_and_robustness(tmp_path):
     assert log.read_text().count("export ") == 1
 
     # 6. Failures never touch current and clean up temp dirs & containers.
+    export_fail_id = "sha256:2222222222223333000000000000000000000000000000000000000000000002"
     for case_env, corrupt in (
-        ({"FAKE_BUILD_FAIL": "1", "FAKE_IMAGE_ID": "sha256:1111111111112222"}, False),
+        ({"FAKE_BUILD_FAIL": "1", "FAKE_IMAGE_ID": "sha256:1111111111112222000000000000000000000000000000000000000000000001"}, False),
         ({"FAKE_IMAGE_ID": "sha256:../escape"}, False),
         ({"FAKE_IMAGE_ID": "sha256:12345"}, False),
-        ({"FAKE_EXPORT_FAIL": "1", "FAKE_IMAGE_ID": "sha256:2222222222223333"}, False),
-        ({"FAKE_IMAGE_ID": "sha256:3333333333334444"}, True),
-        ({"FAKE_SMOKE_FAIL": "1", "FAKE_IMAGE_ID": "sha256:4444444444445555"}, False),
+        ({"FAKE_EXPORT_FAIL": "1", "FAKE_IMAGE_ID": export_fail_id}, False),
+        ({"FAKE_IMAGE_ID": "sha256:3333333333334444000000000000000000000000000000000000000000000003"}, True),
+        ({"FAKE_SMOKE_FAIL": "1", "FAKE_IMAGE_ID": "sha256:4444444444445555000000000000000000000000000000000000000000000004"}, False),
     ):
         _make_rootfs_tar(tar_src, corrupt=corrupt)
         log.write_text("")
@@ -6508,7 +6509,7 @@ def test_local_rootfs_builder_cli_validation_and_robustness(tmp_path):
         assert not list(store.glob(".build-*")) and not list(store.glob(".current.*"))
         assert not list(work_tmp.iterdir())
         if case_env.get("FAKE_EXPORT_FAIL") == "1":
-            assert "rm -f fake-cid-sha256:2222222222223333" in log.read_text()
+            assert f"rm -f fake-cid-{export_fail_id}" in log.read_text()
 
 
 @pytest.mark.parametrize("shell", [False, True])
@@ -8374,6 +8375,491 @@ def test_local_rootfs_builder_lock_and_command_timeouts(tmp_path):
     assert res.returncode == 0, res.stderr
     built = Path(res.stdout.strip())
     assert built.is_dir() and (built / ".agent-run-image-id").read_text().strip() == digest_ok
+
+
+# --- Release-audit round-2 repair tests ---
+
+@pytest.mark.parametrize("lane,expected_before_deadline", [
+    ("ask", "ok"),
+    ("local", "blockers"),
+])
+def test_finalization_deadline_prevents_ok_or_blockers_after_profile_reread(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, lane, expected_before_deadline
+):
+    # Audit-2 item 1: finalization re-reads the OMP profile after the try block; if that re-read
+    # crosses the run deadline, the very last check before writing terminal state must turn
+    # ok/blockers into timeout and never leave an ok/blockers receipt on disk.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    if lane == "local":
+        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+
+    clock = [5000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    snap_calls = [0]
+
+    def slow_profile_snapshot():
+        snap_calls[0] += 1
+        if snap_calls[0] == 2:
+            # Finalization profile re-read crosses the 10 s deadline while returning unchanged inputs.
+            clock[0] += 25.0
+        return {"local_profile_inputs": {"config.yml": "same"}}
+
+    monkeypatch.setattr(runner, "profile_snapshot", slow_profile_snapshot)
+
+    model = "test-local"
+    payload = (
+        {"paths": [], "checks_run": [], "summary": "all good", "blockers": []}
+        if lane == "ask"
+        else {"paths": [], "checks_run": [], "summary": "blocked", "blockers": ["need input"]}
+    )
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-fin"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        if meta.get("local_shell"):
+            _tar(run_path / "child-export.tar", [
+                ("sessions/2026_s-fin.jsonl", "file", transcript_bytes),
+                (".export-complete", "fifo", b""),
+            ])
+        else:
+            sess = run_path / "child/sessions"
+            sess.mkdir(parents=True, exist_ok=True)
+            (sess / "2026_s-fin.jsonl").write_bytes(transcript_bytes)
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-finalization-{lane}-{expected_before_deadline}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    argv = (
+        ["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"]
+        if lane == "ask"
+        else ["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10"]
+    )
+    code = runner.main(argv)
+    assert code == 1
+    assert snap_calls[0] == 2
+    meta_path = next(runs_dir.glob("*/meta.json"))
+    meta = json.loads(meta_path.read_text())
+    assert meta["state"] == "timeout", meta
+    assert not (meta_path.parent / "result.json").exists()
+    index_records = [json.loads(line) for line in (runs_dir / "index.jsonl").read_text().splitlines() if line.strip()]
+    assert index_records[-1]["state"] == "timeout"
+
+
+def test_finalization_deadline_covers_audit_receipt_and_preserves_profile_tamper(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe
+):
+    # Audit-2 item 1 (structural coverage):
+    # 1a. Audit lane crossing the deadline before finalization writes state=timeout and invalidates result.json.
+    env, packet = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
+
+    clock = [9000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    real_audit_receipt = runner.audit_receipt
+
+    def slow_audit_receipt(*args, **kwargs):
+        receipt = real_audit_receipt(*args, **kwargs)
+        assert receipt["accepted"] is True and receipt["verdict"] == "PASS"
+        clock[0] += 5000.0  # cross audit deadline before finalization writes terminal state
+        return receipt
+
+    monkeypatch.setattr(runner, "audit_receipt", slow_audit_receipt)
+    runs_audit = tmp_path / "runs-audit-deadline"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_audit))
+    assert runner.main(["audit", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo), "--timeout", "10"]) == 1
+    meta_path = next(runs_audit.glob("*/meta.json"))
+    meta = json.loads(meta_path.read_text())
+    assert meta["state"] == "timeout", meta
+    receipt = json.loads((meta_path.parent / "result.json").read_text())
+    assert receipt["accepted"] is False and receipt["verdict"] == "UNVERIFIED", receipt
+
+    # 1b. If profile re-read BOTH crosses the deadline AND detects tampering, unverified wins (never masked by timeout).
+    home = tmp_path / "home-tamper"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller-tamper"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    clock[0] = 1000.0
+    snaps = [0]
+
+    def tamper_and_expire():
+        snaps[0] += 1
+        if snaps[0] == 2:
+            clock[0] += 50.0
+            return {"local_profile_inputs": {"config.yml": "tampered"}}
+        return {"local_profile_inputs": {"config.yml": "original"}}
+
+    monkeypatch.setattr(runner, "profile_snapshot", tamper_and_expire)
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": "test-local", "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps({"paths": [], "checks_run": [], "summary": "ok", "blockers": []})}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/test-local", "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-tamper"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-tamper.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_tamper = tmp_path / "runs-tamper-deadline"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_tamper))
+    assert runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(packet), "--timeout", "10"]) == 1
+    meta_tamper = json.loads(next(runs_tamper.glob("*/meta.json")).read_text())
+    assert meta_tamper["state"] == "unverified", meta_tamper
+    assert any("profile integrity" in issue for issue in meta_tamper["verification"]["issues"])
+
+
+@pytest.mark.parametrize("case,abort_phase,expected_state,expected_issue", [
+    ("other_model_before_export_deadline", "export", "unverified", "local events model mismatch"),
+    ("wrong_provider_before_export_deadline", "export", "unverified", "local events model mismatch"),
+    ("prohibited_tool_before_export_deadline", "export", "unverified", "prohibited tool in events: web_search"),
+    ("other_model_mid_verify_deadline", "verify", "unverified", "local events model mismatch"),
+    ("clean_with_truncated_tail_before_export_deadline", "export", "timeout", None),
+])
+def test_local_deadline_runs_bounded_events_integrity_scan(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, case, abort_phase, expected_state, expected_issue
+):
+    # Audit-2 item 2: when the run deadline aborts export or verification, a bounded integrity-only
+    # pass over events.jsonl already on disk still catches model/provider mismatches and prohibited
+    # tools and records unverified (never hiding them behind timeout).
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    model = "test-local"
+    good_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "toolUse",
+        "content": [{"type": "text", "text": "checking"}],
+    }
+    if case == "other_model_before_export_deadline":
+        events_lines = [
+            json.dumps({"type": "session", "id": "s1"}),
+            json.dumps({"type": "message_end", "message": dict(good_msg, model="cloud-other-model")}),
+        ]
+    elif case == "wrong_provider_before_export_deadline":
+        events_lines = [
+            json.dumps({"type": "session", "id": "s1"}),
+            json.dumps({"type": "message_end", "message": dict(good_msg, provider="openai")}),
+        ]
+    elif case == "prohibited_tool_before_export_deadline":
+        events_lines = [
+            json.dumps({"type": "session", "id": "s1"}),
+            json.dumps({"type": "tool_execution_start", "toolName": "web_search"}),
+        ]
+    elif case == "other_model_mid_verify_deadline":
+        # 100 clean lines first, then a mismatched assistant event after the deadline triggers mid-scan.
+        events_lines = [json.dumps({"type": "session", "id": "s1"})]
+        events_lines.extend(json.dumps({"type": "message_update", "delta": {"text": f"step {i}"}}) for i in range(100))
+        events_lines.append(json.dumps({"type": "message_end", "message": dict(good_msg, model="other-late-model")}))
+    else:  # clean_with_truncated_tail_before_export_deadline
+        events_lines = [
+            json.dumps({"type": "session", "id": "s1"}),
+            json.dumps({"type": "message_end", "message": good_msg}),
+            '{"type": "message_update", "truncated": ',  # partial line from kill on deadline
+        ]
+    events_text = "\n".join(events_lines) + "\n"
+
+    clock = [3000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s1.jsonl", "file", b""),
+            (".export-complete", "fifo", b""),
+        ])
+        if abort_phase == "export":
+            # Deadline expires right as execute finishes, aborting extract_child_export.
+            clock[0] += 50.0
+            return -15, "timeout"
+        return 0, None
+
+    if abort_phase == "verify":
+        real_jsonl = runner.jsonl
+
+        def expire_mid_events(path, issues, **kw):
+            for idx, rec in enumerate(real_jsonl(path, issues, **kw), 1):
+                if str(path).endswith("events.jsonl") and idx == 30:
+                    clock[0] += 50.0  # expire before line 102 is reached by verify_local
+                yield rec
+
+        monkeypatch.setattr(runner, "jsonl", expire_mid_events)
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-{case}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    assert code == 1
+    meta = json.loads(next(runs_dir.glob("*/meta.json")).read_text())
+    assert meta["state"] == expected_state, (case, meta)
+    if expected_issue is not None:
+        assert expected_issue in meta["verification"]["issues"], (case, meta)
+    else:
+        assert not any("model mismatch" in i or "prohibited tool" in i for i in meta["verification"]["issues"])
+
+
+def test_scan_local_events_integrity_respects_record_and_byte_caps(tmp_path):
+    # Direct unit test of scan_local_events_integrity bounds: caps stop the scan cleanly.
+    run = tmp_path / "run"
+    run.mkdir()
+    meta = {"lane": "ask", "model": "test-local"}
+    filler = json.dumps({"type": "message_update", "delta": {"text": "x" * 20}}) + "\n"
+    bad = json.dumps({
+        "type": "message_end",
+        "message": {"role": "assistant", "provider": "vllm", "model": "other-model", "content": []},
+    }) + "\n"
+    (run / "events.jsonl").write_text(filler * 10 + bad)
+    # Record cap before line 11 stops cleanly with no findings; cap >= 11 catches it.
+    assert runner.scan_local_events_integrity(run, meta, max_records=5) == []
+    assert runner.scan_local_events_integrity(run, meta, max_records=20) == ["local events model mismatch"]
+    # Byte cap before the bad line stops cleanly; larger byte cap catches it.
+    assert runner.scan_local_events_integrity(run, meta, max_bytes=len(filler) * 5) == []
+    assert runner.scan_local_events_integrity(run, meta, max_bytes=len(filler) * 20 + len(bad)) == [
+        "local events model mismatch"
+    ]
+
+
+def test_local_rootfs_builder_refuses_short_or_malformed_digests(tmp_path, monkeypatch):
+    # Audit-2 item 3: builder accepts and records only full sha256:<64 hex>, matching local_rootfs();
+    # short or prefixless digests are refused with no publish and no reuse.
+    script = BIN / "executable_agent-run-local-rootfs"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    xdg_data = tmp_path / "xdg"
+    work_tmp = tmp_path / "tmp"
+    work_tmp.mkdir()
+    store = xdg_data / "agent-run/local-rootfs"
+    log = tmp_path / "docker.log"
+    tar_src = tmp_path / "export.tar"
+    _make_rootfs_tar(tar_src)
+
+    (fake_bin / "docker").write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {str(log)!r}\n"
+        "cmd=$1; shift\n"
+        "case \"$cmd\" in\n"
+        "  build) echo \"${FAKE_IMAGE_ID}\" ;;\n"
+        "  create) echo \"fake-cid-$1\" ;;\n"
+        "  export) cat \"$FAKE_EXPORT_TAR\" ;;\n"
+        "  rm) exit 0 ;;\n"
+        "esac\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    (fake_bin / "bwrap").write_text("#!/bin/sh\nexit 0\n")
+    (fake_bin / "bwrap").chmod(0o755)
+
+    def run_builder(**extra_env):
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "XDG_DATA_HOME": str(xdg_data),
+            "TMPDIR": str(work_tmp),
+            "FAKE_EXPORT_TAR": str(tar_src),
+            **extra_env,
+        }
+        return subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
+
+    # First publish a valid full-digest generation and verify local_rootfs() accepts it.
+    valid_digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    res = run_builder(FAKE_IMAGE_ID=valid_digest)
+    assert res.returncode == 0, res.stderr
+    valid_gen = Path(res.stdout.strip())
+    assert (valid_gen / ".agent-run-image-id").read_text().strip() == valid_digest
+    monkeypatch.delenv("AGENT_RUN_LOCAL_ROOTFS", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    assert runner.local_rootfs() == valid_gen.resolve()
+
+    # Seed a directory whose .agent-run-image-id matches a short 32-hex digest to prove no reuse either.
+    short_32 = "sha256:abcdef0123456789abcdef0123456789"
+    seeded_short = store / "abcdef012345-seeded"
+    shutil.copytree(valid_gen, seeded_short)
+    (seeded_short / ".agent-run-image-id").write_text(short_32 + "\n")
+
+    bad_digests = [
+        "sha256:abcdef012345",  # 12 hex
+        short_32,  # 32 hex (with matching dir in store!)
+        "sha256:" + ("a" * 63),  # 63 hex
+        "sha256:" + ("a" * 65),  # 65 hex
+        "0123456789abcdef" * 4,  # 64 hex without sha256: prefix
+    ]
+    for bad in bad_digests:
+        log.write_text("")
+        res = run_builder(FAKE_IMAGE_ID=bad)
+        assert res.returncode != 0, f"expected refusal for {bad!r}"
+        assert res.stdout.strip() == "", res.stdout
+        assert "invalid image id" in res.stderr, res.stderr
+        assert "create" not in log.read_text() and "export" not in log.read_text()
+        assert os.readlink(store / "current") == valid_gen.name
+        assert not list(store.glob(".build-*")) and not list(store.glob(".current.*"))
+        assert not list(work_tmp.iterdir())
+
+
+def test_local_rootfs_builder_group_cancel_stops_long_step_and_releases_lock(tmp_path):
+    # Audit-2 item 4: timed build steps stay in the builder's process group (timeout --foreground),
+    # so a process-group signal stops a stubbed long step promptly, cleans up, and releases .publish.lock.
+    import fcntl
+    import signal as sig_mod
+
+    script = BIN / "executable_agent-run-local-rootfs"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    xdg_data = tmp_path / "xdg"
+    work_tmp = tmp_path / "tmp"
+    work_tmp.mkdir()
+    store = xdg_data / "agent-run/local-rootfs"
+    log = tmp_path / "docker.log"
+    tar_src = tmp_path / "export.tar"
+    _make_rootfs_tar(tar_src)
+
+    (fake_bin / "docker").write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {str(log)!r}\n"
+        "cmd=$1; shift\n"
+        "case \"$cmd\" in\n"
+        "  build)\n"
+        "    if [ \"${HANG_STEP:-}\" = build ]; then\n"
+        "      echo \"$$\" > \"$READY_FILE\"\n"
+        "      exec sleep 30\n"
+        "    fi\n"
+        "    echo \"${FAKE_IMAGE_ID}\"\n"
+        "    ;;\n"
+        "  create)\n"
+        "    echo \"fake-cid-$1\"\n"
+        "    ;;\n"
+        "  export)\n"
+        "    if [ \"${HANG_STEP:-}\" = export ]; then\n"
+        "      echo \"$$\" > \"$READY_FILE\"\n"
+        "      exec sleep 30\n"
+        "    fi\n"
+        "    cat \"$FAKE_EXPORT_TAR\"\n"
+        "    ;;\n"
+        "  rm) exit 0 ;;\n"
+        "esac\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    (fake_bin / "bwrap").write_text("#!/bin/sh\nexit 0\n")
+    (fake_bin / "bwrap").chmod(0o755)
+
+    for step in ("build", "export"):
+        ready = tmp_path / f"ready-{step}"
+        log.write_text("")
+        digest = f"sha256:{'aa' if step == 'build' else 'bb'}" + ("11" * 31)
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "XDG_DATA_HOME": str(xdg_data),
+            "TMPDIR": str(work_tmp),
+            "FAKE_EXPORT_TAR": str(tar_src),
+            "FAKE_IMAGE_ID": digest,
+            "HANG_STEP": step,
+            "READY_FILE": str(ready),
+            "AGENT_RUN_ROOTFS_BUILD_TIMEOUT": "60",
+            "AGENT_RUN_ROOTFS_CMD_TIMEOUT": "60",
+            "AGENT_RUN_ROOTFS_KILL_GRACE": "0.2",
+        }
+        proc = subprocess.Popen(
+            ["sh", str(script)],
+            env=env,
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_until = time.monotonic() + 5.0
+            while (not ready.exists() or not ready.read_text().strip()) and time.monotonic() < wait_until:
+                assert proc.poll() is None, f"builder exited early during {step}"
+                time.sleep(0.02)
+            assert ready.exists() and ready.read_text().strip(), f"{step} never started"
+            step_pid = int(ready.read_text().strip())
+
+            t0 = time.monotonic()
+            os.killpg(proc.pid, sig_mod.SIGTERM)
+            _out, err = proc.communicate(timeout=5)
+            elapsed = time.monotonic() - t0
+        finally:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, sig_mod.SIGKILL)
+                proc.wait(timeout=5)
+
+        assert proc.returncode != 0, (step, err)
+        assert elapsed < 3.0, (step, elapsed, err)
+        # Stubbed long step process must be gone (not orphaned in a separate process group).
+        deadline_dead = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline_dead:
+            try:
+                os.kill(step_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.02)
+        assert not alive, f"stubbed {step} pid {step_pid} survived group SIGTERM"
+        assert not list(work_tmp.iterdir())
+        if store.exists():
+            assert not list(store.glob(".build-*")) and not list(store.glob(".current.*"))
+        lock_file = store / ".publish.lock"
+        if lock_file.exists():
+            with open(lock_file, "r+") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+        if step == "export":
+            assert f"rm -f fake-cid-{digest}" in log.read_text(), log.read_text()
+
 
 
 

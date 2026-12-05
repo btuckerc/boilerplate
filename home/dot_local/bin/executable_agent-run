@@ -158,6 +158,8 @@ LOCAL_OMP_TIMEOUT_EXIT = 124  # SHELL_LAUNCHER signals OMP ran at least its --ma
 LOCAL_STREAM_BUDGET = 128 * 1024 * 1024
 LOCAL_FILE_LIMIT = 256 * 1024 * 1024
 LOCAL_MAX_JSONL_RECORDS = 500_000  # Local transcripts so far peak near 75,000 records
+LOCAL_INTEGRITY_SCAN_MAX_RECORDS = 100_000
+LOCAL_INTEGRITY_SCAN_MAX_BYTES = 64 * 1024 * 1024
 MAX_JSONL_ISSUES = 20
 RELAY_MAX_CONNECTIONS = 4  # concurrent model connections per run; the server batches 4
 RELAY_IDLE_SECONDS = 1200  # a connection silent this long in both directions is closed
@@ -2697,6 +2699,80 @@ def omp_offered_tools(omp_cmd):
     return found[0] if len(found) == 1 else None
 
 
+def _check_local_event_integrity(record, model, allowed, flag):
+    """Check one Local events.jsonl record for model/provider mismatch or prohibited tools."""
+    message = record.get("message")
+    if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
+        if message.get("model") != model or message.get("provider") != "vllm":
+            flag("local events model mismatch")
+    for part in event_parts(record):  # assistant messages nested anywhere (agent_end.messages, ...)
+        if part.get("role") == "assistant" and (
+                ("model" in part and (part.get("model") != model or part.get("provider") != "vllm"))
+                or ("provider" in part and part.get("provider") != "vllm")):
+            flag("local events model mismatch")
+    tools_ok = True
+    for name in event_tool_names(record):
+        if name not in allowed:
+            tools_ok = False
+            flag("prohibited tool in events: " + str(name))
+    return tools_ok
+
+
+def scan_local_events_integrity(run, meta, *, cancelled=None,
+                                max_records=LOCAL_INTEGRITY_SCAN_MAX_RECORDS,
+                                max_bytes=LOCAL_INTEGRITY_SCAN_MAX_BYTES):
+    """Bounded integrity-only pass over events.jsonl already on disk.
+
+    Capped by records and bytes, never by an expired run deadline, so a deadline aborting
+    export or verification cannot hide a model/provider mismatch or prohibited tool already
+    captured in events.jsonl.
+    """
+    path = run / "events.jsonl"
+    if not path.is_file():
+        return []
+    allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
+    model = meta.get("model")
+    found = []
+    seen = set()
+
+    def flag(issue):
+        issue = issue[:200]
+        if issue not in seen and len(seen) < MAX_JSONL_ISSUES:
+            seen.add(issue)
+            found.append(issue)
+
+    try:
+        with open_read(path) as src:
+            total = 0
+            n = 0
+            while total < max_bytes and n < max_records:
+                if n % 64 == 0 and cancelled is not None and cancelled():
+                    return []
+                remaining = max_bytes - total
+                limit = min(MAX_JSONL_LINE + 1, remaining + 1)
+                line = src.readline(limit)
+                if not line:
+                    break
+                n += 1
+                total += len(line)
+                if len(line) >= 65536 and cancelled is not None and cancelled():
+                    return []
+                if len(line) > MAX_JSONL_LINE or total > max_bytes:
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeError, RecursionError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                _check_local_event_integrity(record, model, allowed, flag)
+    except (OSError, ValueError):
+        pass
+    return found
+
+
 def verify_local(run, meta, *, deadline=None, cancelled=None):
     verification = blank_verification()
     argv = meta.get("sandbox_argv", [])
@@ -2749,16 +2825,8 @@ def verify_local(run, meta, *, deadline=None, cancelled=None):
             total = usage.get("totalTokens", 0) if isinstance(usage, dict) else 0
             tokens += total if isinstance(total, int) and not isinstance(total, bool) else 0
             last = message
-            if message.get("model") != meta["model"] or message.get("provider") != "vllm":
-                flag("local events model mismatch")
-        for part in event_parts(record):  # assistant messages nested anywhere (agent_end.messages, ...)
-            if part.get("role") == "assistant" and "model" in part and (
-                    part.get("model") != meta["model"] or part.get("provider") != "vllm"):
-                flag("local events model mismatch")
-        for name in event_tool_names(record):
-            if name not in allowed:
-                tools_clean = False
-                flag("prohibited tool in events: " + str(name))
+        if not _check_local_event_integrity(record, meta["model"], allowed, flag):
+            tools_clean = False
     if not count:
         issues.append("local events have no assistant output")
     if len(sessions) == 1:
@@ -4096,8 +4164,18 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         if limit_issue:
             meta["verification"]["issues"].append(str(exc))
         meta["error"] = meta.get("error") or str(exc)
-        integrity_issue = omp and meta["verification"] is not initial_verification and has_local_integrity_issue(meta["verification"])
         cancelled_now = is_cancelled()
+        events_integrity_issues = []
+        if (omp and (isinstance(exc, TimeoutError) or terminal == "timeout")
+                and terminal != "cancelled" and not cancelled_now):
+            events_integrity_issues = scan_local_events_integrity(run, meta, cancelled=is_cancelled)
+            for issue in events_integrity_issues:
+                if issue not in meta["verification"]["issues"]:
+                    meta["verification"]["issues"].append(issue)
+            cancelled_now = is_cancelled()
+        integrity_issue = bool(events_integrity_issues) or (
+            omp and meta["verification"] is not initial_verification and has_local_integrity_issue(meta["verification"])
+        )
         if integrity_issue and terminal != "cancelled" and not cancelled_now:
             terminal = "unverified"
         elif cancelled_now:
@@ -4146,7 +4224,15 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     terminal = "unverified"
         if interrupted[0] or (run / "cancel.requested").exists():
             terminal = "cancelled"
-        meta.update(state=terminal or "failed", ended_at=now(), exit_code=child_code)
+        state = terminal or "failed"
+        if state in {"ok", "blockers"} and time.monotonic() >= deadline:
+            state = "timeout"
+            meta["error"] = meta.get("error") or "Run deadline exceeded before finalization"
+            if lane != "audit":
+                result = None
+                with contextlib.suppress(OSError):
+                    (run / "result.json").unlink()
+        meta.update(state=state, ended_at=now(), exit_code=child_code)
         atomic_json(run / "meta.json", meta)
         if lane == "audit":
             if not isinstance(result, dict):

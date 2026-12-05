@@ -88,7 +88,7 @@ run_timed() {
   limit=$2
   shift 2
   rc=0
-  timeout -k "$kill_grace" "$limit" "$@" 9>&- || rc=$?
+  timeout --foreground -k "$kill_grace" "$limit" "$@" 9>&- || rc=$?
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "agent-run-local-rootfs: $label timed out after ${limit}s" >&2
   fi
@@ -205,7 +205,7 @@ cleanup() {
   # Release the publication lock before bounded container cleanup so a docker stall never holds it.
   exec 9>&- 2>/dev/null || true
   if [ -n "$cid" ]; then
-    timeout -k "$kill_grace" "$cmd_timeout" docker rm -f "$cid" >/dev/null 2>&1 || true
+    timeout --foreground -k "$kill_grace" "$cmd_timeout" docker rm -f "$cid" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -224,23 +224,23 @@ build_out=$(run_timed "docker build" "$build_timeout" docker build -q -t agent-r
 case "$build_out" in
   sha256:*)
     raw_id=${build_out#sha256:}
-    image_id="sha256:$raw_id"
     ;;
   *)
-    raw_id=$build_out
-    image_id=$raw_id
-    ;;
-esac
-case "$raw_id" in
-  ""|*[!0-9a-fA-F]*)
-    echo "agent-run-local-rootfs: invalid image id: $build_out" >&2
+    echo "agent-run-local-rootfs: invalid image id (expected sha256:<64 hex>): $build_out" >&2
     exit 1
     ;;
 esac
-if [ "${#raw_id}" -lt 12 ]; then
-  echo "agent-run-local-rootfs: invalid image id (expected at least 12 hex): $build_out" >&2
+case "$raw_id" in
+  ""|*[!0123456789abcdefABCDEF]*)
+    echo "agent-run-local-rootfs: invalid image id (expected sha256:<64 hex>): $build_out" >&2
+    exit 1
+    ;;
+esac
+if [ "${#raw_id}" -ne 64 ]; then
+  echo "agent-run-local-rootfs: invalid image id (expected sha256:<64 hex>): $build_out" >&2
   exit 1
 fi
+image_id="sha256:$raw_id"
 rest=${raw_id#????????????}
 id=${raw_id%"$rest"}
 

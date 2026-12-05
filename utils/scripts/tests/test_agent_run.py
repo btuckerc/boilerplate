@@ -196,18 +196,39 @@ def require_shell_sandbox(monkeypatch, *, need_scope=True):
     return rootfs
 
 
+class _FakeProbePopen:
+    def __init__(self, returncode=0, stderr=b"", *, hang=False):
+        import io
+        self.pid = 0
+        self.returncode = None if hang else returncode
+        self.stderr = io.BytesIO(stderr if isinstance(stderr, bytes) else stderr.encode())
+        self.killed = False
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            self.returncode = -9
+        return self.returncode
+
+
 @pytest.fixture
 def mocked_bwrap_probe(tmp_path, monkeypatch):
-    which, run = shutil.which, subprocess.run
+    which, popen = shutil.which, subprocess.Popen
     monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: "/fake/bwrap" if name == "bwrap" else which(name, *a, **kw))
 
     def probe(command, *args, **kwargs):
-        if command[0] == "/fake/bwrap":
+        if command and command[0] == "/fake/bwrap":
             assert command[-1] == "/bin/true"
-            return subprocess.CompletedProcess(command, 0)
-        return run(command, *args, **kwargs)
+            return _FakeProbePopen(0)
+        return popen(command, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", probe)
+    monkeypatch.setattr(subprocess, "Popen", probe)
     # The shell consult's host prerequisites (systemd user scope, rootfs, /run/user tmpfs) are
     # covered by the real-sandbox tests; mocked launches must not need them (macOS, containers, CI).
     monkeypatch.setattr(runner, "probe_scope", lambda **kw: None)
@@ -2550,7 +2571,8 @@ def test_local_profile_integrity_preserves_failure_states(repo, environment, mon
     monkeypatch.setattr(runner, "execute", finish)
     assert runner.main(["local", "--repo", str(repo), "--brief", str(brief)]) == 1
     _, meta = last_run(environment)
-    assert meta["state"] == ("unverified" if terminal in {"ok", "blockers"} else terminal)
+    # Profile integrity failure is an integrity issue: overrides timeout and every non-cancelled state; cancelled still wins.
+    assert meta["state"] == ("cancelled" if terminal == "cancelled" else "unverified")
     assert any("profile integrity" in issue for issue in meta["verification"]["issues"])
 
 
@@ -2559,8 +2581,8 @@ def test_local_never_falls_back_without_bwrap(tmp_path, monkeypatch, missing):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: None if missing else "/fake/bwrap")
     monkeypatch.setattr(runner, "git", lambda *args: str(tmp_path / "worktree" / ".git").encode())
-    monkeypatch.setattr(runner.subprocess, "run",
-                        lambda *args, **kwargs: subprocess.CompletedProcess(args, 1, "", "probe denied"))
+    monkeypatch.setattr(runner.subprocess, "Popen",
+                        lambda *args, **kwargs: _FakeProbePopen(1, b"probe denied"))
     (tmp_path / "run").mkdir()
     with pytest.raises(RuntimeError, match="refusing unsandboxed"):
         runner.local_sandbox(tmp_path / "worktree", tmp_path / "run")
@@ -3876,7 +3898,7 @@ def test_r7_local_restores_no_resolver_under_run(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(Path, "is_file", lambda path: kind in {"file", "outside-run"} if path == resolver else original_is_file(path))
     monkeypatch.setattr(runner.shutil, "which", lambda *_, **__: "/usr/bin/bwrap")
     monkeypatch.setattr(runner, "git", lambda *args, **kwargs: str(tmp_path / "worker" / ".git").encode())
-    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: type("Result", (), {"returncode": 0})())
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *args, **kwargs: _FakeProbePopen(0))
     command = runner.local_sandbox(worker, run)
     bindings = [command[i:i + 3] for i, token in enumerate(command) if token == "--ro-bind"]
     # No network inside, so no resolver is restored: nothing is bound back into the private /run.
@@ -5108,13 +5130,16 @@ def test_relay_target_refuses_an_ipv6_zone_id():
 
 
 def test_local_ask_inlines_a_brief_anywhere_and_never_binds_its_directory(tmp_path, environment, monkeypatch):
-    env, brief = environment
+    env, _ = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    via_proc = Path("/proc/self/root") / brief.relative_to("/")
+    # Regular file in a hidden dir under HOME (which local_input would refuse): inlined, never mounted.
+    outside_brief = (home / ".config").resolve() / "brief.md"
+    outside_brief.parent.mkdir(parents=True, exist_ok=True)
+    outside_brief.write_text("brief outside export\n")
     sandboxes = []
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     monkeypatch.setattr(runner, "probe_scope", lambda **kw: None)
@@ -5123,7 +5148,7 @@ def test_local_ask_inlines_a_brief_anywhere_and_never_binds_its_directory(tmp_pa
     monkeypatch.setattr(runner, "execute", lambda *a, **k: (_ for _ in ()).throw(ValueError("inspected")))
     export = tmp_path / "export"
     export.mkdir()
-    runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(via_proc)])
+    runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(outside_brief)])
     assert sandboxes and sandboxes[0][3] == []
 
 
@@ -5363,7 +5388,7 @@ def test_local_sandbox_refuses_an_input_inside_the_profile(tmp_path, monkeypatch
 
 def test_local_sandbox_skips_a_mise_shim_and_refuses_dotdot(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.shutil, "which", lambda *a, **k: "/usr/bin/bwrap" if a[0] == "bwrap" else None)
-    monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **k: _FakeProbePopen(0))
     shims, real = tmp_path / "shims", tmp_path / "install"
     shims.mkdir()
     real.mkdir()
@@ -7440,41 +7465,58 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
     assert meta["state"] == "unverified" and meta["verification"]["tools_ok"] is False, meta
 
     # Case 4: input-extraction probe consuming the run deadline -> timeout; hitting only its 60s cap -> failed.
-    real_run = subprocess.run
-    seen_timeouts = []
-    def probe_timeout(command, *args, **kwargs):
-        if command[0] == "/fake/bwrap":
-            seen_timeouts.append(kwargs.get("timeout"))
-            raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 1))
-        return real_run(command, *args, **kwargs)
-    monkeypatch.setattr(subprocess, "run", probe_timeout)
+    real_popen = subprocess.Popen
+    clock = [2000.0]
+    probe_waits = []
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    def fake_sleep(dt):
+        clock[0] += max(dt, 0.5)
+
+    monkeypatch.setattr(runner.time, "sleep", fake_sleep)
+
+    def probe_hang(command, *args, **kwargs):
+        if command and command[0] == "/fake/bwrap":
+            start = clock[0]
+            proc = _FakeProbePopen(hang=True)
+            real_kill = proc.kill
+
+            def record_kill():
+                probe_waits.append(clock[0] - start)
+                real_kill()
+
+            proc.kill = record_kill
+            return proc
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", probe_hang)
     runs4 = tmp_path / "runs-shell-probe-deadline"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs4))
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
     assert code == 1
     meta = latest_meta(runs4)
     assert meta["state"] == "timeout", meta
-    assert seen_timeouts[-1] <= 10
+    assert len(probe_waits) == 1 and 10 <= probe_waits[0] < 12
 
     # Case 5: worker bwrap probe hitting its 60 s cap in an 1800 s run -> failed (not timeout).
-    seen_timeouts.clear()
+    probe_waits.clear()
     runs5 = tmp_path / "runs-worker-probe-cap"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs5))
     code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "1800"])
     assert code == 1
     meta = latest_meta(runs5)
     assert meta["state"] == "failed", meta
-    assert seen_timeouts == [60]
+    assert len(probe_waits) == 1 and 60 <= probe_waits[0] < 62
 
     # Case 5b: worker bwrap probe consuming a short run deadline (10 s) -> timeout.
-    seen_timeouts.clear()
+    probe_waits.clear()
     runs5b = tmp_path / "runs-worker-probe-deadline"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs5b))
     code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10"])
     assert code == 1
     meta = latest_meta(runs5b)
     assert meta["state"] == "timeout", meta
-    assert len(seen_timeouts) == 1 and seen_timeouts[0] <= 10
+    assert len(probe_waits) == 1 and 10 <= probe_waits[0] < 12
 
 
 def test_local_scope_probe_deadline_and_cap(tmp_path, environment, monkeypatch):
@@ -7701,17 +7743,17 @@ def test_local_worker_and_nonshell_relay_without_xdg_runtime_dir(tmp_path, repo,
     # Track bwrap probe calls and clean up any relay socket dirs created by model_relay.
     probes = []
     created_relay_dirs = []
-    real_run = subprocess.run
-    def spy_run(cmd, *a, **kw):
+    real_popen = subprocess.Popen
+    def spy_popen(cmd, *a, **kw):
         if cmd and cmd[0] == "/fake/bwrap" and cmd[-1] == "/bin/true":
             probes.append(list(cmd))
             # Extract the host socket path bound to RELAY_INSIDE.
             for i in range(len(cmd) - 2):
                 if cmd[i] == "--ro-bind" and cmd[i + 2] == runner.RELAY_INSIDE:
                     created_relay_dirs.append(Path(cmd[i + 1]).parent)
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        return real_run(cmd, *a, **kw)
-    monkeypatch.setattr(subprocess, "run", spy_run)
+            return _FakeProbePopen(0)
+        return real_popen(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
     monkeypatch.setattr(runner, "execute", lambda *a, **kw: (0, "failed"))
 
     try:
@@ -9294,6 +9336,603 @@ def test_local_decision_time_and_final_deadline_check_ordering(
     assert code_exact == 1 and meta_exact["state"] == "timeout", meta_exact
     assert meta_exact["decided_at"] == meta_exact["deadline_at"]
     assert not (run_exact / "result.json").exists()
+
+
+# --- Release-audit round-4 repair tests ---
+
+def test_decide_receipt_state_table():
+    # Audit-4 contract: exhaustive table over candidate x timing x integrity_issue x cancelled.
+    import datetime as dt
+
+    start_mono = 1000.0
+    timeout_s = 10.0
+    deadline = start_mono + timeout_s
+    start_utc = dt.datetime(2026, 12, 5, 12, 0, 0, tzinfo=dt.timezone.utc)
+    deadline_utc = start_utc + dt.timedelta(seconds=timeout_s)
+    deadline_iso = deadline_utc.isoformat(timespec="microseconds")
+
+    candidates = (None, "ok", "blockers", "failed", "unverified", "timeout", "cancelled")
+    timings = (
+        ("on_time", deadline - 2.5),
+        ("exact", deadline),
+        ("late", deadline + 3.25),
+    )
+
+    for candidate in candidates:
+        for timing_name, now_mono in timings:
+            for integrity_issue in (False, True):
+                for cancelled in (False, True):
+                    state, decided_at, late = runner.decide_receipt_state(
+                        candidate,
+                        integrity_issue=integrity_issue,
+                        cancelled=cancelled,
+                        start_mono=start_mono,
+                        start_utc=start_utc,
+                        deadline=deadline,
+                        deadline_utc=deadline_utc,
+                        now_mono=now_mono,
+                    )
+                    if cancelled or candidate == "cancelled":
+                        expected = "cancelled"
+                    elif integrity_issue:
+                        expected = "unverified"
+                    elif timing_name in {"exact", "late"}:
+                        expected = "timeout"
+                    else:
+                        expected = candidate or "failed"
+                    assert state == expected, (candidate, timing_name, integrity_issue, cancelled, state)
+                    if timing_name == "on_time":
+                        assert late is False
+                        assert decided_at <= deadline_iso
+                    elif timing_name == "exact":
+                        assert late is True
+                        assert decided_at == deadline_iso
+                    else:
+                        assert late is True
+                        assert decided_at > deadline_iso
+
+    # Sub-microsecond on-time decision clamps decided_at <= deadline_at without mislabeling as late.
+    state, decided_at, late = runner.decide_receipt_state(
+        "ok", integrity_issue=False, cancelled=False,
+        start_mono=start_mono, start_utc=start_utc,
+        deadline=deadline, deadline_utc=deadline_utc,
+        now_mono=deadline - 1e-9,
+    )
+    assert state == "ok" and late is False and decided_at <= deadline_iso
+
+
+@pytest.mark.parametrize("lane", ["ask", "local"])
+def test_late_setup_failure_becomes_timeout_with_decided_after_deadline(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, lane
+):
+    # Audit-4 item 3: a setup failure after the run deadline (e.g. 2s wait on a 1s deadline)
+    # must become timeout with decided_at > deadline_at, not failed.
+    import datetime as dt
+
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+
+    def run_case(tag, wait_seconds):
+        clock = [6000.0]
+        monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+        def slow_fail():
+            clock[0] += wait_seconds
+            raise RuntimeError("local vLLM endpoint is not answering: readiness failed")
+
+        monkeypatch.setattr(runner, "local_configuration", slow_fail)
+        runs_dir = tmp_path / f"runs-setup-{lane}-{tag}"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+        argv = (
+            ["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1"]
+            if lane == "ask"
+            else ["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "1"]
+        )
+        code = runner.main(argv)
+        meta_path = next(runs_dir.glob("*/meta.json"))
+        return code, json.loads(meta_path.read_text()), meta_path.parent
+
+    # Late setup failure (2s wait on 1s deadline) -> timeout with decided_at > deadline_at.
+    code_late, meta_late, run_late = run_case("late", 2.0)
+    assert code_late == 1 and meta_late["state"] == "timeout", meta_late
+    assert dt.datetime.fromisoformat(meta_late["decided_at"]) > dt.datetime.fromisoformat(meta_late["deadline_at"])
+    assert meta_late["ended_at"] == meta_late["decided_at"]
+    assert not (run_late / "result.json").exists()
+
+    # On-time setup failure (0.2s wait on 1s deadline) -> failed with decided_at <= deadline_at.
+    code_fast, meta_fast, _ = run_case("ontime", 0.2)
+    assert code_fast == 1 and meta_fast["state"] == "failed", meta_fast
+    assert dt.datetime.fromisoformat(meta_fast["decided_at"]) <= dt.datetime.fromisoformat(meta_fast["deadline_at"])
+
+
+def test_local_deadline_fallback_scans_exported_transcript_for_effort_mismatch_and_caps(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe
+):
+    # Audit-4 item 2: when the transcript was already exported before deadline expiry,
+    # the fallback integrity pass checks it too (model/effort/tools/caps, cancel-aware).
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    model = "test-local"
+    good_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "aborted",
+        "content": [{"type": "text", "text": "partial"}],
+    }
+    clean_events = "\n".join([
+        json.dumps({"type": "session", "id": "s-tr"}),
+        json.dumps({"type": "message_end", "message": good_msg}),
+    ]) + "\n"
+
+    def run_transcript_case(tag, transcript_lines, *, max_records=None, max_bytes=None):
+        monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_RECORDS", max_records or 100_000)
+        monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_BYTES", max_bytes or (64 * 1024 * 1024))
+        clock = [8000.0]
+        monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+        transcript_bytes = ("\n".join(transcript_lines) + "\n").encode()
+
+        def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+            meta["sandbox_argv"] = list(command)
+            run_path = Path(str(run))
+            (run_path / "events.jsonl").write_text(clean_events)
+            (run_path / "stderr.log").write_text("")
+            _tar(run_path / "child-export.tar", [
+                ("sessions/2026_s-tr.jsonl", "file", transcript_bytes),
+                (".export-complete", "fifo", b""),
+            ])
+            return 0, None
+
+        real_extract = runner.extract_child_export
+
+        def extract_then_expire(*args, **kwargs):
+            issue = real_extract(*args, **kwargs)
+            # Expire the deadline right after export so verify_local aborts before scanning the transcript.
+            clock[0] += 50.0
+            return issue
+
+        monkeypatch.setattr(runner, "execute", _exec)
+        monkeypatch.setattr(runner, "extract_child_export", extract_then_expire)
+        runs_dir = tmp_path / f"runs-tr-fallback-{tag}"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+        assert code == 1
+        return json.loads(next(runs_dir.glob("*/meta.json")).read_text())
+
+    # 2a. Effort mismatch in exported transcript + deadline expiry -> unverified.
+    meta_effort = run_transcript_case("effort-mismatch", [
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "high"}),
+        json.dumps({"type": "message", "message": good_msg}),
+    ])
+    assert meta_effort["state"] == "unverified", meta_effort
+    assert "local transcript effort mismatch" in meta_effort["verification"]["issues"], meta_effort["verification"]
+
+    # 2b. Model fallback/mismatch in exported transcript + deadline expiry -> unverified.
+    meta_model = run_transcript_case("model-mismatch", [
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": True}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+    ])
+    assert meta_model["state"] == "unverified", meta_model
+    assert "local transcript model mismatch" in meta_model["verification"]["issues"], meta_model["verification"]
+
+    # 2c. Exported transcript hitting record cap before EOF -> fails closed as unverified.
+    many_lines = [json.dumps({"type": "custom", "i": i}) for i in range(12)]
+    meta_capped = run_transcript_case("record-cap", many_lines, max_records=5)
+    assert meta_capped["state"] == "unverified", meta_capped
+    assert any(
+        "captured local transcript could not be fully checked" in issue and "record cap" in issue
+        for issue in meta_capped["verification"]["issues"]
+    ), meta_capped["verification"]
+
+    # 2d. Clean exported transcript within caps + deadline expiry -> timeout.
+    meta_clean = run_transcript_case("clean", [
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": good_msg}),
+    ])
+    assert meta_clean["state"] == "timeout", meta_clean
+
+    # 2e. Direct unit check: transcript fallback is cancel-aware.
+    cancel_run = tmp_path / "cancel-tr-run"
+    (cancel_run / "child/sessions").mkdir(parents=True)
+    (cancel_run / "events.jsonl").write_text(clean_events)
+    (cancel_run / "child/sessions/2026_s-tr.jsonl").write_text(
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "high"}) + "\n"
+    )
+    assert runner.scan_local_events_integrity(
+        cancel_run, {"lane": "ask", "model": model, "effort": "medium"}, cancelled=lambda: True
+    ) == []
+
+
+@pytest.mark.parametrize("trigger", ["final_deadline", "omp_max_time"])
+def test_local_timeout_during_result_publication_clears_result_file_and_return_value(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys, trigger
+):
+    # Audit-4 item 6: whenever the final decided state is timeout (whether deadline fires during
+    # result publication or OMP --max-time produced a late answer), result.json is removed and
+    # the returned/printed result is None.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    model = "test-local"
+    payload = {"paths": ["a.py"], "checks_run": [], "summary": "late answer must be dropped", "blockers": []}
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-pub"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    clock = [7500.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    real_validate = runner.validate
+
+    def validate_and_maybe_expire(*args, **kwargs):
+        real_validate(*args, **kwargs)
+        if trigger == "final_deadline" and len(args) == 2 and not kwargs:
+            # Deadline expires during result publication, after result.json was written & validated.
+            clock[0] += 50.0
+
+    monkeypatch.setattr(runner, "validate", validate_and_maybe_expire)
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-pub.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return (runner.LOCAL_OMP_TIMEOUT_EXIT if trigger == "omp_max_time" else 0), None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-pub-{trigger}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--timeout", "10", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    assert out["meta"]["state"] == "timeout", out
+    assert out["result"] is None, out
+    assert not (run_dir / "result.json").exists()
+
+
+@pytest.mark.parametrize("cancel_run", [False, True])
+def test_local_profile_change_overrides_timeout_not_cancelled(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, cancel_run
+):
+    # Audit-4 item 7: profile change during a timed-out Local consult yields unverified (not timeout),
+    # while cancellation still wins over both.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    snaps = iter([{"local_profile_inputs": {"config.yml": "before"}},
+                  {"local_profile_inputs": {"config.yml": "changed"}}])
+    monkeypatch.setattr(runner, "profile_snapshot", lambda: next(snaps))
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text("")
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [(".export-complete", "fifo", b"")])
+        if cancel_run:
+            (run_path / "cancel.requested").write_text("cancel\n")
+        return -15, "timeout"
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-prof-to-{cancel_run}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    assert code == 1
+    meta = json.loads(next(runs_dir.glob("*/meta.json")).read_text())
+    assert meta["state"] == ("cancelled" if cancel_run else "unverified"), meta
+    assert any("profile integrity:" in i for i in meta["verification"]["issues"])
+
+
+def test_abandoned_receipt_sets_decided_at_both_paths(tmp_path):
+    # Audit-4 item 5: _settle_abandoned sets both decided_at and ended_at on both the
+    # no-lock path and the locked path (with persist=False and persist=True).
+    import datetime as dt
+
+    base_meta = {
+        "schema_version": 1, "run": "20261205-abandoned", "lane": "ask", "state": "running",
+        "decided_at": None, "ended_at": None, "child": {"harness": "omp", "session_id": None, "transcript_path": None},
+        "host": "test", "model": "test-local", "effort": "medium", "pool": "local",
+    }
+
+    # Path 1: no runner.lock (persist=False) -> no-lock path.
+    run_nolock = tmp_path / "run-nolock"
+    run_nolock.mkdir()
+    runner.atomic_json(run_nolock / "meta.json", base_meta)
+    settled_nolock = runner.settle_abandoned(run_nolock, dict(base_meta), persist=False)
+    assert settled_nolock["state"] == "abandoned"
+    assert settled_nolock["decided_at"] is not None
+    assert settled_nolock["ended_at"] == settled_nolock["decided_at"]
+    assert dt.datetime.fromisoformat(settled_nolock["decided_at"]).tzinfo == dt.timezone.utc
+
+    # Path 2: runner.lock present and unlocked -> locked path (persist=False then persist=True).
+    run_locked = tmp_path / "run-locked"
+    run_locked.mkdir()
+    runner.atomic_json(run_locked / "meta.json", base_meta)
+    (run_locked / "runner.lock").write_text("")
+    settled_mem = runner.settle_abandoned(run_locked, dict(base_meta), persist=False)
+    assert settled_mem["state"] == "abandoned"
+    assert settled_mem["decided_at"] is not None
+    assert settled_mem["ended_at"] == settled_mem["decided_at"]
+    assert json.loads((run_locked / "meta.json").read_text())["state"] == "running"
+
+    settled_persisted = runner.settle_abandoned(run_locked, dict(base_meta), persist=True)
+    assert settled_persisted["state"] == "abandoned"
+    assert settled_persisted["decided_at"] is not None
+    assert settled_persisted["ended_at"] == settled_persisted["decided_at"]
+    on_disk = json.loads((run_locked / "meta.json").read_text())
+    assert on_disk["state"] == "abandoned"
+    assert on_disk["decided_at"] == settled_persisted["decided_at"]
+    assert on_disk["ended_at"] == on_disk["decided_at"]
+
+
+def test_local_brief_refuses_symlinks_and_non_regular_files_while_cloud_stdin_works(
+    tmp_path, repo, environment, monkeypatch
+):
+    # Audit-4 item 1: Local refuses briefs with a symlink in the final or any parent component,
+    # or non-regular files (FIFO, /dev/stdin); cloud lanes still accept /dev/stdin briefs.
+    env, _ = environment
+    secret_dir = tmp_path / "host-secret"
+    secret_dir.mkdir()
+    secret_file = secret_dir / "token.txt"
+    secret_file.write_text("TOP-SECRET-HOST-TOKEN\n")
+
+    final_link = repo / "brief-link.md"
+    final_link.symlink_to(secret_file)
+    parent_link = repo / "linked-dir"
+    parent_link.symlink_to(secret_dir)
+    fifo_brief = repo / "brief.fifo"
+    os.mkfifo(fifo_brief)
+
+    runs_local = tmp_path / "runs-local-brief-refusal"
+    local_env = dict(env, AGENT_RUN_HOME=str(runs_local))
+    for lane_args in (["ask", "--model", "local", "--repo", str(repo)],
+                      ["local", "--repo", str(repo)]):
+        for bad_brief, expected_msg in (
+            (final_link, "symlink"),
+            (parent_link / "token.txt", "symlink"),
+            (fifo_brief, "regular file"),
+            (Path("/dev/stdin"), "symlink"),
+        ):
+            p = subprocess.run(
+                [sys.executable, str(RUN), *lane_args, "--brief", str(bad_brief)],
+                env=local_env, input="should-not-be-read\n",
+                capture_output=True, text=True, timeout=15,
+            )
+            assert p.returncode != 0, (lane_args, bad_brief, p.stdout, p.stderr)
+            assert expected_msg in p.stderr.lower(), (lane_args, bad_brief, p.stderr)
+    # No run directory or secret leak was created for any refused Local brief.
+    if runs_local.exists():
+        assert not list(runs_local.glob("*/meta.json"))
+        assert not any("TOP-SECRET-HOST-TOKEN" in f.read_text(errors="ignore")
+                       for f in runs_local.rglob("*") if f.is_file())
+
+    # Cloud lane (Codex/luna) still accepts /dev/stdin briefs.
+    runs_cloud = tmp_path / "runs-cloud-stdin-brief"
+    cloud_env = dict(env, AGENT_RUN_HOME=str(runs_cloud))
+    p = subprocess.run(
+        [sys.executable, str(RUN), "ask", "--model", "luna", "--brief", "/dev/stdin"],
+        env=cloud_env, input="hello from cloud stdin\n",
+        capture_output=True, text=True, timeout=15,
+    )
+    assert p.returncode == 0, p.stdout + p.stderr
+    run_dir = next(runs_cloud.glob("*/meta.json")).parent
+    assert (run_dir / "brief.md").read_text() == "hello from cloud stdin\n"
+
+
+def test_local_shell_sandbox_does_not_create_absent_natives(tmp_path, monkeypatch, mocked_bwrap_probe):
+    # Audit-4 item 8: shell-sandbox setup must not create ~/.omp/natives on the host when absent;
+    # it mounts an empty tmpfs inside the sandbox instead, and uses --overlay-src only when present.
+    home = tmp_path / "clean-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    run = tmp_path / "run"
+    run.mkdir()
+    caller = tmp_path / "caller"
+    caller.mkdir()
+
+    cmd_absent = runner.local_sandbox(None, run, caller, shell=True)
+    natives = home / ".omp/natives"
+    assert not (home / ".omp").exists()
+    assert not natives.exists()
+    assert "--overlay-src" not in cmd_absent
+    tmpfs_targets = [cmd_absent[i + 1] for i in range(len(cmd_absent) - 1) if cmd_absent[i] == "--tmpfs"]
+    assert str(natives) in tmpfs_targets
+
+    # Once ~/.omp/natives exists on the host, the shell sandbox mounts it via --overlay-src / --tmp-overlay.
+    natives.mkdir(parents=True)
+    cmd_present = runner.local_sandbox(None, run, caller, shell=True)
+    assert "--overlay-src" in cmd_present
+    idx = cmd_present.index("--overlay-src")
+    assert cmd_present[idx + 1] == str(natives)
+    assert cmd_present[idx + 2:idx + 4] == ["--tmp-overlay", str(natives)]
+
+
+def test_bwrap_probe_returns_promptly_on_cancel_and_kills_process_group(tmp_path):
+    # Audit-4 item 9: _run_bwrap_probe is cancel-aware while running and kills the probe's
+    # process group promptly on cancellation.
+    import threading
+
+    child_pid_file = tmp_path / "probe-child.pid"
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        "p = subprocess.Popen(['sleep', '30'])\n"
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(p.pid))\n"
+        "time.sleep(30)\n"
+    )
+    cancel_flag = [False]
+
+    def trigger_cancel():
+        wait_until = time.monotonic() + 5.0
+        while (not child_pid_file.exists() or not child_pid_file.read_text().strip()) and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        cancel_flag[0] = True
+
+    t = threading.Thread(target=trigger_cancel, daemon=True)
+    t.start()
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        runner._run_bwrap_probe(
+            [sys.executable, "-c", script],
+            cap=30,
+            deadline=time.monotonic() + 30,
+            cancelled=lambda: cancel_flag[0],
+        )
+    elapsed = time.monotonic() - started
+    t.join(timeout=2)
+    assert elapsed < 2.0, f"probe took too long to cancel: {elapsed:.2f}s"
+    assert child_pid_file.exists()
+    child_pid = int(child_pid_file.read_text().strip())
+    # Confirm the child in the probe's process group was also killed (a zombie waiting on
+    # a non-reaping container PID 1 is already dead).
+    def pid_alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        if sys.platform.startswith("linux"):
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text()
+                state = stat_text[stat_text.rfind(")") + 2:].split()[0]
+                if state == "Z":
+                    return False
+            except (OSError, IndexError):
+                return False
+        return True
+
+    deadline_dead = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline_dead:
+        if not pid_alive(child_pid):
+            alive = False
+            break
+        time.sleep(0.02)
+    if alive:
+        with contextlib.suppress(OSError):
+            os.kill(child_pid, 9)
+    assert not alive, f"probe child pid {child_pid} survived probe cancellation"
+
+
+def test_local_rootfs_builder_stderr_bounded_when_lingering_child_keeps_writing(tmp_path):
+    # Audit-4 item 4: step stderr is collected through a bounded reader in the builder's
+    # process group, so a surviving child that keeps spamming stderr after step timeout
+    # cannot grow disk use or stall the builder.
+    import fcntl
+    import signal as sig_mod
+
+    script = BIN / "executable_agent-run-local-rootfs"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    xdg_data = tmp_path / "xdg"
+    work_tmp = tmp_path / "tmp"
+    work_tmp.mkdir()
+    store = xdg_data / "agent-run/local-rootfs"
+    tar_src = tmp_path / "export.tar"
+    _make_rootfs_tar(tar_src)
+    spam_pid_file = tmp_path / "spam.pid"
+
+    (fake_bin / "docker").write_text(
+        "#!/bin/sh\n"
+        "cmd=$1; shift\n"
+        "case \"$cmd\" in\n"
+        "  build)\n"
+        "    (\n"
+        "      trap '' PIPE\n"
+        "      i=0\n"
+        "      while [ \"$i\" -lt 20000 ]; do\n"
+        "        printf 'SPAM-LINE-0123456789abcdef0123456789abcdef0123456789abcdef\\n' >&2 2>/dev/null || break\n"
+        "        i=$((i + 1))\n"
+        "      done\n"
+        "      sleep 30\n"
+        "    ) &\n"
+        "    echo \"$!\" > \"$SPAM_PID_FILE\"\n"
+        "    exec sleep 30\n"
+        "    ;;\n"
+        "  create) echo fake-cid ;;\n"
+        "  export) cat \"$FAKE_EXPORT_TAR\" ;;\n"
+        "  rm) exit 0 ;;\n"
+        "esac\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    (fake_bin / "bwrap").write_text("#!/bin/sh\nexit 0\n")
+    (fake_bin / "bwrap").chmod(0o755)
+
+    cap_bytes = 4096
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "XDG_DATA_HOME": str(xdg_data),
+        "TMPDIR": str(work_tmp),
+        "FAKE_EXPORT_TAR": str(tar_src),
+        "SPAM_PID_FILE": str(spam_pid_file),
+        "AGENT_RUN_ROOTFS_BUILD_TIMEOUT": "0.3",
+        "AGENT_RUN_ROOTFS_CMD_TIMEOUT": "0.3",
+        "AGENT_RUN_ROOTFS_KILL_GRACE": "0.2",
+        "AGENT_RUN_ROOTFS_STDERR_MAX": str(cap_bytes),
+    }
+    try:
+        started = time.monotonic()
+        res = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, timeout=10)
+        elapsed = time.monotonic() - started
+        assert res.returncode != 0 and elapsed < 4.0, (res.returncode, elapsed, len(res.stderr))
+        assert "timed out" in res.stderr
+        assert "stderr truncated" in res.stderr
+        assert len(res.stderr.encode()) <= cap_bytes + 1024, len(res.stderr.encode())
+        assert not list(work_tmp.iterdir())
+        lock_file = store / ".publish.lock"
+        if lock_file.exists():
+            with open(lock_file, "r+") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    finally:
+        if spam_pid_file.exists():
+            txt = spam_pid_file.read_text().strip()
+            if txt.isdigit():
+                with contextlib.suppress(OSError):
+                    os.kill(int(txt), sig_mod.SIGKILL)
+
 
 
 

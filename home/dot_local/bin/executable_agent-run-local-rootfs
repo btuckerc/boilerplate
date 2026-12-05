@@ -59,6 +59,7 @@ lock_timeout=${AGENT_RUN_ROOTFS_LOCK_TIMEOUT:-120}
 build_timeout=${AGENT_RUN_ROOTFS_BUILD_TIMEOUT:-600}
 cmd_timeout=${AGENT_RUN_ROOTFS_CMD_TIMEOUT:-120}
 kill_grace=${AGENT_RUN_ROOTFS_KILL_GRACE:-5}
+stderr_max=${AGENT_RUN_ROOTFS_STDERR_MAX:-262144}
 
 validate_timeout() {
   name=$1
@@ -78,22 +79,61 @@ validate_timeout() {
   esac
 }
 
+validate_positive_int() {
+  name=$1
+  val=$2
+  case "$val" in
+    ""|*[!0-9]*)
+      echo "agent-run-local-rootfs: invalid $name: $val" >&2
+      exit 2
+      ;;
+  esac
+  case "$val" in
+    *[1-9]*) ;;
+    *)
+      echo "agent-run-local-rootfs: invalid $name (must be > 0): $val" >&2
+      exit 2
+      ;;
+  esac
+}
+
 validate_timeout AGENT_RUN_ROOTFS_LOCK_TIMEOUT "$lock_timeout"
 validate_timeout AGENT_RUN_ROOTFS_BUILD_TIMEOUT "$build_timeout"
 validate_timeout AGENT_RUN_ROOTFS_CMD_TIMEOUT "$cmd_timeout"
 validate_timeout AGENT_RUN_ROOTFS_KILL_GRACE "$kill_grace"
+validate_positive_int AGENT_RUN_ROOTFS_STDERR_MAX "$stderr_max"
 
 run_timed() {
   label=$1
   limit=$2
   shift 2
   step_err="$work/step.err"
-  rm -f "$step_err"
-  : > "$step_err"
+  step_fifo="$work/step.err.fifo"
+  rm -f "$step_err" "$step_fifo"
+  mkfifo -m 600 "$step_fifo"
+  # Bounded stderr collector in the same process group: caps captured stderr to stderr_max
+  # bytes, then closes the read end so any writer (or surviving child) gets SIGPIPE/EPIPE.
+  head -c "$stderr_max" < "$step_fifo" > "$step_err" 9>&- &
+  err_pid=$!
   rc=0
-  timeout --foreground -k "$kill_grace" "$limit" "$@" </dev/null 2>"$step_err" 9>&- || rc=$?
+  timeout --foreground -k "$kill_grace" "$limit" "$@" </dev/null 2>"$step_fifo" 9>&- || rc=$?
+  # Brief grace to drain buffered stderr on clean EOF, then stop the collector so a surviving
+  # descendant holding the FIFO write end cannot stall the builder or grow disk use.
+  drain=0
+  while [ "$drain" -lt 10 ] && kill -0 "$err_pid" 2>/dev/null; do
+    sleep 0.02
+    drain=$((drain + 1))
+  done
+  kill "$err_pid" 2>/dev/null || true
+  wait "$err_pid" 2>/dev/null || true
+  err_pid=""
+  rm -f "$step_fifo"
   if [ -s "$step_err" ]; then
     cat "$step_err" >&2
+    err_size=$(LC_ALL=C stat -c '%s' -- "$step_err" 2>/dev/null || echo 0)
+    if [ "${err_size:-0}" -ge "$stderr_max" ]; then
+      echo "agent-run-local-rootfs: $label stderr truncated at ${stderr_max} bytes" >&2
+    fi
   fi
   rm -f "$step_err"
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
@@ -198,7 +238,13 @@ work=$(mktemp -d)
 tmp=""
 cid=""
 link_tmp=""
+err_pid=""
 cleanup() {
+  if [ -n "$err_pid" ]; then
+    kill "$err_pid" 2>/dev/null || true
+    wait "$err_pid" 2>/dev/null || true
+    err_pid=""
+  fi
   if [ -n "$tmp" ]; then
     chmod -R u+rwX "$tmp" 2>/dev/null || true
     rm -rf "$tmp"

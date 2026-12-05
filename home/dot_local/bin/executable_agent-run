@@ -6,6 +6,7 @@ import contextlib
 import collections
 import contextvars
 import datetime as dt
+import errno
 import fcntl
 import functools
 import hashlib
@@ -1236,7 +1237,9 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
     _, natives = local_path("local overlay source", home / ".omp/natives")
     if overlaps(home_state, natives):
         raise ValueError(f"agent-run state {home_state} overlaps Local natives {natives}")
-    natives.mkdir(parents=True, exist_ok=True)
+    if natives.exists() and not natives.is_dir():
+        raise ValueError(f"Local natives {natives} is not a directory")
+    natives_present = natives.is_dir()
 
     # Strict channel scan over every host tree/file still shown (no root-owned exemption).
     scan_roots = [entry for _, entry in rootfs_dirs]
@@ -1244,7 +1247,8 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
         scan_roots.append(omp_src)
     if omp_local_src is not None:
         scan_roots.append(omp_local_src)
-    scan_roots.append(natives)
+    if natives_present:
+        scan_roots.append(natives)
     channels = visible_channels(dict.fromkeys(scan_roots), strict=scan_roots,
                                 deadline=deadline, cancelled=cancelled)
     if channels:
@@ -1327,7 +1331,10 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
         if home_given != home:
             command += ["--symlink", str(home), str(home_given)]
         command += ["--tmpfs", str(home / ".cache")]
-        command += ["--overlay-src", str(natives), "--tmp-overlay", str(home / ".omp/natives")]
+        if natives_present:
+            command += ["--overlay-src", str(natives), "--tmp-overlay", str(home / ".omp/natives")]
+        else:
+            command += ["--tmpfs", str(home / ".omp/natives")]
         command += ["--tmpfs", str(profile_inside)]
         for src, dst in profile_binds:
             command += ["--ro-bind", str(src), str(dst)]
@@ -1403,29 +1410,116 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
 def _run_bwrap_probe(command, *, cap=60, deadline=None, cancelled=None):
     """Run the bwrap /bin/true setup probe bounded by min(cap, remaining run deadline).
 
+    Cancel-aware while running; kills the probe's process group on cancel or expiry.
     Raises TimeoutError only when the run deadline expires; hitting only the probe's
     shorter cap is a setup failure (RuntimeError).
     """
     if cancelled is not None and cancelled():
         raise RuntimeError("Local sandbox setup cancelled")
     remaining = None
+    start = time.monotonic()
     if deadline is not None:
-        remaining = deadline - time.monotonic()
+        remaining = deadline - start
         if remaining <= 0:
             raise TimeoutError("Local sandbox setup timed out")
         probe_timeout = min(cap, remaining)
     else:
         probe_timeout = cap
+    probe_deadline = start + probe_timeout
+    # Absolute: a "true" on PATH could be the reviewed project's own executable.
+    proc = subprocess.Popen(
+        command + ["/bin/true"], env=child_env(), stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd="/", start_new_session=True,
+    )
+    expected = process_start(proc.pid)
+    stderr_buf = bytearray()
+    max_err_keep = 8192
+
+    def drain_stderr(fd, *, all_data=False):
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            stderr_buf.extend(chunk)
+            if len(stderr_buf) > max_err_keep:
+                del stderr_buf[:-max_err_keep]
+            if not all_data:
+                return True
+
+    def terminate_probe():
+        if proc.returncode is None:
+            if expected is not None and kill_group(proc.pid, signal.SIGTERM, expected):
+                # Keep proc unreaped until SIGKILL so its PID/PGID identity cannot recycle
+                # before any SIGTERM-ignoring descendant in the group is stopped.
+                time.sleep(0.05)
+                kill_group(proc.pid, signal.SIGKILL, expected)
+                with contextlib.suppress(OSError):
+                    proc.wait(timeout=1)
+            else:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait(timeout=1)
+
     try:
-        # Absolute: a "true" on PATH could be the reviewed project's own executable.
-        probe = subprocess.run(command + ["/bin/true"], env=child_env(), capture_output=True, text=True, cwd="/",
-                               timeout=probe_timeout)
-    except subprocess.TimeoutExpired as exc:
-        if deadline is not None and (remaining <= cap or time.monotonic() >= deadline):
-            raise TimeoutError("Local sandbox setup timed out") from exc
-        raise RuntimeError(f"local bwrap probe timed out after {probe_timeout:g} s") from exc
-    if probe.returncode:
-        raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr[-2000:].strip())
+        err_stream = proc.stderr
+        use_selector = False
+        if err_stream is not None:
+            try:
+                os.set_blocking(err_stream.fileno(), False)
+                use_selector = True
+            except (OSError, AttributeError, ValueError):
+                use_selector = False
+        with contextlib.ExitStack() as stack:
+            sel = None
+            if use_selector:
+                sel = stack.enter_context(selectors.DefaultSelector())
+                sel.register(err_stream, selectors.EVENT_READ)
+            while True:
+                if cancelled is not None and cancelled():
+                    terminate_probe()
+                    raise RuntimeError("Local sandbox setup cancelled")
+                now_mono = time.monotonic()
+                if now_mono >= probe_deadline:
+                    terminate_probe()
+                    if deadline is not None and (remaining <= cap or now_mono >= deadline):
+                        raise TimeoutError("Local sandbox setup timed out")
+                    raise RuntimeError(f"local bwrap probe timed out after {probe_timeout:g} s")
+                if proc.poll() is not None:
+                    if use_selector:
+                        drain_stderr(err_stream.fileno(), all_data=True)
+                    break
+                wait = min(0.05, max(0.005, probe_deadline - now_mono))
+                if sel is not None and sel.get_map():
+                    for key, _ in sel.select(timeout=wait):
+                        if not drain_stderr(key.fd):
+                            sel.unregister(key.fileobj)
+                else:
+                    time.sleep(wait)
+        if err_stream is not None:
+            if not use_selector:
+                with contextlib.suppress(OSError):
+                    data = err_stream.read()
+                    if isinstance(data, str):
+                        data = data.encode(errors="replace")
+                    if data:
+                        stderr_buf.extend(data[-max_err_keep:])
+            with contextlib.suppress(OSError):
+                err_stream.close()
+    except BaseException:
+        terminate_probe()
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+        raise
+    if proc.returncode:
+        err_text = stderr_buf.decode(errors="replace")[-2000:].strip()
+        raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + err_text)
 
 
 def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, shell=False, deadline=None, cancelled=None):
@@ -2447,6 +2541,27 @@ def refuse_agy_private(path):
     return resolved
 
 
+def read_local_brief(path):
+    """Read a Local brief only when it is a regular file with no symlink in any path component."""
+    given = Path(str(path)).expanduser().absolute()
+    given = Path("/", *given.parts[1:])  # Linux treats a leading // as /
+    if ".." in given.parts:
+        raise ValueError(f"Local brief {given} contains '..'; pass a canonical regular file path")
+    real = os.path.realpath(str(given))
+    if real != str(given):
+        raise ValueError(
+            f"Local brief {given} contains a symlink (resolves to {real}); "
+            "pass a regular file with no symlink components"
+        )
+    try:
+        with open_read(given, root="/") as src:
+            return src.read()
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Local brief {given} must not be or traverse a symlink") from exc
+        raise
+
+
 def agy_settings(worktree=None, readable=(), scratch=None):
     """Session-only rules: commands proceed inside agy's terminal sandbox (no network; writes only the
     workspace and temporary folders); outside the workspace only the named folders are readable and only the
@@ -2718,23 +2833,95 @@ def _check_local_event_integrity(record, model, allowed, flag):
     return tools_ok
 
 
+LOCAL_INTEGRITY_SCAN_MAX_TRANSCRIPT_FILES = 64
+
+
+def _check_local_transcript_integrity(record, model, effort, allowed, flag):
+    """Check one Local transcript record for model/provider/effort mismatch or prohibited tools."""
+    message = record.get("message")
+    if record.get("type") == "message" and isinstance(message, dict) and message.get("role") == "assistant":
+        if message.get("model") != "<synthetic>":
+            if not (message.get("model") == model and message.get("provider") == "vllm"):
+                flag("assistant transcript model mismatch")
+            content = message.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"}:
+                        if part.get("name") not in allowed:
+                            flag("prohibited tool: " + str(part.get("name"))[:80])
+    for name in event_tool_names(record):
+        if name not in allowed:
+            flag("prohibited tool in transcript: " + str(name))
+    if record.get("type") == "model_change":
+        if not (model is not None and record.get("model") == "vllm/" + model
+                and record.get("resolvedModelIsFallback") is False):
+            flag("local transcript model mismatch")
+    elif record.get("type") == "thinking_level_change":
+        if record.get("thinkingLevel") != effort:
+            flag("local transcript effort mismatch")
+
+
+def _scan_bounded_jsonl(path, *, root=None, cancelled=None, max_records, max_bytes, on_record):
+    """Stream up to max_records / max_bytes from one JSONL file, cancel-aware.
+
+    Returns (records_read, bytes_read, capped_reason, was_cancelled).
+    capped_reason is non-None when a cap stopped the scan before EOF.
+    """
+    capped_reason = None
+    total = 0
+    n = 0
+    reached_eof = False
+    with open_read(path, root=root) as src:
+        while total < max_bytes and n < max_records:
+            if n % 64 == 0 and cancelled is not None and cancelled():
+                return n, total, None, True
+            remaining = max_bytes - total
+            limit = min(MAX_JSONL_LINE + 1, remaining + 1)
+            line = src.readline(limit)
+            if not line:
+                reached_eof = True
+                break
+            n += 1
+            total += len(line)
+            if len(line) >= 65536 and cancelled is not None and cancelled():
+                return n, total, None, True
+            if len(line) > MAX_JSONL_LINE:
+                capped_reason = "line length cap"
+                break
+            if total > max_bytes:
+                capped_reason = "byte cap"
+                break
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, UnicodeError, RecursionError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            on_record(record)
+        if not reached_eof and capped_reason is None:
+            if src.read(1):
+                capped_reason = "byte cap" if total >= max_bytes else "record cap"
+    return n, total, capped_reason, False
+
+
 def scan_local_events_integrity(run, meta, *, cancelled=None,
                                 max_records=None,
                                 max_bytes=None):
-    """Bounded integrity-only pass over events.jsonl already on disk.
+    """Bounded integrity-only pass over events.jsonl and any exported transcript on disk.
 
     Capped by records and bytes, never by an expired run deadline, so a deadline aborting
-    export or verification cannot hide a model/provider mismatch or prohibited tool already
-    captured in events.jsonl. If a cap stops the pass before EOF, fail closed by reporting
-    that captured events could not be fully checked.
+    export or verification cannot hide a model/provider/effort mismatch or prohibited tool
+    already captured on disk. If a cap stops either pass before EOF, fail closed.
     """
     if max_records is None:
         max_records = LOCAL_INTEGRITY_SCAN_MAX_RECORDS
     if max_bytes is None:
         max_bytes = LOCAL_INTEGRITY_SCAN_MAX_BYTES
-    path = run / "events.jsonl"
-    allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
+    allowed = set(LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS)
     model = meta.get("model")
+    effort = meta.get("effort")
     found = []
     seen = set()
 
@@ -2744,51 +2931,71 @@ def scan_local_events_integrity(run, meta, *, cancelled=None,
             seen.add(issue)
             found.append(issue)
 
-    capped_reason = None
+    def add_cap_issue(issue):
+        if issue not in seen:
+            seen.add(issue)
+            found.append(issue)
+
+    # Pass 1: captured events.jsonl.
     try:
-        with open_read(path) as src:
-            total = 0
-            n = 0
-            reached_eof = False
-            while total < max_bytes and n < max_records:
-                if n % 64 == 0 and cancelled is not None and cancelled():
-                    return []
-                remaining = max_bytes - total
-                limit = min(MAX_JSONL_LINE + 1, remaining + 1)
-                line = src.readline(limit)
-                if not line:
-                    reached_eof = True
-                    break
-                n += 1
-                total += len(line)
-                if len(line) >= 65536 and cancelled is not None and cancelled():
-                    return []
-                if len(line) > MAX_JSONL_LINE:
-                    capped_reason = "line length cap"
-                    break
-                if total > max_bytes:
-                    capped_reason = "byte cap"
-                    break
-                if not line.strip():
-                    continue
-                try:
-                    record = json.loads(line)
-                except (ValueError, UnicodeError, RecursionError):
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                _check_local_event_integrity(record, model, allowed, flag)
-            if not reached_eof and capped_reason is None:
-                if src.read(1):
-                    capped_reason = "byte cap" if total >= max_bytes else "record cap"
+        _, _, capped_reason, was_cancelled = _scan_bounded_jsonl(
+            run / "events.jsonl", cancelled=cancelled,
+            max_records=max_records, max_bytes=max_bytes,
+            on_record=lambda rec: _check_local_event_integrity(rec, model, allowed, flag),
+        )
+        if was_cancelled:
+            return []
+        if capped_reason is not None:
+            add_cap_issue(f"captured local events could not be fully checked ({capped_reason} reached)")
     except FileNotFoundError:
-        return []
+        pass
     except (OSError, ValueError) as exc:
         flag(f"captured local events could not be fully checked ({exc})")
-    if capped_reason is not None:
-        issue = f"captured local events could not be fully checked ({capped_reason} reached)"
-        if issue not in seen:
-            found.append(issue)
+
+    # Pass 2: any transcript already exported under run/child/sessions.
+    if cancelled is not None and cancelled():
+        return []
+    transcript_names = None
+    try:
+        with contextlib.ExitStack() as stack:
+            child_fd = open_fd(run / "child", os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, child_fd)
+            sessions_fd = os.open("sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=child_fd)
+            stack.callback(os.close, sessions_fd)
+            transcript_names = sorted(name for name in os.listdir(sessions_fd) if name.endswith(".jsonl"))
+    except FileNotFoundError:
+        transcript_names = []
+    except (OSError, ValueError) as exc:
+        flag(f"captured local transcript could not be fully checked ({exc})")
+        transcript_names = []
+
+    if len(transcript_names) > LOCAL_INTEGRITY_SCAN_MAX_TRANSCRIPT_FILES:
+        add_cap_issue("captured local transcript could not be fully checked (file cap reached)")
+        transcript_names = transcript_names[:LOCAL_INTEGRITY_SCAN_MAX_TRANSCRIPT_FILES]
+
+    rem_records = max_records
+    rem_bytes = max_bytes
+    for name in transcript_names:
+        if cancelled is not None and cancelled():
+            return []
+        try:
+            n, total, capped_reason, was_cancelled = _scan_bounded_jsonl(
+                run / "child/sessions" / name, root=run / "child", cancelled=cancelled,
+                max_records=rem_records, max_bytes=rem_bytes,
+                on_record=lambda rec: _check_local_transcript_integrity(rec, model, effort, allowed, flag),
+            )
+            if was_cancelled:
+                return []
+            rem_records = max(0, rem_records - n)
+            rem_bytes = max(0, rem_bytes - total)
+            if capped_reason is not None:
+                add_cap_issue(f"captured local transcript could not be fully checked ({capped_reason} reached)")
+                break
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            flag(f"captured local transcript could not be fully checked ({exc})")
+
     return found
 
 
@@ -2917,13 +3124,14 @@ def verify_local(run, meta, *, deadline=None, cancelled=None):
     return verification
 
 
-def has_local_integrity_issue(verification):
-    """True when Local verification found a sandbox/tools/argv/model/effort integrity failure.
+def has_local_integrity_issue(verification, *, verified=True):
+    """True when Local verification or fallback checks found an integrity failure.
 
-    Integrity failures must never be relabeled as timeout. Missing/empty/partial transcript on
-    a timeout with clean sandbox and argv is not an integrity failure.
+    Integrity failures must never be relabeled as timeout (only cancelled overrides them).
+    Missing/empty/partial transcript on a timeout with clean sandbox and argv is not an
+    integrity failure.
     """
-    if verification.get("sandbox_ok") is not True:
+    if verified and verification.get("sandbox_ok") is not True:
         return True
     issues = verification.get("issues") or []
     return any(
@@ -2933,12 +3141,48 @@ def has_local_integrity_issue(verification):
             "prohibited tool",
             "local events model mismatch",
             "captured local events could not be fully checked",
+            "captured local transcript could not be fully checked",
             "assistant transcript model mismatch",
             "local transcript model mismatch",
             "local transcript effort mismatch",
-        ))
+            "profile integrity:",
+        )) or "limit exceeded" in issue
         for issue in issues
     )
+
+
+def decide_receipt_state(candidate, *, integrity_issue=False, cancelled=False,
+                         start_mono, start_utc, deadline, deadline_utc, now_mono=None):
+    """Single final decision point for a run's terminal receipt state and decision time.
+
+    Precedence:
+    1. cancelled wins over everything.
+    2. A known integrity issue yields unverified (overrides timeout and every non-cancelled state).
+    3. A decision at or after the run deadline yields timeout (for every non-cancelled state).
+    4. Otherwise the candidate state stands (defaulting to failed).
+
+    For on-time decisions (decision_mono < deadline), decided_at never exceeds deadline_at.
+    For late decisions (decision_mono >= deadline), decided_at records its real time (>= deadline_at).
+    """
+    decision_mono = time.monotonic() if now_mono is None else now_mono
+    late = decision_mono >= deadline
+    decided_utc = start_utc + dt.timedelta(seconds=max(0.0, decision_mono - start_mono))
+    if late:
+        if decided_utc < deadline_utc:
+            decided_utc = deadline_utc
+    elif decided_utc > deadline_utc:
+        decided_utc = deadline_utc
+
+    base = candidate or "failed"
+    if cancelled or base == "cancelled":
+        state = "cancelled"
+    elif integrity_issue:
+        state = "unverified"
+    elif late:
+        state = "timeout"
+    else:
+        state = base
+    return state, decided_utc.isoformat(timespec="microseconds"), late
 
 
 LOCAL_RESULT_BYTES = 1024 * 1024
@@ -3835,18 +4079,18 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     lane = args.lane
     if not repo.is_dir():
         raise ValueError(f"not a directory: {repo}")
+    omp = pool == "local"
     if lane == "audit":
         brief = args.audit_packet
     else:
         brief_path = refuse_agy_private(args.brief)
-        brief = brief_path.read_bytes()
+        brief = read_local_brief(args.brief) if omp else Path(args.brief).expanduser().read_bytes()
     schema = AUDIT_SCHEMA if lane == "audit" else RESULT_SCHEMA
     if lane == "ask" and args.schema:
         refuse_agy_private(args.schema)
         schema = json.loads(Path(args.schema).read_text())  # as given: /dev/stdin and <(...) stay readable
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
-    omp = pool == "local"
     if lane == "audit":
         model, effort = CODEX_MODELS[args.model]
     elif lane == "sol":
@@ -3925,6 +4169,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     read_token = None
     omp_max_time = None
     omp_max_time_reached = False
+    local_verified = False
     initial_verification = meta["verification"]
     try:
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
@@ -4145,6 +4390,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 meta["verification"] = verify_agy(run, meta)
             else:
                 meta["verification"] = verify_local(run, meta, deadline=deadline, cancelled=is_cancelled)
+                local_verified = True
             for field in ("model_ok", "effort_ok", "sandbox_ok"):
                 if meta["verification"].get(field) is not True:
                     issue = field + " not attested"
@@ -4159,22 +4405,11 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 if (run / "result.json").is_file():
                     result = strict_json.decode(read_bytes(run / "result.json").decode())
                 validate(result, schema)
-            integrity_issue = omp and meta["verification"] is not initial_verification and has_local_integrity_issue(meta["verification"])
-            if integrity_issue and terminal != "cancelled" and not is_cancelled():
-                terminal = "unverified"
-            elif omp and terminal is None:
-                _check_local_abort(deadline, is_cancelled, "Local verification")
-                if omp_max_time_reached:
+            if terminal is None:
+                if omp and omp_max_time_reached:
                     terminal = "timeout"
                     meta["error"] = meta.get("error") or "Local consult reached OMP --max-time"
                 elif meta["verification"]["issues"]:
-                    terminal = "unverified"
-                elif child_code:
-                    terminal = "failed"
-                else:
-                    terminal = "blockers" if isinstance(result, dict) and result.get("blockers") else "ok"
-            elif terminal is None:
-                if meta["verification"]["issues"]:
                     terminal = "unverified"
                 elif child_code:
                     terminal = "failed"
@@ -4189,23 +4424,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         if limit_issue:
             meta["verification"]["issues"].append(str(exc))
         meta["error"] = meta.get("error") or str(exc)
-        cancelled_now = is_cancelled()
-        events_integrity_issues = []
-        if (omp and (isinstance(exc, TimeoutError) or terminal == "timeout")
-                and terminal != "cancelled" and not cancelled_now):
-            events_integrity_issues = scan_local_events_integrity(run, meta, cancelled=is_cancelled)
-            for issue in events_integrity_issues:
-                if issue not in meta["verification"]["issues"]:
-                    meta["verification"]["issues"].append(issue)
-            cancelled_now = is_cancelled()
-        integrity_issue = bool(events_integrity_issues) or (
-            omp and meta["verification"] is not initial_verification and has_local_integrity_issue(meta["verification"])
-        )
-        if integrity_issue and terminal != "cancelled" and not cancelled_now:
-            terminal = "unverified"
-        elif cancelled_now:
-            terminal = terminal or "cancelled"
-        elif isinstance(exc, TimeoutError):
+        if isinstance(exc, TimeoutError):
             terminal = terminal or "timeout"
         elif omp_max_time_reached and terminal is None:
             terminal = "timeout"
@@ -4245,26 +4464,34 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     raise RuntimeError("local profile inputs changed")
             except Exception as exc:
                 meta["verification"]["issues"].append("profile integrity: " + str(exc))
-                if terminal in {"ok", "blockers"}:
-                    terminal = "unverified"
-        if interrupted[0] or (run / "cancel.requested").exists():
-            terminal = "cancelled"
-        state = terminal or "failed"
-        # Final pre-publish deadline check: last computation before the atomic receipt write.
-        decision_mono = time.monotonic()
-        decided_utc = start_utc + dt.timedelta(seconds=max(0.0, decision_mono - start_mono))
-        if state in {"ok", "blockers"} and decision_mono >= deadline:
-            if decided_utc < deadline_utc:
-                decided_utc = deadline_utc
-            state = "timeout"
-            meta["error"] = meta.get("error") or "Run deadline exceeded before finalization"
+        if (omp and not local_verified and terminal != "cancelled" and not is_cancelled()
+                and (terminal == "timeout" or time.monotonic() >= deadline)):
+            fallback_issues = scan_local_events_integrity(run, meta, cancelled=is_cancelled)
+            for issue in fallback_issues:
+                if issue not in meta["verification"]["issues"]:
+                    meta["verification"]["issues"].append(issue)
+        cancelled_now = is_cancelled()
+        integrity_issue = omp and has_local_integrity_issue(
+            meta["verification"],
+            verified=(meta["verification"] is not initial_verification),
+        )
+        # Single final decision point: last computation before the atomic receipt write.
+        state, decided_at, late = decide_receipt_state(
+            terminal,
+            integrity_issue=integrity_issue,
+            cancelled=cancelled_now,
+            start_mono=start_mono,
+            start_utc=start_utc,
+            deadline=deadline,
+            deadline_utc=deadline_utc,
+        )
+        if state == "timeout":
+            if late and not meta.get("error"):
+                meta["error"] = "Run deadline exceeded before finalization"
             if lane != "audit":
                 result = None
                 with contextlib.suppress(OSError):
                     (run / "result.json").unlink()
-        elif state in {"ok", "blockers"} and decided_utc > deadline_utc:
-            decided_utc = deadline_utc
-        decided_at = decided_utc.isoformat(timespec="microseconds")
         meta.update(state=state, decided_at=decided_at, ended_at=decided_at, exit_code=child_code)
         atomic_json(run / "meta.json", meta)
         if lane == "audit":
@@ -4311,7 +4538,8 @@ def _settle_abandoned(run, meta, *, persist=True):
     try:
         lock = open_lock(run / "runner.lock", create=persist)
     except FileNotFoundError:
-        return dict(meta, state="abandoned", ended_at=now())
+        ts = now()
+        return dict(meta, state="abandoned", decided_at=ts, ended_at=ts)
     with lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4320,7 +4548,8 @@ def _settle_abandoned(run, meta, *, persist=True):
         meta = json.loads(read_bytes(run / "meta.json"))
         if meta.get("state") != "running":
             return meta
-        meta.update(state="abandoned", ended_at=now())
+        ts = now()
+        meta.update(state="abandoned", decided_at=ts, ended_at=ts)
         if not persist:
             return meta
         if meta.get("worktree") and Path(meta["worktree"]).is_dir():

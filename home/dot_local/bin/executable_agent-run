@@ -2226,6 +2226,12 @@ def prepare(args, root, pool):
     return repo
 
 
+def worker_deadline(args, now):
+    """The worker's deadline; slow admission never pushes it past an unattended Claude parent's budget."""
+    end = getattr(args, "budget_end", None)
+    return now + args.timeout if end is None else min(now + args.timeout, end)
+
+
 def launch(args):
     root = state_home()
     pool = provider_pool(args.lane, getattr(args, "model", None))
@@ -2233,9 +2239,14 @@ def launch(args):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", args.name):
         raise ValueError("name must be 1-128 letters, digits, underscores or hyphens")
     args.run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S") + f"-{args.lane}-{args.name}"
-    if parent_identity(os.environ)["harness"] == "claude" and args.timeout + args.wait > CLAUDE_BUDGET:
-        raise BudgetError(f"--timeout + --wait is {args.timeout + args.wait:g} s; Claude Code's background Bash stops "
-                          f"at 7200 s, so keep it within {CLAUDE_BUDGET} s")
+    # An unattended Claude Code session stops background Bash at 7200 s; attended ones have no limit
+    # (code.claude.com/docs/en/tools-reference). CLAUDE_CODE_SESSION_ATTENDED is undocumented: absent means bound.
+    bash_bound = (parent_identity(os.environ)["harness"] == "claude"
+                  and os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") != "1")
+    if bash_bound and args.timeout + args.wait > CLAUDE_BUDGET:
+        raise BudgetError(f"--timeout {args.timeout:.15g} + --wait {args.wait:.15g} exceeds {CLAUDE_BUDGET} s; an "
+                          "unattended Claude Code session stops background Bash at 7200 s")
+    args.budget_end = time.monotonic() + CLAUDE_BUDGET if bash_bound else None
     repo = prepare(args, root, pool)
     check_quota = pool != "local" and not args.ignore_quota
     quota = quota_admitted(pool) if check_quota else True
@@ -2345,7 +2356,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     def interrupted_handler(signum, frame):
         interrupted[0] = True
     old_handlers = {sig: signal.signal(sig, interrupted_handler) for sig in (signal.SIGTERM, signal.SIGINT)}
-    deadline = time.monotonic() + args.timeout
+    deadline = worker_deadline(args, time.monotonic())
     result = None
     terminal = None
     child_code = None
@@ -3201,8 +3212,8 @@ LANE_HELP = {
 DEFAULT_TIMEOUT = 1800
 AUDIT_TIMEOUT = 3600
 CLAUDE_BUDGET = 7000
-HELP_EPILOG = f"""Launch one worker per background tool call. Background Bash stops at 7200 s, so under Claude Code
---timeout + --wait may not exceed {CLAUDE_BUDGET} s.
+HELP_EPILOG = f"""Launch one worker per background tool call. An unattended Claude Code session stops background
+Bash at 7200 s, so there --timeout + --wait may not exceed {CLAUDE_BUDGET} s.
 Omit --timeout: the defaults ({DEFAULT_TIMEOUT} s, audit {AUDIT_TIMEOUT} s) fit over 99% of recorded runs; set it only for
 a step measured to need longer. The default --wait is 1200 s.
 Shared slots by provider ({", ".join(f"{pool} {size}" for pool, size in SLOT_POOLS.items())}).
@@ -3214,7 +3225,7 @@ Receipts live in $AGENT_RUN_HOME (default ~/.local/state/agent-runs); `agent-rep
 def main(argv=None):
     nested = next((key for key in ("AGENT_RUN_CHILD", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED")
                    if key in os.environ), None)
-    if nested:
+    if nested and not {"-h", "--help"} & set(sys.argv[1:] if argv is None else argv):
         print(f"agent-run: {nested} is set; worker environments cannot launch agent-run "
               "(run it from a director session or a plain shell)", file=sys.stderr)
         return 3

@@ -17,4 +17,4 @@
 {{- if eq . "agy" }}
 - When Tucker names a skill (council, draft, …), read its `SKILL.md` and follow it before acting.
 {{- end }}
-- Flag unverified claims in plain words ("unverified", "I expect", "not checked"): replies are read in chat apps. Hand over a viewable deliverable (page, report, video, image) as a Tailscale URL, not an artifact; while runs continue, end with what is still running, not its time limit.
+- Flag unverified claims in plain words ("unverified", "I expect", "not checked"): replies are read in chat apps. Hand over a viewable deliverable (page, report, video, image) as a Tailscale URL, not an artifact; while runs continue, end with what is running, not time limits.

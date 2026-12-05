@@ -93,8 +93,7 @@ def mocked_bwrap_probe(monkeypatch):
     monkeypatch.setattr(subprocess, "run", probe)
     # The shell consult's host prerequisites (systemd user scope, /run/user tmpfs) are covered by
     # the real-sandbox tests; mocked launches must not need them (macOS, containers, CI).
-    monkeypatch.setattr(runner, "probe_scope", lambda: None)
-    monkeypatch.setattr(runner, "tmpfs_child", lambda run: Path(tempfile.mkdtemp(prefix="agent-run-test-child-")))
+    monkeypatch.setattr(runner, "probe_scope", lambda **kw: None)
 
 
 @pytest.fixture
@@ -2718,7 +2717,8 @@ def audit_sandbox(repo, tmp_path, monkeypatch):
 
 def sandbox_child(sandbox, source, *, shell=False):
     _, worktree, run, _ = sandbox
-    script = run / "child/fake.py"
+    # A shell sandbox mounts a private tmpfs over run/child, so its script lives in the worktree.
+    script = (worktree if shell else run / "child") / "fake.py"
     script.write_text(source)
     command = runner.local_sandbox(worktree, run, shell=shell)
     result = subprocess.run(command + [sys.executable, str(script)], cwd=worktree,
@@ -5379,13 +5379,14 @@ def test_local_guard_starts_the_sandbox_in_a_limited_scope(monkeypatch):
 
 
 def test_real_local_guard_runs_in_a_user_scope(audit_sandbox):
-    import shutil
-    if not shutil.which("systemd-run", path="/usr/bin:/bin"):
-        pytest.skip("systemd-run unavailable")
+    try:
+        runner.probe_scope()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
     import threading
     _, worktree, run, _ = audit_sandbox
     (run / "prompt.md").write_text("brief")
-    script = run / "child/scope.py"
+    script = worktree / "scope.py"
     script.write_text("import time\nfrom pathlib import Path\n"
                       "Path('cgroup.txt').write_text(Path('/proc/self/cgroup').read_text())\n"
                       "for _ in range(100):\n"
@@ -5498,26 +5499,6 @@ def test_verify_local_bash_events_by_lane(tmp_path, lane, ok):
     assert any("bash" in issue for issue in verification["issues"]) is (not ok)
 
 
-def test_export_child_bounds_and_skips(tmp_path, monkeypatch):
-    import os
-    monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_BYTES", 64 * 1024)
-    source = tmp_path / "src"
-    (source / "sessions").mkdir(parents=True)
-    (source / "sessions/t.jsonl").write_text("{}\n")
-    (source / "link").symlink_to("/etc/passwd")
-    os.mkfifo(source / "fifo")
-    target = tmp_path / "child"
-    issue = runner.export_child(source, target)
-    assert (target / "sessions/t.jsonl").read_text() == "{}\n"
-    assert not (target / "link").exists() and not (target / "fifo").exists()
-    assert issue and "skipped" in issue and not source.exists()
-    source.mkdir()
-    (source / "big").write_bytes(b"x" * 128 * 1024)
-    issue = runner.export_child(source, tmp_path / "child2")
-    assert issue == "Local output exceeded its byte budget" and not source.exists()
-    assert not (tmp_path / "child2/big").exists()
-
-
 def test_execute_caps_shell_consult_streams(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "LOCAL_STREAM_BUDGET", 64 * 1024)
     run = tmp_path / "run"
@@ -5555,3 +5536,85 @@ def test_model_relay_idle_is_per_connection(monkeypatch):
     while chunk := client.recv(64):
         got += chunk
     assert got == b"tok" * 6
+
+
+def _tar(path, entries):
+    import io
+    import tarfile
+    with tarfile.open(path, "w") as tar:
+        for name, kind, data in entries:
+            info = tarfile.TarInfo(name)
+            if kind == "file":
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            elif kind == "symlink":
+                info.type, info.linkname = tarfile.SYMTYPE, data
+                tar.addfile(info)
+            elif kind == "dir":
+                info.type = tarfile.DIRTYPE
+                tar.addfile(info)
+
+
+def test_extract_child_export_regular_files_only(tmp_path, monkeypatch):
+    archive, target = tmp_path / "x.tar", tmp_path / "child"
+    target.mkdir()
+    _tar(archive, [("sessions/t.jsonl", "file", b"{}\n"), ("link", "symlink", "/etc/passwd"),
+                   ("../escape", "file", b"x"), ("/abs", "file", b"x"), ("d", "dir", None)])
+    issue = runner.extract_child_export(archive, target)
+    assert (target / "sessions/t.jsonl").read_bytes() == b"{}\n"
+    assert not (target / "link").exists() and not (tmp_path / "escape").exists() and not Path("/abs").exists()
+    assert issue and "skipped" in issue
+    monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_BYTES", 10)
+    target2 = tmp_path / "child2"
+    target2.mkdir()
+    _tar(archive, [("a", "file", b"x" * 8), ("b", "file", b"y" * 8)])
+    assert runner.extract_child_export(archive, target2) == "Local output exceeded its byte budget"
+    archive.write_bytes(archive.read_bytes()[:700])
+    target3 = tmp_path / "child3"
+    target3.mkdir()
+    assert "incomplete" in (runner.extract_child_export(archive, target3) or "")
+    assert runner.extract_child_export(tmp_path / "missing.tar", target3) == "Local output export missing"
+
+
+def test_real_shell_consult_child_is_a_private_capped_tmpfs(audit_sandbox, monkeypatch):
+    try:
+        runner.probe_scope()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    caller, _, run, _ = audit_sandbox
+    host_child = run / "child"
+    sandbox_child_cmd = runner.local_sandbox(None, run, caller, shell=True)
+    script = caller / "fill.py"
+    script.write_text("import os, subprocess\n"
+                      f"child = {str(host_child)!r}\n"
+                      "fs = subprocess.run(['stat', '-f', '-c', '%T', child], capture_output=True, text=True).stdout.strip()\n"
+                      "assert fs == 'tmpfs', fs\n"
+                      "n = 0\n"
+                      "try:\n"
+                      "    with open(os.path.join(child, 'big'), 'wb') as f:\n"
+                      "        while n < 400 * (1 << 20): n += f.write(b'x' * (1 << 20)); f.flush()\n"
+                      "except OSError as e:\n"
+                      "    assert e.errno == 28, e\n"
+                      f"assert n <= {runner.LOCAL_CHILD_TMPFS_BYTES}, n\n")
+    result = subprocess.run(runner.scope_prefix()[0] + sandbox_child_cmd + [sys.executable, "-I", str(script)],
+                            env=runner.scope_prefix()[1], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (host_child / "big").exists()
+
+
+def test_execute_flags_stream_overrun_found_in_final_drain(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "LOCAL_STREAM_BUDGET", 1024)
+    run = tmp_path / "run"
+    (run / "child").mkdir(parents=True)
+    (run / "prompt.md").write_text("")
+    command = [sys.executable, "-c", "import os,time\nos.write(1,b'a'*500); time.sleep(0.05); os.write(1,b'b'*1000); os._exit(0)"]
+    meta = {"lane": "sol", "local_shell": True}
+    code, reason = runner.execute(command, tmp_path, run, meta, time.monotonic() + 30, [False])
+    assert reason == "failed" and "output budget" in meta["error"]
+
+
+def test_real_shell_sandbox_with_relay_passes_its_probe(audit_sandbox):
+    # The probe runs the launcher (with --export) before any export pipe exists.
+    caller, _, run, _ = audit_sandbox
+    command = runner.local_sandbox(None, run, caller, endpoint="http://127.0.0.1:9", shell=True)
+    assert command[-3:] == ["--export", str(runner.LOCAL_EXPORT_FD), str(run / "child")]

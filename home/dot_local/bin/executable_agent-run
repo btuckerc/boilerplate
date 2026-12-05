@@ -144,12 +144,15 @@ LOCAL_ENV_KEEP = ("HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "LC_C
 # a sandbox that offers bash starts in a transient user scope with these limits (Linux, systemd),
 # and refuses to start without one.
 LOCAL_SCOPE_LIMITS = ("MemoryMax=8G", "MemorySwapMax=0", "TasksMax=512")
-# A shell consult writes run/child on a private tmpfs under /run/user/<uid>, whose pages count
-# against the scope's memory limit; after exit the runner copies at most this much (regular files
-# only) into the run and removes the tmpfs copy. Its captured stdout+stderr are capped too, and no
-# file it writes can exceed LOCAL_FILE_LIMIT (prlimit), so nothing it does can fill the host disk.
+# A shell consult's run/child is a private, size-capped tmpfs inside its own sandbox (nothing on
+# the host is shared or left behind). When OMP exits, the in-sandbox launcher streams that tree as
+# a tar over a dedicated pipe (LOCAL_EXPORT_FD); the runner keeps at most LOCAL_CHILD_BUDGET_BYTES
+# of it and extracts regular files only. Captured stdout+stderr are capped too, and no file a
+# sandboxed process writes can exceed LOCAL_FILE_LIMIT (prlimit).
+LOCAL_CHILD_TMPFS_BYTES = 256 * 1024 * 1024
 LOCAL_CHILD_BUDGET_BYTES = 128 * 1024 * 1024
 LOCAL_CHILD_BUDGET_ENTRIES = 20_000
+LOCAL_EXPORT_FD = 63
 LOCAL_STREAM_BUDGET = 128 * 1024 * 1024
 LOCAL_FILE_LIMIT = 256 * 1024 * 1024
 LOCAL_MAX_JSONL_RECORDS = 500_000  # Local transcripts so far peak near 75,000 records
@@ -375,7 +378,33 @@ if pid == 0:
         threading.Thread(target=relay, args=(server.accept()[0],), daemon=True).start()
 os.waitpid(pid, 0)
 server.close()
-os.execvp(sys.argv[3], sys.argv[3:])
+if sys.argv[3] != "--export":
+    os.execvp(sys.argv[3], sys.argv[3:])
+# Shell consult: run the command, then stream the private run/child tree to the export pipe.
+export_fd, export_dir, command = int(sys.argv[4]), sys.argv[5], sys.argv[6:]
+try:
+    os.set_inheritable(export_fd, False)
+except OSError:  # no export pipe (the runner's sandbox probe): run the command alone
+    os.execvp(command[0], command)
+child = os.fork()
+if child == 0:
+    os.execvp(command[0], command)
+status = os.waitpid(child, 0)[1]
+import tarfile
+try:
+    with os.fdopen(export_fd, "wb") as sink, tarfile.open(fileobj=sink, mode="w|") as tar:
+        for top, dirs, files in os.walk(export_dir):
+            for name in files:
+                path = os.path.join(top, name)
+                try:
+                    if os.path.isfile(path) and not os.path.islink(path):
+                        tar.add(path, arcname=os.path.relpath(path, export_dir), recursive=False)
+                except OSError:
+                    pass
+except OSError:
+    pass
+code = os.waitstatus_to_exitcode(status)
+sys.exit(code if code >= 0 else 128 - code)
 """
 
 
@@ -418,7 +447,14 @@ def model_relay(endpoint):
                 if not data:
                     break
                 active[0] = time.monotonic()
-                dst.sendall(data)
+                view = memoryview(data)
+                while view:
+                    try:
+                        view = view[dst.send(view):]
+                        active[0] = time.monotonic()
+                    except TimeoutError:
+                        if time.monotonic() - active[0] >= RELAY_IDLE_SECONDS:
+                            raise
         except OSError:
             pass
         finally:
@@ -488,7 +524,7 @@ SYSTEM_DIRS = ("usr", "etc", "opt", "bin", "sbin", "lib", "lib32", "lib64", "lib
 RELAY_PORT = 8080  # unprivileged loopback port inside the sandbox's own network namespace
 
 
-def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, shell=False, child_source=None):
+def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, shell=False):
     """Mount worker output or read-only consult inputs, plus private OMP overlays."""
     # Only absolute PATH entries: a relative one would resolve against the director's cwd.
     search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
@@ -569,16 +605,11 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     child = run / "child"
     child.mkdir(exist_ok=True)
     bind("local run", run)
-    if child_source is None:
-        bind("local child directory", child, flag="--bind")
+    if shell:
+        # Private and size-capped, gone with the sandbox: exported over a pipe (see LAUNCHER).
+        command += ["--size", str(LOCAL_CHILD_TMPFS_BYTES), "--tmpfs", str(child)]
     else:
-        # A shell consult writes run/child on its private tmpfs (see tmpfs_child); the runner
-        # exports a bounded copy into the real run/child after exit.
-        source = Path(child_source)
-        info = os.lstat(source)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            raise ValueError(f"Local child source {source} is not a private directory")
-        command += ["--bind", str(source), str(child)]
+        bind("local child directory", child, flag="--bind")
     if worktree is None:
         cwd = next(iter(inputs.values()))
     else:
@@ -654,11 +685,11 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, sh
     command += ["--remount-ro", "/"]
     if endpoint:
         command += [str(python), "-I", "-c", LAUNCHER, str(RELAY_PORT), RELAY_INSIDE]
+        if shell:
+            command += ["--export", str(LOCAL_EXPORT_FD), str(child)]
     probe = subprocess.run(command + ["true"], env=child_env(), capture_output=True, text=True, cwd="/")
     if probe.returncode:
         raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr.strip())
-    if shell:
-        probe_scope()
     return command
 
 
@@ -1661,15 +1692,16 @@ def verify_local(run, meta):
     sessions = set()
     transcript = None
     allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
-    offered = argv[argv.index("--tools") + 1] if "--tools" in argv[:-1] else None
+    offered = meta.get("offered_tools") or (argv[argv.index("--tools") + 1] if "--tools" in argv[:-1] else None)
     tools_clean = offered == ",".join(allowed)
     if not tools_clean:
         issues.append(f"local offered tools {offered!r}, expected {','.join(allowed)!r}")
     seen = set()
     def flag(issue):
+        issue = issue[:200]
         if issue not in seen and len(seen) < MAX_JSONL_ISSUES:
             seen.add(issue)
-            issues.append(issue[:200])
+            issues.append(issue)
     # Every assistant message in any event must show the attested model, and every
     # tool name anywhere in any event (nested updates included) an allowed tool.
     # Constant state: keep the count, token total and last assistant message, not every message.
@@ -1870,83 +1902,60 @@ def scope_prefix():
             *(arg for limit in LOCAL_SCOPE_LIMITS for arg in ("-p", limit)), "--"], env
 
 
-def probe_scope():
+def probe_scope(timeout=30):
     """Fail fast (and within a bound) when the Local resource scope cannot be created."""
     prefix, env = scope_prefix()
     try:
-        probe = subprocess.run(prefix + ["/bin/true"], env=env, capture_output=True, text=True, cwd="/", timeout=30)
+        probe = subprocess.run(prefix + ["/bin/true"], env=env, capture_output=True, text=True, cwd="/", timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise RuntimeError("Local resource scope (systemd-run --user) did not start within 30 s") from None
+        raise RuntimeError(f"Local resource scope (systemd-run --user) did not start within {timeout} s") from None
     if probe.returncode:
         raise RuntimeError("Local resource scope (systemd-run --user) failed: " + probe.stderr.strip())
 
 
-def tmpfs_child(run):
-    """A private directory on the user runtime tmpfs for a shell consult's writable run/child."""
-    base = Path(f"/run/user/{os.getuid()}")
-    mounts = {}
-    with contextlib.suppress(OSError):
-        for line in Path("/proc/self/mounts").read_text().splitlines():
-            fields = line.split()
-            if len(fields) > 2:
-                mounts[fields[1]] = fields[2]
-    if mounts.get(str(base)) != "tmpfs" or base.is_symlink() or base.stat().st_uid != os.getuid():
-        raise RuntimeError(f"a Local sandbox with bash needs {base} on a private tmpfs for its output")
-    path = Path(tempfile.mkdtemp(prefix=f"agent-run-child-{run.name}-", dir=base))
-    atexit.register(shutil.rmtree, path, True)
-    return path
+def extract_child_export(archive, target):
+    """Extract the regular files of a Local consult's exported run/child tar into target.
 
-
-def export_child(source, target):
-    """Copy at most the Local output budget of regular files from source into target; remove source.
-
-    Returns an issue string when the budget was exceeded or an entry was skipped, else None."""
+    Returns an issue string when entries were skipped, the budget was exceeded or the stream was
+    incomplete, else None. Never follows links; never writes outside target."""
+    import tarfile
     issue = None
     size = entries = 0
     try:
-        stack = [(os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW), target)]
-        while stack:
-            fd, dest = stack.pop()
-            try:
-                dest.mkdir(exist_ok=True)
-                for name in os.listdir(fd):
-                    entries += 1
-                    if entries > LOCAL_CHILD_BUDGET_ENTRIES:
-                        issue = "Local output exceeded its entry budget"
-                        break
-                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    if stat.S_ISDIR(info.st_mode):
-                        stack.append((os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd),
-                                      dest / name))
-                    elif stat.S_ISREG(info.st_mode):
-                        size += info.st_size
-                        if size > LOCAL_CHILD_BUDGET_BYTES:
-                            issue = "Local output exceeded its byte budget"
-                            break
-                        src = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-                        try:
-                            dst = open_fd(dest / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW)
-                            try:
-                                while chunk := os.read(src, 1 << 20):
-                                    os.write(dst, chunk)
-                            finally:
-                                os.close(dst)
-                        finally:
-                            os.close(src)
-                    else:
-                        issue = issue or f"Local output entry skipped (not a file or directory): {name[:80]}"
-            finally:
-                os.close(fd)
-            if issue and "budget" in issue:
-                for fd, _ in stack:
+        with open_read(archive) as source, tarfile.open(fileobj=source, mode="r|") as tar:
+            for member in tar:
+                entries += 1
+                if entries > LOCAL_CHILD_BUDGET_ENTRIES:
+                    return "Local output exceeded its entry budget"
+                parts = Path(member.name).parts
+                if (not member.isfile() or not parts or Path(member.name).is_absolute()
+                        or any(part in ("", ".", "..") for part in parts)):
+                    issue = issue or f"Local output entry skipped: {member.name[:80]!r}"
+                    continue
+                size += member.size
+                if size > LOCAL_CHILD_BUDGET_BYTES:
+                    return "Local output exceeded its byte budget"
+                dest = target
+                for part in parts[:-1]:
+                    dest = dest / part
+                    dest.mkdir(exist_ok=True)
+                reader = tar.extractfile(member)
+                fd = open_fd(dest / parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                try:
+                    while chunk := reader.read(1 << 20):
+                        view = memoryview(chunk)
+                        while view:
+                            view = view[os.write(fd, view):]
+                finally:
                     os.close(fd)
-                break
-    finally:
-        shutil.rmtree(source, ignore_errors=True)
+    except FileNotFoundError:
+        return "Local output export missing"
+    except (OSError, tarfile.TarError, ValueError) as exc:
+        return f"Local output export incomplete: {str(exc)[:120]}"
     return issue
 
 
-def local_guard(command, shell=False):
+def local_guard(command, shell=False, export_fd=None):
     """Own lifetime locks outside the PID namespace, never pass them to bwrap."""
     stopping = [False]
     def stop(signum, frame):
@@ -1965,7 +1974,19 @@ def local_guard(command, shell=False):
             if not prlimit:
                 raise RuntimeError("a Local sandbox with bash needs prlimit for its file-size limit")
             command = [*prefix, prlimit, f"--fsize={LOCAL_FILE_LIMIT}", "--", *command]
-        proc = subprocess.Popen(command, close_fds=True, start_new_session=True, env=env)
+        pass_fds = ()
+        if export_fd is not None:
+            # The launcher inside writes the export to a fixed descriptor number.
+            if export_fd != LOCAL_EXPORT_FD:
+                with contextlib.suppress(OSError):
+                    os.fstat(LOCAL_EXPORT_FD)
+                    raise RuntimeError(f"descriptor {LOCAL_EXPORT_FD} is busy in the Local guardian")
+                os.dup2(export_fd, LOCAL_EXPORT_FD, inheritable=True)
+                os.close(export_fd)
+            pass_fds = (LOCAL_EXPORT_FD,)
+        proc = subprocess.Popen(command, close_fds=True, start_new_session=True, env=env, pass_fds=pass_fds)
+        if pass_fds:
+            os.close(LOCAL_EXPORT_FD)
         expected = process_start(proc.pid)
         while proc.poll() is None:
             if stopping[0]:
@@ -2029,12 +2050,19 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
                 descriptors.callback(os.close, fd)
                 pass_fds += (fd,)
                 command[command.index(flag) + 1] = f"/dev/fd/{fd}"
+        export_read = export_write = None
         if not setup and (meta["lane"] == "local" or meta.get("child", {}).get("harness") == "omp"):
             meta["sandbox_argv"] = command
             guard = ("import runpy,sys; sys.exit(runpy.run_path(sys.argv[1])['local_guard']"
-                     "(sys.argv[3:], shell=sys.argv[2] == 'shell'))")
+                     "(sys.argv[4:], shell=sys.argv[2] == 'shell', export_fd=int(sys.argv[3]) if sys.argv[3] != '-' else None))")
+            if meta.get("local_shell"):
+                export_read, export_write = os.pipe()
+                pending = [export_read, export_write]  # closed on any early exit; ownership moves below
+                descriptors.callback(lambda: [os.close(fd) for fd in pending])
+                pass_fds += (export_write,)
             command = [sys.executable, "-I", "-c", guard, str(Path(__file__).resolve()),
-                       "shell" if meta.get("local_shell") else "plain", *command]
+                       "shell" if meta.get("local_shell") else "plain",
+                       str(export_write) if export_write is not None else "-", *command]
             # Import the guardian only from a neutral cwd. bwrap owns --chdir.
             cwd = "/"
         elif not setup and command[0] == "codex":
@@ -2053,18 +2081,27 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
         before = child_pids()
         proc = subprocess.Popen(command, cwd=cwd, env=child_env(tmpdir=tmpdir, setup=setup), stdin=subprocess.PIPE, preexec_fn=child_setup,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=pass_fds)
+        if export_write is not None:
+            os.close(export_write)
+            pending.remove(export_write)
         meta.update(pid=proc.pid, pgid=proc.pid, child_start=process_start(proc.pid))
         atomic_json(run / "meta.json", meta)
         reason = None
         orphan = False
         position = 0
-        # A shell consult's stdout+stderr land in host files: cap what is kept.
-        budget = [LOCAL_STREAM_BUDGET if meta.get("local_shell") else None]
+        # A shell consult's stdout+stderr and its run/child export land in host files: cap them.
+        streams = [(proc.stdout, out, "streams"), (proc.stderr, err, "streams")]
+        budget = {"streams": LOCAL_STREAM_BUDGET, "export": LOCAL_CHILD_BUDGET_BYTES} if meta.get("local_shell") else {}
+        if export_read is not None:
+            export_sink = descriptors.enter_context(atomic_stream(run / "child-export.tar"))
+            streams.append((os.fdopen(export_read, "rb", buffering=0), export_sink, "export"))
+            pending.remove(export_read)
+            export_read = None
         with selectors.DefaultSelector() as io:
-            for stream, sink in ((proc.stdout, out), (proc.stderr, err)):
+            for stream, sink, kind in streams:
                 descriptors.enter_context(stream)
                 os.set_blocking(stream.fileno(), False)
-                io.register(stream, selectors.EVENT_READ, sink)
+                io.register(stream, selectors.EVENT_READ, (sink, kind))
             descriptors.enter_context(proc.stdin)
             os.set_blocking(proc.stdin.fileno(), False)
             if input_data:
@@ -2085,13 +2122,14 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
                     if not data:
                         retire(key.fileobj)
                         return
-                    if budget[0] is not None:
-                        if len(data) > budget[0]:
-                            data = data[:budget[0]]
-                            meta["output_budget_exceeded"] = True
-                        budget[0] -= len(data)
-                    key.data.write(data)
-                    key.data.flush()
+                    sink, kind = key.data
+                    if kind in budget:
+                        if len(data) > budget[kind]:
+                            data = data[:budget[kind]]
+                            meta["output_budget_exceeded" if kind == "streams" else "export_budget_exceeded"] = True
+                        budget[kind] -= len(data)
+                    sink.write(data)
+                    sink.flush()
                     if not drain:
                         return
 
@@ -2126,6 +2164,10 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
                         receive(key)
         if not orphan:
             reap_strays(before | {proc.pid})
+        if reason is None and meta.get("output_budget_exceeded"):
+            # Also when the overrun arrived in the final drain, after the child had exited.
+            reason = "failed"
+            meta["error"] = meta.get("error") or "Local stdout/stderr exceeded the output budget"
         return proc.returncode, reason
 
 
@@ -2554,7 +2596,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     child_code = None
     packet = None
     read_token = None
-    tmp_child = None
     try:
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
                         "search_web granted; commands run without network; MCP refused" if harness == "agy" else
@@ -2653,10 +2694,11 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             else:
                 consult = Path(args.repo or os.getcwd()).expanduser().absolute()
                 meta["local_shell"] = "bash" in LOCAL_ASK_TOOLS
+                meta["offered_tools"] = ",".join(LOCAL_ASK_TOOLS)
                 if meta["local_shell"]:
-                    tmp_child = tmpfs_child(run)
+                    probe_scope(timeout=min(30, max(1, args.timeout)))
                 command = local_sandbox(None, run, consult, [Path(d).expanduser() for d in args.add_dir], endpoint,
-                                        shell=meta["local_shell"], child_source=tmp_child) + command
+                                        shell=meta["local_shell"]) + command
             meta["sandbox_probe_ok"] = True
             meta["profile_snapshot_before"] = profile_snapshot()
         elif harness == "claude":
@@ -2723,15 +2765,17 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["ignored_base"] = sorted(ignored_files(cwd))
             atomic_json(run / "meta.json", meta)
         if not terminal:
-            try:
-                child_code, terminal = execute(command, cwd, run, meta, deadline, interrupted,
-                                               runner_lock=runner_lock, slot_lock=slot)
-            finally:
-                if tmp_child is not None:
-                    meta["child_export_issue"] = export_child(tmp_child, run / "child")
-                    tmp_child = None
-                    if meta["child_export_issue"]:
-                        meta["error"] = meta.get("error") or meta["child_export_issue"]
+            child_code, terminal = execute(command, cwd, run, meta, deadline, interrupted,
+                                           runner_lock=runner_lock, slot_lock=slot)
+            if meta.get("local_shell"):
+                # The sandbox is gone: its private run/child exists only as the capped export.
+                issue = ("Local output exceeded its byte budget" if meta.get("export_budget_exceeded") else
+                         extract_child_export(run / "child-export.tar", run / "child"))
+                with contextlib.suppress(OSError):
+                    (run / "child-export.tar").unlink()
+                meta["child_export_issue"] = issue
+                if issue:
+                    meta["error"] = meta.get("error") or issue
             # Persist the partial patch before reading any worker-produced
             # transcript/result, even when verification later fails.
             capture_worker_patch(meta, run)

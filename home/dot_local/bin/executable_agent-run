@@ -135,14 +135,23 @@ WORKER_LANES = ("sol", "local", "neon")  # each returns result.patch from its ow
 # The read-only consult may run commands (bash) to check a claim: inside the sandbox below there
 # is no network, every input is read-only, and only /tmp, /run and ~/.cache are scratch.
 LOCAL_ASK_TOOLS = ("read", "grep", "glob", "bash")
-# The sandbox starts from an empty environment plus these (PATH is set separately), so a command
+# A shell sandbox starts from an empty environment plus these (PATH and TMPDIR are set separately), so a command
 # cannot read credentials or session identity from the director's environment.
 LOCAL_ENV_KEEP = ("HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
                   "AGENT_RUN_CHILD", "AGENT_LOCAL_ONLY", "GIT_OPTIONAL_LOCKS", "DISABLE_AUTOUPDATER",
                   "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 # A runaway command must not push nous into the OOM killer, which could pick the inference server:
-# the guardian starts the sandbox in a transient user scope with these limits (Linux, systemd).
+# a sandbox that offers bash starts in a transient user scope with these limits (Linux, systemd),
+# and refuses to start without one.
 LOCAL_SCOPE_LIMITS = ("MemoryMax=8G", "MemorySwapMax=0", "TasksMax=512")
+# run/child is the only host-backed directory the consult can write: the guardian stops the sandbox
+# when it holds more than this, so a command cannot fill the host disk.
+LOCAL_CHILD_BUDGET_BYTES = 128 * 1024 * 1024
+LOCAL_CHILD_BUDGET_ENTRIES = 20_000
+MAX_JSONL_RECORDS = 200_000  # a transcript has thousands; bounds host memory while verifying
+MAX_JSONL_ISSUES = 20
+RELAY_MAX_CONNECTIONS = 8  # concurrent model connections per run; the server batches 4
+RELAY_IDLE_SECONDS = 1200  # a connection silent this long is closed
 MAX_WORKER_BYTES = 512 * 1024 * 1024
 MAX_JSONL_LINE = 16 * 1024 * 1024
 WORKER_READ_BYTES = contextvars.ContextVar("worker_read_bytes", default=None)
@@ -401,19 +410,27 @@ def model_relay(endpoint):
             with contextlib.suppress(OSError):
                 dst.shutdown(socket.SHUT_WR)
 
+    # The consult's shell can reach this socket too, and these threads live in the runner (outside
+    # the sandbox scope): bound concurrent connections and close idle ones.
+    slots = threading.BoundedSemaphore(RELAY_MAX_CONNECTIONS)
+
     def relay(conn):
         try:
-            upstream = socket.create_connection((host, port), timeout=10)
-            upstream.settimeout(None)
-        except OSError:
+            try:
+                upstream = socket.create_connection((host, port), timeout=10)
+                upstream.settimeout(RELAY_IDLE_SECONDS)
+                conn.settimeout(RELAY_IDLE_SECONDS)
+            except OSError:
+                conn.close()
+                return
+            back = threading.Thread(target=pump, args=(upstream, conn), daemon=True)
+            back.start()
+            pump(conn, upstream)
+            back.join()
             conn.close()
-            return
-        back = threading.Thread(target=pump, args=(upstream, conn), daemon=True)
-        back.start()
-        pump(conn, upstream)
-        back.join()
-        conn.close()
-        upstream.close()
+            upstream.close()
+        finally:
+            slots.release()
 
     def accept():
         while True:
@@ -421,7 +438,14 @@ def model_relay(endpoint):
                 conn, _ = server.accept()
             except OSError:
                 return
-            threading.Thread(target=relay, args=(conn,), daemon=True).start()
+            if not slots.acquire(blocking=False):
+                conn.close()
+                continue
+            try:
+                threading.Thread(target=relay, args=(conn,), daemon=True).start()
+            except RuntimeError:
+                slots.release()
+                conn.close()
 
     threading.Thread(target=accept, daemon=True).start()
     return path
@@ -447,7 +471,7 @@ SYSTEM_DIRS = ("usr", "etc", "opt", "bin", "sbin", "lib", "lib32", "lib64", "lib
 RELAY_PORT = 8080  # unprivileged loopback port inside the sandbox's own network namespace
 
 
-def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None):
+def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, shell=False):
     """Mount worker output or read-only consult inputs, plus private OMP overlays."""
     # Only absolute PATH entries: a relative one would resolve against the director's cwd.
     search = os.pathsep.join(f for f in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f))
@@ -460,12 +484,15 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None):
     # explicit inputs. Nothing else on the host (home, /var, /srv, ...) exists inside, so no
     # host socket, FIFO or file outside those trees can be reached. No host network either:
     # the only way out is the model relay below.
-    command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net",
-               "--clearenv", "--setenv", "TMPDIR", "/tmp"]
-    env = child_env()
-    for key in LOCAL_ENV_KEEP:
-        if key in env:
-            command += ["--setenv", key, env[key]]
+    command = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-net"]
+    if shell:
+        # Commands start from an empty environment (no director credentials or session identity)
+        # and cannot create nested user namespaces.
+        command += ["--unshare-user", "--disable-userns", "--clearenv", "--setenv", "TMPDIR", "/tmp"]
+        env = child_env()
+        for key in LOCAL_ENV_KEEP:
+            if key in env:
+                command += ["--setenv", key, env[key]]
     shown = set()
 
     def bind(label, source, target=None, *, flag="--ro-bind", allow_private=False):
@@ -604,6 +631,11 @@ def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None):
     probe = subprocess.run(command + ["true"], env=child_env(), capture_output=True, text=True, cwd="/")
     if probe.returncode:
         raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + probe.stderr.strip())
+    if shell:
+        prefix, env = scope_prefix()
+        probe = subprocess.run(prefix + ["/bin/true"], env=env, capture_output=True, text=True, cwd="/")
+        if probe.returncode:
+            raise RuntimeError("Local resource scope (systemd-run --user) failed: " + probe.stderr.strip())
     return command
 
 
@@ -1177,8 +1209,11 @@ def jsonl(path, issues, *, root=None):
                 raise ValueError("worker file size limit exceeded")
             total = 0
             n = 0
+            bad = 0
             while line := src.readline(MAX_JSONL_LINE + 1):
                 n += 1
+                if n > MAX_JSONL_RECORDS:
+                    raise ValueError("worker JSONL record limit exceeded")
                 total += len(line)
                 consume_worker_bytes(len(line))
                 if len(line) > MAX_JSONL_LINE:
@@ -1193,7 +1228,11 @@ def jsonl(path, issues, *, root=None):
                         raise ValueError("not an object")
                     yield item
                 except (ValueError, UnicodeError):
-                    issues.append(f"invalid JSONL: {path}:{n}")
+                    bad += 1
+                    if bad <= MAX_JSONL_ISSUES:
+                        issues.append(f"invalid JSONL: {path}:{n}")
+                    elif bad == MAX_JSONL_ISSUES + 1:
+                        issues.append(f"invalid JSONL: {path}: further invalid lines not listed")
     except (OSError, ValueError) as exc:
         issues.append(f"unreadable JSONL: {path}: {exc}")
 
@@ -1642,16 +1681,23 @@ def verify_local(run, meta):
     verification["model_ok"], verification["tools_ok"] = verify_messages(
         transcript, meta["model"], set(allowed), issues, local=True, root=run / "child")
     verification["tools_ok"] &= tools_clean
-    records = list(jsonl(transcript, issues, root=run / "child")) if transcript else []
-    for name in {name for record in records for name in event_tool_names(record)} - set(allowed):
-        verification["tools_ok"] = False
-        flag("prohibited tool in transcript: " + str(name))
-    changes = [r for r in records if r.get("type") == "model_change"]
-    thinking = [r for r in records if r.get("type") == "thinking_level_change"]
-    verification["model_ok"] &= bool(changes) and all(
-        r.get("model") == "vllm/" + meta["model"] and r.get("resolvedModelIsFallback") is False for r in changes)
-    verification["effort_ok"] = bool(thinking) and all(
-        r.get("thinkingLevel") == meta.get("effort") for r in thinking)
+    # Streamed: the transcript is sandbox-writable, so never hold it all in host memory.
+    changes = thinking = False
+    changes_ok = thinking_ok = True
+    for record in (jsonl(transcript, issues, root=run / "child") if transcript else ()):
+        for name in event_tool_names(record):
+            if name not in allowed:
+                verification["tools_ok"] = False
+                flag("prohibited tool in transcript: " + str(name))
+        if record.get("type") == "model_change":
+            changes = True
+            changes_ok &= (record.get("model") == "vllm/" + meta["model"]
+                           and record.get("resolvedModelIsFallback") is False)
+        elif record.get("type") == "thinking_level_change":
+            thinking = True
+            thinking_ok &= record.get("thinkingLevel") == meta.get("effort")
+    verification["model_ok"] &= changes and changes_ok
+    verification["effort_ok"] = thinking and thinking_ok
     for field in ("model_ok", "effort_ok"):
         if verification[field] is not True:
             issues.append(f"local {field}: missing or mismatched transcript attestation")
@@ -1772,6 +1818,42 @@ def stop_group(proc, expected, grace_seconds=10):
     return True
 
 
+def scope_prefix():
+    """(argv prefix, env) that run a command in the Local resource scope; refuses without systemd-run."""
+    # systemd-run --scope execs the command in place: the caller stays its parent.
+    # --expand-environment=no: a literal ${NAME} in a mounted path must stay literal.
+    scope = shutil.which("systemd-run", path="/usr/bin:/bin") if sys.platform.startswith("linux") else None
+    if not scope:
+        raise RuntimeError("a Local sandbox with bash needs systemd-run for its resource scope")
+    env = {**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
+    return [scope, "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
+            *(arg for limit in LOCAL_SCOPE_LIMITS for arg in ("-p", limit)), "--"], env
+
+
+def over_budget(roots):
+    """True once the writable trees hold more than the Local output budget (lstat, no symlink follow)."""
+    size = entries = 0
+    stack = list(roots)
+    while stack:
+        top = stack.pop()
+        try:
+            with os.scandir(top) as listing:
+                for entry in listing:
+                    entries += 1
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    size += info.st_blocks * 512
+                    if stat.S_ISDIR(info.st_mode):
+                        stack.append(entry.path)
+                    if size > LOCAL_CHILD_BUDGET_BYTES or entries > LOCAL_CHILD_BUDGET_ENTRIES:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
 def local_guard(command):
     """Own lifetime locks outside the PID namespace, never pass them to bwrap."""
     stopping = [False]
@@ -1782,20 +1864,27 @@ def local_guard(command):
         # --die-with-parent is mandatory: killing this guardian kills the sandbox.
         if "--die-with-parent" not in command:
             raise ValueError("local sandbox must die with its guardian")
-        # systemd-run --scope execs the sandbox in place: the guardian stays bwrap's parent.
-        scope = shutil.which("systemd-run", path="/usr/bin:/bin") if sys.platform.startswith("linux") else None
-        if scope:
-            env = {**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
-            command = [scope, "--user", "--scope", "--quiet", "--collect",
-                       *(arg for limit in LOCAL_SCOPE_LIMITS for arg in ("-p", limit)), "--", *command]
-        else:
-            env = None
+        tools = command[command.index("--tools") + 1].split(",") if "--tools" in command[:-1] else []
+        shell = "bash" in tools
+        env = None
+        writable = []
+        if shell:
+            prefix, env = scope_prefix()
+            writable = [Path(command[i + 1]) for i in range(len(command) - 2) if command[i] == "--bind"]
+            command = [*prefix, *command]
         proc = subprocess.Popen(command, close_fds=True, start_new_session=True, env=env)
         expected = process_start(proc.pid)
+        checked = time.monotonic()
         while proc.poll() is None:
             if stopping[0]:
                 stop_group(proc, expected, grace_seconds=5)
                 stopping[0] = False
+            if writable and time.monotonic() - checked >= 1:
+                checked = time.monotonic()
+                if over_budget(writable):
+                    print("agent-run: Local output exceeded its disk budget; stopping the sandbox",
+                          file=sys.stderr, flush=True)
+                    stop_group(proc, expected, grace_seconds=2)
             try:
                 proc.wait(timeout=0.2)
             except subprocess.TimeoutExpired:
@@ -2374,7 +2463,10 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         "granted" if network else "not granted; Codex sandbox policy applies")
         acceptance = ("The director runs the acceptance check; you cannot execute processes. "
                       "In checks_run list the checks you could not run." if lane == "local" else
-                      "You cannot execute processes; never claim a check you did not run." if omp else
+                      ("You may run short commands (bash) in a sandbox with no network except the model endpoint, "
+                       "read-only inputs and /tmp as scratch. Before you claim how a library, runtime or the code "
+                       "behaves, check it with a short command (e.g. python3 -c) when one can settle it; never claim "
+                       "a check you did not run.") if omp else
                       "You have no shell or process execution; read the check output recorded in the brief or packet, "
                       "never claim a check you did not run, and name any check the director should run." if harness == "claude" else
                       "Run the brief's acceptance check yourself.")
@@ -2434,10 +2526,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             prompt += "\nBrief:\n" + brief.decode()
             if lane == "ask":
                 prompt += "\nThis is a read-only consult/extraction. Make no changes.\n"
-                if omp:
-                    prompt += ("You may run commands (bash) in a sandbox with no network, read-only inputs and "
-                               "/tmp as scratch. Before you claim how a library, runtime or the code behaves, check "
-                               "it with a short command (e.g. python3 -c) when one can settle it.\n")
         prompt += "\nOutput schema:\n" + json.dumps(schema) + "\n"
         atomic_bytes(run / "prompt.md", prompt.encode())
         if omp:
@@ -2465,7 +2553,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 command = local_sandbox(cwd, run, endpoint=endpoint) + command
             else:
                 consult = Path(args.repo or os.getcwd()).expanduser().absolute()
-                command = local_sandbox(None, run, consult, [Path(d).expanduser() for d in args.add_dir], endpoint) + command
+                command = local_sandbox(None, run, consult, [Path(d).expanduser() for d in args.add_dir], endpoint,
+                                        shell="bash" in LOCAL_ASK_TOOLS) + command
             meta["sandbox_probe_ok"] = True
             meta["profile_snapshot_before"] = profile_snapshot()
         elif harness == "claude":
@@ -3213,7 +3302,8 @@ LANE_HELP = {
     "ask": "read-only consult, model by question: neon (fast, precise), astra (high-consequence design or lifecycle), "
            "sol (a repro or invariant), opus (fresh-context skeptic), fable (visual craft), luna (bounded extraction), "
            "local (zero-cloud; reads only --repo and --add-dir, not the brief's folder, nothing under /tmp or /run; "
-           "may run commands in its sandbox: no network, read-only inputs, empty environment, 8 GB/512 tasks)",
+           "may run commands in its sandbox: no network but the model, read-only inputs, cleared environment "
+           "(small allowlist), Linux systemd scope of 8 GiB/no swap/512 tasks, 128 MiB output)",
     "audit": "release audit of one exact commit (strict PASS/BLOCK/UNVERIFIED); result.json is the publish receipt",
     "list": "recent runs and their states", "show": "one run's receipt and result path",
     "cancel": "stop a run", "gc": "remove a finished run's worktree and temporary files (receipts stay)",

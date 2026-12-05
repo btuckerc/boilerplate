@@ -1216,7 +1216,9 @@ def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment,
     monkeypatch.setattr(runner, "execute", inspect)
     assert runner.main(["ask", "--model", "local", "--repo", str(repo), "--brief", str(brief)]) == 1
     assert len(prompts) == 1
-    assert "You cannot execute processes; never claim a check you did not run." in prompts[0]
+    assert "You may run short commands (bash) in a sandbox" in prompts[0]
+    assert "check it with a short command" in prompts[0]
+    assert "cannot execute processes" not in prompts[0]
     assert "Run the brief's acceptance check yourself" not in prompts[0]
     assert "no shell or process execution" not in prompts[0]
 
@@ -2710,11 +2712,11 @@ def audit_sandbox(repo, tmp_path, monkeypatch):
     return caller, worktree, run, agent
 
 
-def sandbox_child(sandbox, source):
+def sandbox_child(sandbox, source, *, shell=False):
     _, worktree, run, _ = sandbox
     script = run / "child/fake.py"
     script.write_text(source)
-    command = runner.local_sandbox(worktree, run)
+    command = runner.local_sandbox(worktree, run, shell=shell)
     result = subprocess.run(command + [sys.executable, str(script)], cwd=worktree,
                             env=runner.child_env(), capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -4989,7 +4991,7 @@ def test_local_ask_inlines_a_brief_anywhere_and_never_binds_its_directory(tmp_pa
     via_proc = Path("/proc/self/root") / brief.relative_to("/")
     sandboxes = []
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-    monkeypatch.setattr(runner, "local_sandbox", lambda *args: sandboxes.append(args) or [])
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: sandboxes.append(args) or [])
     monkeypatch.setattr(runner, "profile_snapshot", lambda: {})
     monkeypatch.setattr(runner, "execute", lambda *a, **k: (_ for _ in ()).throw(ValueError("inspected")))
     export = tmp_path / "export"
@@ -5322,16 +5324,19 @@ def test_local_ask_offers_bash_and_worker_does_not():
 def test_local_sandbox_clears_the_environment(audit_sandbox, monkeypatch):
     monkeypatch.setenv("AGENT_RUN_FAKE_SECRET", "s3cret")
     monkeypatch.setenv("OMP_AUTH_BROKER_TOKEN", "broker")
-    command = runner.local_sandbox(audit_sandbox[1], audit_sandbox[2])
+    command = runner.local_sandbox(audit_sandbox[1], audit_sandbox[2], shell=True)
     assert "--clearenv" in command and command.index("--clearenv") < command.index("--setenv")
+    assert "--disable-userns" in command
     assert "s3cret" not in command and "broker" not in command
-    sandbox_child(audit_sandbox,
-                  "import os\n"
+    assert "--clearenv" not in runner.local_sandbox(audit_sandbox[1], audit_sandbox[2])
+    sandbox_child(audit_sandbox, shell=True, source=
+                  ("import os,subprocess\n"
                   "assert 'AGENT_RUN_FAKE_SECRET' not in os.environ, os.environ\n"
                   "assert 'OMP_AUTH_BROKER_TOKEN' not in os.environ\n"
                   "assert 'DBUS_SESSION_BUS_ADDRESS' not in os.environ\n"
                   "assert os.environ['TMPDIR'] == '/tmp' and os.environ['HOME']\n"
-                  "assert set(os.environ) <= {'PATH', 'PWD', 'TMPDIR', *" + repr(runner.LOCAL_ENV_KEEP) + "}, sorted(os.environ)\n")
+                  "assert set(os.environ) <= {'PATH', 'PWD', 'TMPDIR', *" + repr(runner.LOCAL_ENV_KEEP) + "}, sorted(os.environ)\n"
+                  "assert subprocess.run(['unshare', '-U', 'true']).returncode != 0\n"))
 
 
 def test_local_guard_starts_the_sandbox_in_a_limited_scope(monkeypatch):
@@ -5353,11 +5358,11 @@ def test_local_guard_starts_the_sandbox_in_a_limited_scope(monkeypatch):
     monkeypatch.setattr(runner.shutil, "which", lambda name, path=None: "/usr/bin/systemd-run" if name == "systemd-run" else None)
     monkeypatch.setattr(runner.subprocess, "Popen", popen)
     monkeypatch.setattr(runner, "process_start", lambda pid: "start")
-    sandbox = ["/usr/bin/bwrap", "--die-with-parent", "true"]
+    sandbox = ["/usr/bin/bwrap", "--die-with-parent", "omp-local", "--tools", "read,grep,glob,bash", "x"]
     assert runner.local_guard(sandbox) == 0
     argv = seen["argv"]
     assert argv[0] == "/usr/bin/systemd-run" and argv[argv.index("--") + 1:] == sandbox
-    assert {"--user", "--scope"} <= set(argv)
+    assert {"--user", "--scope", "--expand-environment=no"} <= set(argv)
     for limit in runner.LOCAL_SCOPE_LIMITS:
         assert ["-p", limit] in [argv[i:i + 2] for i in range(len(argv) - 1)]
     assert seen["env"]["XDG_RUNTIME_DIR"] == f"/run/user/{os.getuid()}"
@@ -5367,12 +5372,149 @@ def test_real_local_guard_runs_in_a_user_scope(audit_sandbox):
     import shutil
     if not shutil.which("systemd-run", path="/usr/bin:/bin"):
         pytest.skip("systemd-run unavailable")
+    import threading
     _, worktree, run, _ = audit_sandbox
     (run / "prompt.md").write_text("brief")
     script = run / "child/scope.py"
-    script.write_text("from pathlib import Path\n"
-                      "Path('cgroup.txt').write_text(Path('/proc/self/cgroup').read_text())\n")
-    command = runner.local_sandbox(worktree, run) + [sys.executable, "-I", str(script)]
-    code, terminal = runner.execute(command, worktree, run, {"lane": "local"}, time.monotonic() + 10, [False])
-    assert code == 0 and terminal is None
-    assert ".scope" in (worktree / "cgroup.txt").read_text()
+    script.write_text("import time\nfrom pathlib import Path\n"
+                      "Path('cgroup.txt').write_text(Path('/proc/self/cgroup').read_text())\n"
+                      "for _ in range(100):\n"
+                      "    if Path('go.txt').exists(): break\n"
+                      "    time.sleep(0.1)\n")
+    command = runner.local_sandbox(worktree, run, shell=True) + [sys.executable, "-I", str(script), "--tools", "bash"]
+    out = {}
+    worker = threading.Thread(target=lambda: out.update(result=runner.execute(
+        command, worktree, run, {"lane": "local"}, time.monotonic() + 20, [False])))
+    worker.start()
+    for _ in range(100):
+        if (worktree / "cgroup.txt").exists():
+            break
+        time.sleep(0.1)
+    group = Path("/sys/fs/cgroup") / (worktree / "cgroup.txt").read_text().strip().split("::", 1)[1].lstrip("/")
+    limits = {name: (group / name).read_text().strip() for name in ("memory.max", "memory.swap.max", "pids.max")}
+    (worktree / "go.txt").write_text("go")
+    worker.join()
+    assert out["result"] == (0, None)
+    assert group.name.startswith("run-") and group.name.endswith(".scope")
+    assert limits == {"memory.max": str(8 * 1024 ** 3), "memory.swap.max": "0", "pids.max": "512"}
+
+
+def test_real_local_guard_stops_output_over_budget(audit_sandbox, monkeypatch):
+    import shutil
+    if not shutil.which("systemd-run", path="/usr/bin:/bin"):
+        pytest.skip("systemd-run unavailable")
+    _, worktree, run, _ = audit_sandbox
+    (run / "prompt.md").write_text("brief")
+    script = run / "child/fill.py"
+    script.write_text("import time\nfrom pathlib import Path\n"
+                      f"with open({str(run / 'child/big.bin')!r}, 'wb') as f:\n"
+                      "    for _ in range(160): f.write(b'x' * (1 << 20)); f.flush()\n"
+                      "time.sleep(30)\n")
+    command = runner.local_sandbox(None, run, audit_sandbox[0], shell=True) + [sys.executable, "-I", str(script), "--tools", "bash"]
+    started = time.monotonic()
+    code, _ = runner.execute(command, audit_sandbox[0], run, {"lane": "ask", "child": {"harness": "omp"}},
+                             time.monotonic() + 40, [False])
+    assert code != 0 and time.monotonic() - started < 15
+    (run / "child/big.bin").unlink()
+
+
+def test_local_guard_refuses_a_shell_without_a_scope(monkeypatch):
+    monkeypatch.setattr(runner.sys, "platform", "linux")
+    monkeypatch.setattr(runner.shutil, "which", lambda name, path=None: None)
+    with pytest.raises(RuntimeError, match="needs systemd-run"):
+        runner.local_guard(["/usr/bin/bwrap", "--die-with-parent", "omp-local", "--tools", "read,bash", "x"])
+
+
+def test_local_guard_worker_without_shell_has_no_scope(monkeypatch):
+    seen = {}
+
+    class Proc:
+        pid = 1
+        returncode = 0
+        def poll(self):
+            return 0
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(runner.shutil, "which", lambda name, path=None: None)
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda argv, **kw: seen.update(argv=argv) or Proc())
+    monkeypatch.setattr(runner, "process_start", lambda pid: "start")
+    sandbox = ["/usr/bin/bwrap", "--die-with-parent", "omp-local", "--tools", "read,edit,write,grep,glob", "x"]
+    assert runner.local_guard(sandbox) == 0 and seen["argv"] == sandbox
+
+
+def test_over_budget_counts_blocks_and_entries(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_BYTES", 64 * 1024)
+    monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_ENTRIES", 50)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a/small").write_bytes(b"x" * 1024)
+    (tmp_path / "link").symlink_to("/usr")
+    assert not runner.over_budget([tmp_path])
+    (tmp_path / "a/big").write_bytes(b"x" * 128 * 1024)
+    assert runner.over_budget([tmp_path])
+    (tmp_path / "a/big").unlink()
+    for i in range(60):
+        (tmp_path / f"f{i}").touch()
+    assert runner.over_budget([tmp_path])
+
+
+def test_jsonl_caps_records_and_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "MAX_JSONL_RECORDS", 50)
+    path = tmp_path / "t.jsonl"
+    path.write_text("not json\n" * 40)
+    issues = []
+    assert list(runner.jsonl(path, issues)) == []
+    assert len(issues) == runner.MAX_JSONL_ISSUES + 1 and "not listed" in issues[-1]
+    path.write_text("{}\n" * 60)
+    issues = []
+    assert len(list(runner.jsonl(path, issues))) == 50
+    assert any("record limit" in issue for issue in issues)
+
+
+def test_model_relay_caps_connections(monkeypatch):
+    import socket
+    import threading
+    upstream = socket.socket()
+    upstream.bind(("127.0.0.1", 0))
+    upstream.listen(64)
+    held = []
+    threading.Thread(target=lambda: [held.append(upstream.accept()[0]) for _ in range(64)], daemon=True).start()
+    path = runner.model_relay(f"http://127.0.0.1:{upstream.getsockname()[1]}")
+    clients = []
+    for _ in range(runner.RELAY_MAX_CONNECTIONS + 4):
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(str(path))
+        c.settimeout(2)
+        clients.append(c)
+    time.sleep(0.5)
+    closed = 0
+    for c in clients:
+        c.setblocking(False)
+        try:
+            closed += c.recv(1) == b""
+        except BlockingIOError:
+            pass
+    assert closed == 4
+    for c in clients:
+        c.close()
+
+
+@pytest.mark.parametrize("lane,ok", [("ask", True), ("local", False)])
+def test_verify_local_bash_events_by_lane(tmp_path, lane, ok):
+    model = "local-model"
+    message = {"role": "assistant", "provider": "vllm", "model": model,
+               "content": [{"type": "text", "text": '{"ok": true}'}], "stopReason": "stop"}
+    write_records(tmp_path / "child/sessions/time_session.jsonl", [
+        {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+        {"type": "thinking_level_change", "thinkingLevel": "medium"},
+        {"type": "message", "message": dict(message)}])
+    write_records(tmp_path / "events.jsonl", [{"type": "session", "id": "session"},
+                                             {"type": "tool_execution_update", "toolCallId": "t", "toolName": "bash"},
+                                             {"type": "message_end", "message": message}])
+    tools = runner.LOCAL_ASK_TOOLS if lane == "ask" else runner.LOCAL_TOOLS
+    meta = {"lane": lane, "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
+            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", ",".join(tools)],
+            "child": {"transcript_path": None}}
+    verification = runner.verify_local(tmp_path, meta)
+    assert verification["tools_ok"] is ok
+    assert any("bash" in issue for issue in verification["issues"]) is (not ok)

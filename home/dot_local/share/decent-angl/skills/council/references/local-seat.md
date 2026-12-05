@@ -34,3 +34,9 @@ each): pk-c0a now returns a full review (the 16K run was blank) but misses the
 symlink-hop blocker and repeats a false should (claims `send_error` writes a body on
 HEAD; CPython guards it); pk-5e1 still 0/5 at should level (one root cause flagged as a
 nit). The cap removed the blank answers; recall and execution-free stdlib guesses remain.
+
+Execution in the consult (2026-12-05): `agent-run ask --model local` now offers
+`bash` inside its bwrap sandbox (no network but the model relay, read-only inputs,
+cleared environment, a systemd user scope of 8 GiB/no swap/512 tasks, 128 MiB of
+output). Its transcript, and so its model/effort attestation, is writable by those
+commands: treat the receipt as the model's own record, not independent evidence.

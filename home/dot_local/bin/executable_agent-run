@@ -6,9 +6,9 @@ import contextlib
 import collections
 import contextvars
 import datetime as dt
-import decimal
 import errno
 import fcntl
+from fractions import Fraction
 import functools
 import hashlib
 import ipaddress
@@ -164,8 +164,6 @@ LOCAL_FILE_LIMIT = 256 * 1024 * 1024
 LOCAL_MAX_JSONL_RECORDS = 500_000  # Local transcripts so far peak near 75,000 records
 LOCAL_BRIEF_MAX_BYTES = 1024 * 1024
 LOCAL_SCHEMA_MAX_BYTES = 256 * 1024
-LOCAL_FINALIZE_GRACE = 10
-LOCAL_FINALIZE_LOCK_TIMEOUT = 5
 LOCAL_MODELS_PROBE_TIMEOUT = 2.0
 MAX_JSONL_ISSUES = 20
 RELAY_MAX_CONNECTIONS = 4  # concurrent model connections per run; the server batches 4
@@ -174,8 +172,6 @@ MAX_WORKER_BYTES = 512 * 1024 * 1024
 MAX_JSONL_LINE = 16 * 1024 * 1024
 WORKER_READ_BYTES = contextvars.ContextVar("worker_read_bytes", default=None)
 _LOCAL_DEADLINE = contextvars.ContextVar("local_deadline", default=None)
-_LOCAL_WATCHDOG = contextvars.ContextVar("local_watchdog", default=None)
-_REAL_MONOTONIC = time.monotonic
 
 
 class StrictSchemaError(ValueError):
@@ -1426,21 +1422,11 @@ def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
     else:
         probe_timeout = cap
     probe_deadline = start + probe_timeout
-    wd = _LOCAL_WATCHDOG.get()
-    if wd is not None and wd.is_closing():
-        raise TimeoutError(deadline_msg)
     proc = subprocess.Popen(
         command, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd="/", start_new_session=True,
     )
     expected = process_start(proc.pid)
-    if wd is not None and not wd.register_child(proc.pid, expected):
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait(timeout=1)
-        if proc.stderr is not None:
-            with contextlib.suppress(OSError):
-                proc.stderr.close()
-        raise TimeoutError(deadline_msg)
     stderr_buf = bytearray()
     max_err_keep = 8192
 
@@ -1526,9 +1512,6 @@ def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
             with contextlib.suppress(OSError):
                 proc.stderr.close()
         raise
-    finally:
-        if wd is not None:
-            wd.unregister_child(proc.pid)
     if proc.returncode:
         err_text = stderr_buf.decode(errors="replace")[-2000:].strip()
         raise RuntimeError(fail_prefix + err_text)
@@ -2030,23 +2013,12 @@ def _run_bounded_command(command, *, env=None, cwd=None, pass_fds=(), deadline=N
         raise RuntimeError(f"{label} cancelled")
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError(f"{label} timed out")
-    wd = _LOCAL_WATCHDOG.get()
-    if wd is not None and wd.is_closing():
-        raise TimeoutError(f"{label} timed out")
     proc = subprocess.Popen(
         command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         pass_fds=pass_fds, start_new_session=True,
     )
     expected = process_start(proc.pid)
-    if wd is not None and not wd.register_child(proc.pid, expected):
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait(timeout=1)
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
-        raise TimeoutError(f"{label} timed out")
     stdout_buf = bytearray()
     stderr_buf = bytearray()
 
@@ -2145,9 +2117,6 @@ def _run_bounded_command(command, *, env=None, cwd=None, pass_fds=(), deadline=N
                 with contextlib.suppress(OSError):
                     stream.close()
         raise
-    finally:
-        if wd is not None:
-            wd.unregister_child(proc.pid)
     return proc.returncode, bytes(stdout_buf), bytes(stderr_buf)
 
 
@@ -2382,24 +2351,8 @@ def _format_schema_path(root_path, parts):
     return root_path + "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in parts)
 
 
-def _to_exact_decimal(x):
-    if isinstance(x, decimal.Decimal):
-        return x
-    if isinstance(x, int):
-        return decimal.Decimal(x)
-    return decimal.Decimal(str(x))
-
-
 def _is_finite_number(x):
-    if isinstance(x, bool):
-        return False
-    if isinstance(x, int):
-        return True
-    if isinstance(x, float):
-        return math.isfinite(x)
-    if isinstance(x, decimal.Decimal):
-        return x.is_finite()
-    return False
+    return (isinstance(x, int) and not isinstance(x, bool)) or (isinstance(x, float) and math.isfinite(x))
 
 
 def _is_exact_integer(x):
@@ -2407,96 +2360,11 @@ def _is_exact_integer(x):
         return False
     if isinstance(x, int):
         return True
-    if isinstance(x, float):
-        return math.isfinite(x) and x.is_integer()
-    if isinstance(x, decimal.Decimal):
-        if not x.is_finite():
-            return False
-        if x.is_zero():
-            return True
-        t = x.as_tuple()
-        if t.exponent >= 0:
-            return True
-        frac_len = -t.exponent
-        if frac_len >= len(t.digits):
-            return False
-        return all(d == 0 for d in t.digits[-frac_len:])
-    return False
+    return isinstance(x, float) and math.isfinite(x) and x.is_integer()
 
 
-def _digits_to_int(digits):
-    n = len(digits)
-    if n <= 4000:
-        return int("".join(map(str, digits)))
-    acc = 0
-    step = 1000
-    base = 10 ** step
-    i = 0
-    while i + step <= n:
-        acc = acc * base + int("".join(map(str, digits[i:i + step])))
-        i += step
-    rem = n - i
-    if rem:
-        acc = acc * (10 ** rem) + int("".join(map(str, digits[i:])))
-    return acc
-
-
-def _decimal_parts(x):
-    """Return (mantissa_int >= 0, exponent_int) for finite int, float, or Decimal."""
-    if isinstance(x, int):
-        return abs(x), 0
-    d = x if isinstance(x, decimal.Decimal) else decimal.Decimal(str(x))
-    if d.is_zero():
-        return 0, 0
-    _, digits, exp = d.as_tuple()
-    end = len(digits)
-    while end > 0 and digits[end - 1] == 0:
-        end -= 1
-        exp += 1
-    if end == 0:
-        return 0, 0
-    return _digits_to_int(digits[:end]), exp
-
-
-def _is_exact_multiple(val, mult):
-    """Return True iff exact decimal val is an integer multiple of positive exact decimal mult."""
-    if isinstance(val, int) and isinstance(mult, int):
-        return val % mult == 0
-    m_v, e_v = _decimal_parts(val)
-    if m_v == 0:
-        return True
-    m_m, e_m = _decimal_parts(mult)
-    diff = e_v - e_m
-    if diff >= 0:
-        return ((m_v % m_m) * pow(10, diff, m_m)) % m_m == 0
-    if m_v % m_m != 0:
-        return False
-    q = m_v // m_m
-    k = -diff
-    if q.bit_length() <= 3 * k:
-        return False
-    return q % (10 ** k) == 0
-
-
-def _canonical_decimal(x):
-    """Unique canonical string for any mathematically equal finite JSON number."""
-    if isinstance(x, int):
-        if x == 0:
-            return "0"
-        s = str(x)
-        neg = s.startswith("-")
-        digits = s[1:] if neg else s
-        stripped = digits.rstrip("0")
-        exp = len(digits) - len(stripped)
-        return ("-" if neg else "") + stripped + (f"e{exp}" if exp else "")
-    d = x if isinstance(x, decimal.Decimal) else decimal.Decimal(str(x))
-    if d.is_zero():
-        return "0"
-    sign, digits, exp = d.as_tuple()
-    dig_str = "".join(map(str, digits)).lstrip("0")
-    stripped = dig_str.rstrip("0")
-    exp += len(dig_str) - len(stripped)
-    return ("-" if sign else "") + stripped + (f"e{exp}" if exp else "")
+def _to_fraction(x):
+    return Fraction(x) if isinstance(x, int) else Fraction(str(x))
 
 
 def validate(value, schema, root=None, path="$", depth=0, *,
@@ -2550,18 +2418,12 @@ def validate(value, schema, root=None, path="$", depth=0, *,
                 bits = x.bit_length()
                 if bits >= 64:
                     _charge(bits // 3)
-                return _canonical_decimal(x)
+                return f"{x:x}/1"
             if isinstance(x, float):
                 if not math.isfinite(x):
                     raise ValueError("non-finite number")
-                return _canonical_decimal(x)
-            if isinstance(x, decimal.Decimal):
-                if not x.is_finite():
-                    raise ValueError("non-finite number")
-                t = x.as_tuple()
-                if len(t.digits) >= 20:
-                    _charge(len(t.digits))
-                return _canonical_decimal(x)
+                f = Fraction(str(x))
+                return f"{f.numerator:x}/{f.denominator:x}"
             if isinstance(x, str):
                 if x:
                     _charge(len(x))
@@ -2647,11 +2509,9 @@ def validate(value, schema, root=None, path="$", depth=0, *,
             if not {"allOf": matches == len(variants), "anyOf": matches > 0,
                     "oneOf": matches == 1, "not": matches == 0}[keyword]:
                 _mismatch(f"{keyword} failed")
-        if (isinstance(val, float) and not math.isfinite(val)) or (
-            isinstance(val, decimal.Decimal) and not val.is_finite()
-        ):
+        if isinstance(val, float) and not math.isfinite(val):
             raise ValueError(f"{_fmt()}: non-finite number")
-        is_num = isinstance(val, (int, float, decimal.Decimal)) and not isinstance(val, bool)
+        is_num = isinstance(val, (int, float)) and not isinstance(val, bool)
         types = {"object": isinstance(val, dict), "array": isinstance(val, list),
                  "string": isinstance(val, str), "boolean": isinstance(val, bool), "null": val is None,
                  "integer": _is_exact_integer(val),
@@ -2803,10 +2663,10 @@ def validate(value, schema, root=None, path="$", depth=0, *,
                     bound = sch[k]
                     if not _is_finite_number(bound):
                         raise ValueError(f"{_fmt()}: invalid {k}")
-                    if isinstance(val, (int, decimal.Decimal)) and isinstance(bound, (int, decimal.Decimal)):
+                    if isinstance(val, int) and isinstance(bound, int):
                         lhs, rhs = val, bound
                     else:
-                        lhs, rhs = _to_exact_decimal(val), _to_exact_decimal(bound)
+                        lhs, rhs = _to_fraction(val), _to_fraction(bound)
                     bad = (lhs < rhs if k == "minimum" else
                            lhs > rhs if k == "maximum" else
                            lhs <= rhs if k == "exclusiveMinimum" else
@@ -2817,7 +2677,9 @@ def validate(value, schema, root=None, path="$", depth=0, *,
                 mult = sch["multipleOf"]
                 if not _is_finite_number(mult) or mult <= 0:
                     raise ValueError(f"{_fmt()}: invalid multipleOf")
-                if not _is_exact_multiple(val, mult):
+                ok = (val % mult == 0 if isinstance(val, int) and isinstance(mult, int)
+                      else (_to_fraction(val) / _to_fraction(mult)).denominator == 1)
+                if not ok:
                     _mismatch("multipleOf failed")
 
     _validate(value, schema, depth)
@@ -3042,19 +2904,16 @@ def verify_messages(path, model, tools, issues, *, local=False, root=None, max_r
 def verify_claude(run, meta, cwd):
     verification = blank_verification()
     verification.update(tools_ok=False, sandbox_evidence="transcript-tools", attestation_evidence="transcript")
-    raw_events = read_bytes(run / "events.jsonl").decode()
-    data = json.loads(raw_events)
-    exact_data = json.loads(raw_events, parse_float=_finite_decimal)
+    data = json.loads(read_bytes(run / "events.jsonl").decode())
     if isinstance(data, list):  # `verbose: true` makes --output-format json print every event
         data = next((e for e in reversed(data) if isinstance(e, dict) and e.get("type") == "result"), {})
-        exact_data = next((e for e in reversed(exact_data) if isinstance(e, dict) and e.get("type") == "result"), {})
     transcript = None
     if data.get("is_error") is not False:
         verification["issues"].append("Claude is_error is not false")
     if "structured_output" not in data:
         verification["issues"].append("Claude structured_output absent")
     else:
-        atomic_bytes(run / "result.json", (_dumps_exact_json(exact_data["structured_output"]) + "\n").encode())
+        atomic_json(run / "result.json", data["structured_output"])
     session = data.get("session_id")
     meta["child"]["session_id"] = session
     meta["tokens"] = data.get("usage", data.get("modelUsage"))
@@ -3185,7 +3044,6 @@ def validate_local_schema(schema, path="$", depth=0):
                 item is None
                 or isinstance(item, (str, bool, int))
                 or (isinstance(item, float) and math.isfinite(item))
-                or (isinstance(item, decimal.Decimal) and item.is_finite())
             )
             if not is_scalar:
                 raise ValueError(
@@ -3343,9 +3201,7 @@ def verify_agy(run, meta):
                         attestation_evidence="transcript", effort_evidence="model-slug")
     issues = verification["issues"]
     try:
-        raw_events = read_bytes(run / "events.jsonl").decode()
-        data = json.loads(raw_events)
-        exact_data = json.loads(raw_events, parse_float=_finite_decimal)
+        data = json.loads(read_bytes(run / "events.jsonl").decode())
     except (OSError, ValueError, RecursionError) as exc:
         issues.append("agy printed no JSON result: " + str(exc))
         return verification
@@ -3358,7 +3214,7 @@ def verify_agy(run, meta):
     if "structured_output" not in data:
         issues.append("agy structured_output absent")
     else:
-        atomic_bytes(run / "result.json", (_dumps_exact_json(exact_data["structured_output"]) + "\n").encode())
+        atomic_json(run / "result.json", data["structured_output"])
     meta["tokens"] = data.get("usage")
     conversation = data.get("conversation_id")
     meta["child"]["session_id"] = conversation
@@ -3415,54 +3271,8 @@ def _finite_float(text):
     return value
 
 
-def _finite_decimal(text):
-    try:
-        value = decimal.Decimal(text)
-    except decimal.InvalidOperation as exc:
-        raise ValueError(f"number {text} out of decimal range") from exc
-    if not value.is_finite():
-        raise ValueError(f"number {text} is not finite")
-    return value
-
-
-def _dumps_exact_json(value, indent=2):
-    """Serialize JSON preserving exact Decimal literals without float rounding."""
-    def _emit(v, level):
-        if v is None:
-            return "null"
-        if isinstance(v, bool):
-            return "true" if v else "false"
-        if isinstance(v, int):
-            return str(v)
-        if isinstance(v, decimal.Decimal):
-            if not v.is_finite():
-                raise ValueError("Out of range float values are not JSON compliant")
-            return str(v)
-        if isinstance(v, float):
-            return json.dumps(v, allow_nan=False)
-        if isinstance(v, str):
-            return json.dumps(v)
-        if isinstance(v, list):
-            if not v:
-                return "[]"
-            pad = " " * (indent * (level + 1))
-            end_pad = " " * (indent * level)
-            return "[\n" + ",\n".join(pad + _emit(item, level + 1) for item in v) + "\n" + end_pad + "]"
-        if isinstance(v, dict):
-            if not v:
-                return "{}"
-            pad = " " * (indent * (level + 1))
-            end_pad = " " * (indent * level)
-            return "{\n" + ",\n".join(
-                f"{pad}{json.dumps(k)}: {_emit(item, level + 1)}" for k, item in v.items()
-            ) + "\n" + end_pad + "}"
-        raise TypeError(f"Object of type {type(v).__name__} is not JSON serializable")
-    return _emit(value, 0)
-
-
 # NaN/Infinity are not JSON, and an overflowing exponent must not become infinity.
 strict_json = json.JSONDecoder(parse_constant=_no_constant, parse_float=_finite_float)
-exact_json = json.JSONDecoder(parse_constant=_no_constant, parse_float=_finite_decimal)
 
 
 def event_parts(value, depth=0):
@@ -3764,12 +3574,7 @@ def verify_local(run, meta, *, deadline=None, cancelled=None):
         if json_depth(result) > LOCAL_RESULT_DEPTH:
             raise ValueError("Local result nesting limit exceeded")
         _check_local_abort(deadline, cancelled, "Local verification")
-        raw_bytes = (text if text.endswith("\n") else text + "\n").encode()
-        wd = _LOCAL_WATCHDOG.get()
-        if wd is not None:
-            wd.write_if_open(run / "result.json", raw_bytes)
-        else:
-            atomic_bytes(run / "result.json", raw_bytes)
+        atomic_json(run / "result.json", result)
     except TimeoutError:
         raise
     except RuntimeError as exc:
@@ -4215,197 +4020,6 @@ def reap_strays(before):
                 os.waitpid(pid, 0)
 
 
-class _LocalWatchdog:
-    """Finalization backstop for Local runs.
-
-    Armed at run start (before initial receipt and index writes) with the run's
-    own monotonic deadline. At deadline + LOCAL_FINALIZE_GRACE (or
-    LOCAL_FINALIZE_GRACE after a cancel request), it first kills all active child
-    process groups without taking any lock, then tries finalize_lock for at most
-    LOCAL_FINALIZE_LOCK_TIMEOUT (5 s). If it gets the lock and the receipt is not
-    final, it decides the state through decide_receipt_state (forced late, or
-    cancelled), discards result.json, writes the terminal receipt, appends the
-    index entry, and exits with os._exit(1). If it cannot get the lock in time,
-    it exits without writing so _settle_abandoned reports the run as abandoned.
-    """
-
-    def __init__(self, root, run, *, initial_meta, start_mono, start_utc,
-                 deadline, deadline_utc, is_cancelled, cancel_mono, initial_children,
-                 real_start=None, real_deadline=None,
-                 grace=None, lock_timeout=None, exit_fn=None):
-        self.root = root
-        self.run = run
-        self._initial_meta_json = json.dumps(initial_meta)
-        self._start_mono = start_mono
-        self._start_utc = start_utc
-        self._deadline = deadline
-        self._deadline_utc = deadline_utc
-        self._real_start = start_mono if real_start is None else real_start
-        self._real_deadline = deadline if real_deadline is None else real_deadline
-        self._is_cancelled = is_cancelled
-        self._cancel_mono = cancel_mono
-        self._initial_children = frozenset(initial_children)
-        self._grace = LOCAL_FINALIZE_GRACE if grace is None else grace
-        self._lock_timeout = LOCAL_FINALIZE_LOCK_TIMEOUT if lock_timeout is None else lock_timeout
-        self._exit_fn = os._exit if exit_fn is None else exit_fn
-        self.finalize_lock = threading.Lock()
-        self.finalized = False
-        self.fired = False
-        self._closing = False
-        self._children = {}  # pgid -> expected_start
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="local-watchdog", daemon=True)
-
-    def start(self):
-        self._thread.start()
-
-    def stop(self):
-        self._stop.set()
-        if self._thread.is_alive() and threading.current_thread() is not self._thread:
-            self._thread.join(timeout=2.0)
-
-    def is_closing(self):
-        return self._closing
-
-    def register_child(self, pgid, expected):
-        self._children[pgid] = expected
-        if self._closing:
-            self._children.pop(pgid, None)
-            kill_group(pgid, signal.SIGKILL, expected)
-            return False
-        return True
-
-    def unregister_child(self, pgid):
-        self._children.pop(pgid, None)
-
-    def write_if_open(self, path, value):
-        with self.finalize_lock:
-            if self.finalized:
-                raise TimeoutError("Local run already finalized by watchdog")
-            if isinstance(value, (bytes, bytearray)):
-                atomic_bytes(path, value)
-            else:
-                atomic_json(path, value)
-
-    def _kill_children(self, fallback_pgid=None, fallback_start=None):
-        self._closing = True
-        groups = self._children.copy()
-        if fallback_pgid and fallback_start and fallback_pgid not in groups:
-            groups[fallback_pgid] = fallback_start
-        live = []
-        for pgid, expected in groups.items():
-            if expected is not None and kill_group(pgid, signal.SIGTERM, expected):
-                live.append((pgid, expected))
-        if live:
-            kill_wait = min(0.25, max(0.05, self._grace * 0.1))
-            until = _REAL_MONOTONIC() + kill_wait
-            while live and _REAL_MONOTONIC() < until:
-                live = [(pgid, exp) for pgid, exp in live if kill_group(pgid, 0, exp)]
-                if live:
-                    time.sleep(min(0.02, max(0.0, until - _REAL_MONOTONIC())))
-            for pgid, expected in live:
-                kill_group(pgid, signal.SIGKILL, expected)
-            if live:
-                time.sleep(0.02)
-        own_pgrp = os.getpgrp()
-        for _ in range(2):
-            strays = child_pids() - self._initial_children
-            if not strays:
-                break
-            for pid in strays:
-                with contextlib.suppress(OSError):
-                    pgid = os.getpgid(pid)
-                    if pgid != own_pgrp:
-                        os.killpg(pgid, signal.SIGKILL)
-                    os.kill(pid, signal.SIGKILL)
-            for pid in strays:
-                with contextlib.suppress(ChildProcessError, OSError):
-                    os.waitpid(pid, os.WNOHANG)
-
-    def _fire(self, *, cancelled):
-        if self.finalized:
-            return
-        with contextlib.suppress(Exception):
-            self._kill_children()
-        acquired = self.finalize_lock.acquire(timeout=self._lock_timeout)
-        if not acquired:
-            self.fired = True
-            self._exit_fn(1)
-            return
-        try:
-            if self.finalized:
-                return
-            self.finalized = True
-            self.fired = True
-            try:
-                try:
-                    wd_meta = json.loads(read_bytes(self.run / "meta.json"))
-                    if not isinstance(wd_meta, dict):
-                        wd_meta = json.loads(self._initial_meta_json)
-                except Exception:
-                    wd_meta = json.loads(self._initial_meta_json)
-                with contextlib.suppress(Exception):
-                    fallback_pgid = wd_meta.get("pgid")
-                    fallback_start = wd_meta.get("child_start")
-                    if fallback_pgid and fallback_start:
-                        self._kill_children(fallback_pgid, fallback_start)
-                with contextlib.suppress(OSError):
-                    (self.run / "result.json").unlink()
-                cancelled_now = cancelled
-                if not cancelled_now:
-                    with contextlib.suppress(OSError):
-                        cancelled_now = bool(self._is_cancelled())
-                elapsed_real = max(0.0, _REAL_MONOTONIC() - self._real_start)
-                now_mono = self._start_mono + elapsed_real
-                if not cancelled_now:
-                    now_mono = max(now_mono, self._deadline)
-                state, decided_at, late = decide_receipt_state(
-                    None,
-                    local=True,
-                    has_issue=False,
-                    omp_timeout=False,
-                    cancelled=cancelled_now,
-                    start_mono=self._start_mono,
-                    start_utc=self._start_utc,
-                    deadline=self._deadline,
-                    deadline_utc=self._deadline_utc,
-                    now_mono=now_mono,
-                )
-                wd_meta["state"] = state
-                if state == "unverified" and late:
-                    wd_meta["error"] = "run deadline exceeded; consistency not checked"
-                wd_meta["decided_at"] = decided_at
-                wd_meta["ended_at"] = decided_at
-                atomic_json(self.run / "meta.json", wd_meta)
-                append_index(self.root, wd_meta)
-            finally:
-                self._exit_fn(1)
-        finally:
-            self.finalize_lock.release()
-
-    def _run(self):
-        real_deadline = self._real_deadline
-        cancel_at = None
-        while not self._stop.is_set():
-            now_real = _REAL_MONOTONIC()
-            if cancel_at is None:
-                if self._cancel_mono[0] is not None:
-                    cancel_at = self._cancel_mono[0]
-                else:
-                    with contextlib.suppress(OSError):
-                        if self._is_cancelled():
-                            cancel_at = now_real
-            fire_at = real_deadline + self._grace
-            if cancel_at is not None:
-                fire_at = min(fire_at, cancel_at + self._grace)
-            if now_real >= fire_at:
-                self._fire(cancelled=cancel_at is not None)
-                return
-            wait = min(0.05, max(0.005, fire_at - now_real))
-            if self._stop.wait(timeout=wait):
-                return
-
-
 def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runner_lock=None, slot_lock=None):
     output = run / ("setup.log" if setup else "events.jsonl")
     with contextlib.ExitStack() as descriptors, open_read(run / "prompt.md") as inp, \
@@ -4450,26 +4064,14 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
         input_data = memoryview(inp.read())
         tmpdir = run / "child/tmp" if not setup and (meta["lane"] == "sol" or meta.get("child", {}).get("harness") == "agy") else None
         before = child_pids()
-        wd = _LOCAL_WATCHDOG.get()
-        if wd is not None and wd.is_closing():
-            raise TimeoutError("Local run already finalized by watchdog")
         proc = subprocess.Popen(command, cwd=cwd, env=child_env(tmpdir=tmpdir, setup=setup), stdin=subprocess.PIPE, preexec_fn=child_setup,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=pass_fds)
         if export_write is not None:
             os.close(export_write)
             pending.remove(export_write)
         child_start = process_start(proc.pid)
-        if wd is not None:
-            if not wd.register_child(proc.pid, child_start):
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    proc.wait(timeout=1)
-                raise TimeoutError("Local run already finalized by watchdog")
-            descriptors.callback(wd.unregister_child, proc.pid)
         meta.update(pid=proc.pid, pgid=proc.pid, child_start=child_start)
-        if wd is not None:
-            wd.write_if_open(run / "meta.json", meta)
-        else:
-            atomic_json(run / "meta.json", meta)
+        atomic_json(run / "meta.json", meta)
         reason = None
         orphan = False
         position = 0
@@ -4646,14 +4248,21 @@ def local_configuration():
     return model, endpoint
 
 
+_ANSWER_STATES = frozenset({"ok", "blockers"})
+
+
 def print_result(run, meta, result, as_json=False):
+    if meta.get("state") not in _ANSWER_STATES:
+        result = None
     if as_json:
         print(json.dumps({"meta": meta, "result": result}, separators=(",", ":")))
         return
     def worker(value):  # worker text never drives the terminal, and its continuation lines are indented
         lines = re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x84\x86-\x9f]", " ", str(value))
         return "\n    ".join(re.split(r"[\n\x85\u2028\u2029]", lines))
-    lines = [f"{meta['run']} {meta['state']} {meta['lane']}/{meta['model']}", f"result: {run / 'result.json'}"]
+    lines = [f"{meta['run']} {meta['state']} {meta['lane']}/{meta['model']}"]
+    if meta.get("state") in _ANSWER_STATES:
+        lines.append(f"result: {run / 'result.json'}")
     if meta.get("worktree"):
         lines.append(f"patch: {run / 'result.patch'}")
     if meta.get("diffstat"):
@@ -4951,18 +4560,15 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         brief = (read_local_file("Local brief", args.brief, max_bytes=LOCAL_BRIEF_MAX_BYTES)
                  if omp else Path(args.brief).expanduser().read_bytes())
     schema = AUDIT_SCHEMA if lane == "audit" else RESULT_SCHEMA
-    exact_schema = schema
     if lane == "ask" and args.schema:
         refuse_agy_private(args.schema)
         schema_text = (read_local_file("Local schema", args.schema, max_bytes=LOCAL_SCHEMA_MAX_BYTES).decode()
                        if omp else Path(args.schema).read_text())  # cloud: /dev/stdin and <(...) stay readable
         schema = strict_json.decode(schema_text) if omp else json.loads(schema_text)
-        exact_schema = (exact_json.decode(schema_text)
-                        if omp else json.loads(schema_text, parse_float=_finite_decimal))
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
     if omp:
-        validate_local_schema(exact_schema)
+        validate_local_schema(schema)
     if lane == "audit":
         model, effort = CODEX_MODELS[args.model]
     elif lane == "sol":
@@ -5005,9 +4611,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     network = bool(getattr(args, "net", False)) or harness == "agy"  # search_web; the model is remote
     start_utc = dt.datetime.now(dt.timezone.utc)
     start_mono = time.monotonic()
-    real_start_mono = start_mono if time.monotonic is _REAL_MONOTONIC else _REAL_MONOTONIC()
     deadline = start_mono + args.timeout
-    real_deadline = real_start_mono + args.timeout
     deadline_utc = start_utc + dt.timedelta(seconds=args.timeout)
     deadline_at = deadline_utc.isoformat(timespec="microseconds")
     meta = {"schema_version": 1, "run": run_id, "lane": lane, "model": model, "effort": effort,
@@ -5021,7 +4625,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             "deadline_at": deadline_at, "decided_at": None, "ended_at": None,
             "state": "running", "exit_code": None, "tokens": None, "verification": blank_verification()}
     become_subreaper()
-    initial_children = child_pids() if omp else frozenset()
     if lane == "audit":
         meta["repo_identity"] = args.repo_identity
         if args.prior_audit is not None:
@@ -5031,31 +4634,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     meta["verification"]["attestation_evidence"] = (
         "omp-session-worker-writable" if omp else "transcript" if harness in {"claude", "agy"} else "rollout")
     interrupted = [False]
-    cancel_mono = [None]
-    def interrupted_handler(signum, frame):
-        interrupted[0] = True
-        if cancel_mono[0] is None:
-            cancel_mono[0] = _REAL_MONOTONIC()
-    old_handlers = {sig: signal.signal(sig, interrupted_handler) for sig in (signal.SIGTERM, signal.SIGINT)}
+    old_handlers = {sig: signal.signal(sig, lambda *_: interrupted.__setitem__(0, True))
+                    for sig in (signal.SIGTERM, signal.SIGINT)}
     is_cancelled = lambda: interrupted[0] or (run / "cancel.requested").exists()
-    watchdog = None
-    wd_token = None
-    if omp:
-        watchdog = _LocalWatchdog(
-            root, run, initial_meta=meta,
-            start_mono=start_mono, start_utc=start_utc,
-            deadline=deadline, deadline_utc=deadline_utc,
-            real_start=real_start_mono, real_deadline=real_deadline,
-            is_cancelled=is_cancelled, cancel_mono=cancel_mono, initial_children=initial_children,
-        )
-        wd_token = _LOCAL_WATCHDOG.set(watchdog)
-        watchdog.start()
-    def write_meta():
-        if watchdog is not None:
-            watchdog.write_if_open(run / "meta.json", meta)
-        else:
-            atomic_json(run / "meta.json", meta)
-    wrote_receipt = False
     result = None
     terminal = None
     child_code = None
@@ -5065,15 +4646,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     omp_max_time_reached = False
     initial_verification = meta["verification"]
     try:
-        if watchdog is not None:
-            with watchdog.finalize_lock:
-                if watchdog.finalized:
-                    raise TimeoutError("Local run already finalized by watchdog")
-                atomic_json(run / "meta.json", meta)
-                append_index(root, meta)
-        else:
-            atomic_json(run / "meta.json", meta)
-            append_index(root, meta)
+        atomic_json(run / "meta.json", meta)
+        append_index(root, meta)
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
                         "search_web granted; commands run without network; MCP refused" if harness == "agy" else
                         "granted to local vLLM" if omp else
@@ -5098,7 +4672,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             worktree_root.mkdir(parents=True, exist_ok=True)
             cwd = args.worker_path
             meta.update(worktree=str(cwd), worktree_root=str(worktree_root))
-            write_meta()
+            atomic_json(run / "meta.json", meta)
             git(repo, "worktree", "add", "--detach", str(cwd), base, **git_kw)
             meta["ignored_base"] = sorted(ignored_files(cwd, **git_kw))
         if lane == "audit":
@@ -5257,7 +4831,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 command += ["--skip-git-repo-check"]
             command += ["-C", str(cwd), "--output-schema", str(run / "schema.json"),
                         "-o", str(child / "result.json"), "--json", "-"]
-        write_meta()
+        atomic_json(run / "meta.json", meta)
         if lane == "sol" and args.setup:
             child_code, terminal = execute(["/bin/sh", "-c", args.setup], cwd, run, meta, deadline, interrupted,
                                            setup=True, runner_lock=runner_lock, slot_lock=slot)
@@ -5298,8 +4872,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 if (child / "result.json").exists():
                     try:
                         raw_result = read_bytes(child / "result.json", root=child)
-                        if lane != "audit":
-                            atomic_bytes(run / "result.json", raw_result)
                     except (OSError, ValueError) as exc:
                         meta["verification"]["issues"].append("unreadable worker result: " + str(exc))
             elif harness == "claude":
@@ -5315,11 +4887,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         meta["verification"]["issues"].append(issue)
             if lane == "audit":
                 if raw_result is not None:
-                    raw_text = raw_result.decode()
-                    result = strict_json.decode(raw_text)
-                    exact_result = exact_json.decode(raw_text)
+                    result = strict_json.decode(raw_result.decode())
                     try:
-                        validate(exact_result, AUDIT_SCHEMA)
+                        validate(result, AUDIT_SCHEMA)
                     except (ValueError, TypeError, KeyError) as exc:
                         issue = f"audit schema: {exc}"
                         if issue not in meta["verification"]["issues"]:
@@ -5330,12 +4900,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 if omp:
                     _check_local_abort(deadline, is_cancelled, "Local schema validation")
                     try:
-                        exact_result = result
                         if (run / "result.json").is_file():
-                            raw_text = read_bytes(run / "result.json").decode()
-                            result = strict_json.decode(raw_text)
-                            exact_result = exact_json.decode(raw_text)
-                        validate(exact_result, exact_schema, deadline=deadline, cancelled=is_cancelled, allow_pattern=False)
+                            result = strict_json.decode(read_bytes(run / "result.json").decode())
+                        validate(result, schema, deadline=deadline, cancelled=is_cancelled, allow_pattern=False)
                     except TimeoutError:
                         raise
                     except RuntimeError as exc:
@@ -5347,12 +4914,11 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         meta["verification"]["issues"].append(f"local schema validation: {exc}"[:200])
                         meta["error"] = meta.get("error") or str(exc)
                 else:
-                    exact_result = result
+                    if raw_result is not None:
+                        atomic_json(run / "result.json", strict_json.decode(raw_result.decode()))
                     if (run / "result.json").is_file():
-                        raw_text = read_bytes(run / "result.json").decode()
-                        result = strict_json.decode(raw_text)
-                        exact_result = exact_json.decode(raw_text)
-                    validate(exact_result, exact_schema)
+                        result = strict_json.decode(read_bytes(run / "result.json").decode())
+                    validate(result, schema)
             if terminal is None:
                 if meta["verification"]["issues"]:
                     terminal = "unverified"
@@ -5388,10 +4954,15 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                       "run": run_id, "findings": [], "missing_evidence": [str(exc)], "summary": "Audit failed"}
     finally:
         if meta.get("local_shell"):
-            for name in os.listdir(run.fd):
-                if is_local_temp_artifact(name):
-                    with contextlib.suppress(OSError):
-                        os.unlink(name, dir_fd=run.fd)
+            try:
+                for name in os.listdir(run.fd):
+                    if is_local_temp_artifact(name):
+                        with contextlib.suppress(OSError):
+                            os.unlink(name, dir_fd=run.fd)
+            except Exception as exc:
+                msg = str(exc) or type(exc).__name__
+                meta["verification"]["issues"].append("finalization cleanup: " + msg)
+                meta["error"] = meta.get("error") or msg
         if read_token is not None:
             meta["worker_bytes_read"] = WORKER_READ_BYTES.get()
             WORKER_READ_BYTES.reset(read_token)
@@ -5404,95 +4975,93 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     final_mono = now_mono
             return final_mono is not None
 
-        if not (watchdog is not None and watchdog.finalized):
-            if not check_final_deadline():
+        if not check_final_deadline():
+            try:
                 capture_worker_patch(meta, run, deadline=deadline if omp else None,
                                      cancelled=is_cancelled if omp else None)
-            if meta.get("patch_error"):
-                issue = "patch capture failed: " + meta["patch_error"]
-                if issue not in meta["verification"]["issues"]:
-                    meta["verification"]["issues"].append(issue)
-                if terminal not in {"timeout", "cancelled"}:
-                    terminal = "unverified"
-            if omp and not check_final_deadline() and meta.get("profile_snapshot_before"):
-                try:
-                    meta["profile_snapshot_after"] = profile_snapshot()
-                    if meta["profile_snapshot_after"] != meta["profile_snapshot_before"]:
-                        raise RuntimeError("local profile inputs changed")
-                except Exception as exc:
-                    meta["verification"]["issues"].append("profile integrity: " + str(exc))
+            except Exception as exc:
+                msg = str(exc) or type(exc).__name__
+                meta["patch_error"] = meta.get("patch_error") or msg
+                meta["verification"]["issues"].append("patch capture failed: " + msg)
+        if meta.get("patch_error"):
+            issue = "patch capture failed: " + meta["patch_error"]
+            if issue not in meta["verification"]["issues"]:
+                meta["verification"]["issues"].append(issue)
+            if terminal not in {"timeout", "cancelled"}:
+                terminal = "unverified"
+        if lane == "local" and terminal in {"ok", "blockers"} and not meta.get("patch_captured"):
+            issue = "patch capture failed: " + (meta.get("patch_error") or "patch not captured")
+            if issue not in meta["verification"]["issues"]:
+                meta["verification"]["issues"].append(issue)
+            terminal = "unverified"
+        if omp and not check_final_deadline() and meta.get("profile_snapshot_before"):
+            try:
+                meta["profile_snapshot_after"] = profile_snapshot()
+                if meta["profile_snapshot_after"] != meta["profile_snapshot_before"]:
+                    raise RuntimeError("local profile inputs changed")
+            except Exception as exc:
+                meta["verification"]["issues"].append("profile integrity: " + str(exc))
         # Single final decision point: any answer-discarding cleanup happens before
         # the final decision, so no filesystem work occurs between deciding and writing meta.json.
-        lock_ctx = watchdog.finalize_lock if watchdog is not None else contextlib.nullcontext()
-        with lock_ctx:
-            if watchdog is None or not watchdog.finalized:
-                cleaned_result = False
-                while True:
-                    cancelled_now = is_cancelled()
-                    has_issue = omp and (
-                        bool(meta["verification"]["issues"])
-                        or (meta["verification"] is not initial_verification
-                            and meta["verification"].get("sandbox_ok") is not True)
-                    )
-                    state, decided_at, late = decide_receipt_state(
-                        terminal,
-                        local=omp,
-                        has_issue=has_issue,
-                        omp_timeout=omp and omp_max_time_reached,
-                        cancelled=cancelled_now,
-                        start_mono=start_mono,
-                        start_utc=start_utc,
-                        deadline=deadline,
-                        deadline_utc=deadline_utc,
-                        now_mono=final_mono,
-                    )
-                    discards_answer = lane != "audit" and (state == "timeout" or (omp and state not in {"ok", "blockers"}))
-                    if discards_answer:
-                        result = None
-                        if not cleaned_result:
-                            cleaned_result = True
-                            with contextlib.suppress(OSError):
-                                (run / "result.json").unlink()
-                            if final_mono is not None:
-                                final_mono = max(final_mono, time.monotonic())
-                            continue
-                    break
-                if omp and late and state == "unverified":
-                    meta["error"] = "run deadline exceeded; consistency not checked"
-                elif state == "timeout" and late and not meta.get("error"):
-                    meta["error"] = "Run deadline exceeded before finalization"
-                meta.update(state=state, decided_at=decided_at, ended_at=decided_at, exit_code=child_code)
-                atomic_json(run / "meta.json", meta)
-                if lane == "audit":
-                    if not isinstance(result, dict):
-                        result = {"verdict": "UNVERIFIED", "release": True, "candidate": args.candidate,
-                                  "packet_sha256": meta.get("packet_sha256"), "run": run_id, "findings": [],
-                                  "missing_evidence": ["no audit result"], "summary": "Audit failed"}
-                    result["model"] = meta["model"]
-                    if meta["state"] not in {"ok", "blockers"}:
-                        result.update(accepted=False, verdict="UNVERIFIED")
-                    atomic_json(run / "result.json", result)
-                append_index(root, meta)
-                if watchdog is not None:
-                    watchdog.finalized = True
-                wrote_receipt = True
-        if watchdog is not None:
-            watchdog.stop()
-        if wd_token is not None:
-            _LOCAL_WATCHDOG.reset(wd_token)
+        cleaned_result = False
+        while True:
+            cancelled_now = is_cancelled()
+            has_issue = omp and (
+                bool(meta["verification"]["issues"])
+                or (meta["verification"] is not initial_verification
+                    and meta["verification"].get("sandbox_ok") is not True)
+            )
+            state, decided_at, late = decide_receipt_state(
+                terminal,
+                local=omp,
+                has_issue=has_issue,
+                omp_timeout=omp and omp_max_time_reached,
+                cancelled=cancelled_now,
+                start_mono=start_mono,
+                start_utc=start_utc,
+                deadline=deadline,
+                deadline_utc=deadline_utc,
+                now_mono=final_mono,
+            )
+            discards_answer = lane != "audit" and (state == "timeout" or (omp and state not in {"ok", "blockers"}))
+            if discards_answer:
+                result = None
+                if not cleaned_result:
+                    cleaned_result = True
+                    with contextlib.suppress(OSError):
+                        (run / "result.json").unlink()
+                    if final_mono is not None:
+                        final_mono = max(final_mono, time.monotonic())
+                    continue
+            break
+        if omp and late and state == "unverified":
+            meta["error"] = "run deadline exceeded; consistency not checked"
+        elif state == "timeout" and late and not meta.get("error"):
+            meta["error"] = "Run deadline exceeded before finalization"
+        meta.update(state=state, decided_at=decided_at, ended_at=decided_at, exit_code=child_code)
+        atomic_json(run / "meta.json", meta)
+        if lane == "audit":
+            if not isinstance(result, dict):
+                result = {"verdict": "UNVERIFIED", "release": True, "candidate": args.candidate,
+                          "packet_sha256": meta.get("packet_sha256"), "run": run_id, "findings": [],
+                          "missing_evidence": ["no audit result"], "summary": "Audit failed"}
+            result["model"] = meta["model"]
+            if meta["state"] not in {"ok", "blockers"}:
+                result.update(accepted=False, verdict="UNVERIFIED")
+            atomic_json(run / "result.json", result)
+        append_index(root, meta)
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
         runner_lock.close()
-    if wrote_receipt:
-        print_result(run, meta, result, args.json)
-    return 0 if wrote_receipt and meta["state"] == "ok" else 1
+    print_result(run, meta, result, args.json)
+    return 0 if meta["state"] == "ok" else 1
 
 
 def capture_worker_patch(meta, run, *, deadline=None, cancelled=None):
     if not meta.get("worktree") or not Path(meta["worktree"]).is_dir():
         return
     # A successful pre-verification capture is final: no worker runs afterward.
-    if meta.get("patch_captured"):
+    if meta.get("patch_captured") or meta.get("patch_error"):
         return
     if cancelled is not None and cancelled():
         return
@@ -5511,15 +5080,18 @@ def capture_worker_patch(meta, run, *, deadline=None, cancelled=None):
             - set(meta.get("ignored_base", []))
         )
         meta["patch_captured"] = True
-    except TimeoutError:
-        if deadline is not None:
+    except TimeoutError as exc:
+        if deadline is not None and time.monotonic() >= deadline:
             return
-        raise
+        msg = str(exc) or type(exc).__name__
+        meta["patch_error"] = msg
+        meta["verification"]["issues"].append("patch capture failed: " + msg)
     except Exception as exc:
         if isinstance(exc, RuntimeError) and cancelled is not None and cancelled():
             return
-        meta["patch_error"] = str(exc)
-        meta["verification"]["issues"].append("patch capture failed: " + str(exc))
+        msg = str(exc) or type(exc).__name__
+        meta["patch_error"] = msg
+        meta["verification"]["issues"].append("patch capture failed: " + msg)
 
 
 def settle_abandoned(run, meta, *, persist=True):
@@ -6065,7 +5637,7 @@ def management(args):
         with get_run(root, args.run, persist=args.lane != "show", lock_accept=args.lane == "gc") as (run, meta):
             if args.lane == "show":
                 result = None
-                if (run / "result.json").exists():
+                if meta.get("state") in _ANSWER_STATES and (run / "result.json").exists():
                     try:
                         result = strict_json.decode(read_bytes(run / "result.json").decode())
                     except ValueError as exc:  # launch rejected it too; never re-emit invalid JSON

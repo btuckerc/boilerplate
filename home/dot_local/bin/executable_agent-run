@@ -3677,20 +3677,15 @@ def _last_fenced_block_with_end(text):
     return last, last_end
 
 
-def last_fenced_block(text):
-    """Return the stripped body of the last ``` or ```json fenced block, in O(len(text)) time."""
-    return _last_fenced_block_with_end(text)[0]
-
-
-def _extract_trailing_raw_json(text, start=0):
-    """Return a trailing raw JSON object/array starting on a line at or after start, within bounds."""
-    if not text.endswith(("}", "]")) or start >= len(text):
+def _extract_trailing_raw_json(text):
+    """Return a trailing raw JSON object/array starting on a line, within bounds."""
+    if not text.endswith(("}", "]")):
         return None
     opener = "{" if text.endswith("}") else "["
     n = len(text)
-    floor = max(start, n - LOCAL_RESULT_BYTES)
+    floor = max(0, n - LOCAL_RESULT_BYTES)
     candidates = []
-    pos = text.find("\n", start)
+    pos = text.find("\n")
     while pos != -1:
         line_start = pos + 1
         if line_start < n and line_start >= floor:
@@ -3707,7 +3702,7 @@ def _extract_trailing_raw_json(text, start=0):
     work_bytes = 0
     for idx in reversed(candidates):
         if attempts >= LOCAL_EXTRACT_MAX_ATTEMPTS or work_bytes >= LOCAL_EXTRACT_MAX_BYTES:
-            break
+            raise ValueError("Local answer extraction limit exceeded")
         attempts += 1
         try:
             _, end = strict_json.raw_decode(text, idx)
@@ -3719,20 +3714,17 @@ def _extract_trailing_raw_json(text, start=0):
             continue
         work_bytes += max(1, end - idx)
         if end == n:
+            if len(text[idx:].encode()) > LOCAL_RESULT_BYTES:
+                raise ValueError("Local result size limit exceeded")
             return text[idx:]
     return None
 
 
 def extract_local_answer(text):
     """Extract the final JSON answer from a Local reply without regex backtracking."""
-    # Master's extraction (a whole fence, a raw object, else the last fenced block)
-    # plus trailing raw JSON after prose (including after an earlier fenced draft):
-    # the final answer is the last JSON value in the reply.
-    if text.startswith("```") and text.endswith("```") and len(text) >= 6:
-        if "\n```" in text[:-3]:
-            fenced = last_fenced_block(text)
-            if fenced is not None:
-                return fenced
+    # Whole fence, raw object, fenced block (failing closed on trailing non-JSON text),
+    # or no-fence prose followed by a trailing raw JSON value.
+    if text.startswith("```") and text.endswith("```") and len(text) >= 6 and "\n```" not in text[:-3]:
         body = text[3:-3]
         if body.startswith("json"):
             body = body[4:]
@@ -3741,8 +3733,18 @@ def extract_local_answer(text):
         return text
     fenced, fence_end = _last_fenced_block_with_end(text)
     if fenced is not None:
-        trailing = _extract_trailing_raw_json(text, fence_end)
-        return trailing if trailing is not None else fenced
+        trailing = text[fence_end:].strip()
+        if not trailing:
+            return fenced
+        if len(trailing.encode()) <= LOCAL_RESULT_BYTES:
+            try:
+                value = strict_json.decode(trailing)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                if json_depth(value) <= LOCAL_RESULT_DEPTH:
+                    return trailing
+        raise ValueError("Local answer is ambiguous: text follows the last fenced block")
     if "```" in text:
         return text
     if text.endswith(("}", "]")):
@@ -3755,7 +3757,9 @@ def extract_local_answer(text):
             idx = last_nl + 1
             while idx < len(text) and text[idx] in " \t\r":
                 idx += 1
-            if idx < len(text) and len(text) - idx <= LOCAL_RESULT_BYTES:
+            if idx < len(text):
+                if len(text[idx:].encode()) > LOCAL_RESULT_BYTES:
+                    raise ValueError("Local result size limit exceeded")
                 try:
                     _, end = strict_json.raw_decode(text, idx)
                 except (ValueError, RecursionError):

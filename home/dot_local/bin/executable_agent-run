@@ -258,8 +258,9 @@ def strict_schema(schema, path="$"):
             strict_schema(sub, f"{path}.{key}[{i}]")
 
 
-def ignored_files(worktree):
-    return set(git(worktree, "ls-files", "-o", "-i", "--exclude-standard", "-z").decode().split("\0")) - {""}
+def ignored_files(worktree, *, deadline=None):
+    kwargs = {"deadline": deadline} if deadline is not None else {}
+    return set(git(worktree, "ls-files", "-o", "-i", "--exclude-standard", "-z", **kwargs).decode().split("\0")) - {""}
 
 
 def profile_snapshot():
@@ -1392,28 +1393,28 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
         raise
 
 
-def _run_bwrap_probe(command, *, cap=60, deadline=None, cancelled=None):
-    """Run the bwrap /bin/true setup probe bounded by min(cap, remaining run deadline).
+def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
+                     cancel_msg, deadline_msg, cap_msg_fmt, fail_prefix):
+    """Run a host setup probe bounded by min(cap, remaining run deadline).
 
     Cancel-aware while running; kills the probe's process group on cancel or expiry.
     Raises TimeoutError only when the run deadline expires; hitting only the probe's
     shorter cap is a setup failure (RuntimeError).
     """
     if cancelled is not None and cancelled():
-        raise RuntimeError("Local sandbox setup cancelled")
+        raise RuntimeError(cancel_msg)
     remaining = None
     start = time.monotonic()
     if deadline is not None:
         remaining = deadline - start
         if remaining <= 0:
-            raise TimeoutError("Local sandbox setup timed out")
+            raise TimeoutError(deadline_msg)
         probe_timeout = min(cap, remaining)
     else:
         probe_timeout = cap
     probe_deadline = start + probe_timeout
-    # Absolute: a "true" on PATH could be the reviewed project's own executable.
     proc = subprocess.Popen(
-        command + ["/bin/true"], env=child_env(), stdin=subprocess.DEVNULL,
+        command, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd="/", start_new_session=True,
     )
     expected = process_start(proc.pid)
@@ -1468,13 +1469,13 @@ def _run_bwrap_probe(command, *, cap=60, deadline=None, cancelled=None):
             while True:
                 if cancelled is not None and cancelled():
                     terminate_probe()
-                    raise RuntimeError("Local sandbox setup cancelled")
+                    raise RuntimeError(cancel_msg)
                 now_mono = time.monotonic()
                 if now_mono >= probe_deadline:
                     terminate_probe()
                     if deadline is not None and (remaining <= cap or now_mono >= deadline):
-                        raise TimeoutError("Local sandbox setup timed out")
-                    raise RuntimeError(f"local bwrap probe timed out after {probe_timeout:g} s")
+                        raise TimeoutError(deadline_msg)
+                    raise RuntimeError(cap_msg_fmt.format(probe_timeout))
                 if proc.poll() is not None:
                     if use_selector:
                         drain_stderr(err_stream.fileno(), all_data=True)
@@ -1504,7 +1505,19 @@ def _run_bwrap_probe(command, *, cap=60, deadline=None, cancelled=None):
         raise
     if proc.returncode:
         err_text = stderr_buf.decode(errors="replace")[-2000:].strip()
-        raise RuntimeError("local bwrap probe failed; refusing unsandboxed execution: " + err_text)
+        raise RuntimeError(fail_prefix + err_text)
+
+
+def _run_bwrap_probe(command, *, cap=60, deadline=None, cancelled=None):
+    """Run the bwrap /bin/true setup probe bounded by min(cap, remaining run deadline)."""
+    # Absolute: a "true" on PATH could be the reviewed project's own executable.
+    _run_setup_probe(
+        command + ["/bin/true"], env=child_env(), cap=cap, deadline=deadline, cancelled=cancelled,
+        cancel_msg="Local sandbox setup cancelled",
+        deadline_msg="Local sandbox setup timed out",
+        cap_msg_fmt="local bwrap probe timed out after {:g} s",
+        fail_prefix="local bwrap probe failed; refusing unsandboxed execution: ",
+    )
 
 
 def local_sandbox(worktree, run, consult=None, readable=(), endpoint=None, *, shell=False, deadline=None, cancelled=None):
@@ -1993,9 +2006,11 @@ def trusted_excludes_file():
     return str(default.absolute()) if default.is_file() else "/dev/null"
 
 
-def git(repo, *args, env=None, pass_fds=(), with_stderr=False):
+def git(repo, *args, env=None, pass_fds=(), with_stderr=False, deadline=None):
     # The caller owns Git metadata, but workers own the worktree and may
     # replace any tracked attribute/filter script. Never run that code here.
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("git timed out")
     excludes = trusted_excludes_file()
     env = dict(child_env() if env is None else env)
     env.update(GIT_ATTR_SOURCE="4b825dc642cb6eb9a060e54bf8d69288fbee4904",
@@ -2005,6 +2020,8 @@ def git(repo, *args, env=None, pass_fds=(), with_stderr=False):
     command += ["-c", f"core.excludesFile={excludes}"]
     # info/attributes in trusted Git metadata can still select a configured
     # filter even with an empty attribute tree. Neutralize those drivers too.
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("git timed out")
     config = subprocess.run(command + ["config", "--null", "--name-only", "--get-regexp",
                                       r"^filter\..*\.(clean|smudge|process|required)$"],
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds)
@@ -2016,6 +2033,8 @@ def git(repo, *args, env=None, pass_fds=(), with_stderr=False):
             command += ["-c", f"{driver}.{setting}={value}"]
     if args and args[0] == "diff":
         args = (args[0], "--no-ext-diff", "--no-textconv", *args[1:])
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("git timed out")
     p = subprocess.run([*command, *args], env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, pass_fds=pass_fds)
     if p.returncode:
@@ -2035,8 +2054,12 @@ def fd_directory_paths_supported():
         os.close(fd)
 
 
-def capture_patch(worktree, base, run):
+def capture_patch(worktree, base, run, *, deadline=None):
     """Snapshot filesystem vs base without touching either real Git index."""
+    def check_deadline():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("patch capture timed out")
+    check_deadline()
     with pin_directory(run) as directory:
         name = ".index-" + secrets.token_hex(16)
         env = child_env()
@@ -2055,9 +2078,11 @@ def capture_patch(worktree, base, run):
                     raise RuntimeError("patch index directory identity mismatch")
         try:
             def index_git(*args):
+                check_deadline()
                 check_identity()
                 try:
-                    return git(worktree, *args, env=env, pass_fds=(directory.fd,) if fd_paths else ())
+                    kwargs = {"deadline": deadline} if deadline is not None else {}
+                    return git(worktree, *args, env=env, pass_fds=(directory.fd,) if fd_paths else (), **kwargs)
                 finally:
                     check_identity()
             index_git("read-tree", base)
@@ -2065,6 +2090,7 @@ def capture_patch(worktree, base, run):
             patch = index_git("diff", "--cached", "--binary", "--full-index", base, "--")
             paths = index_git("diff", "--cached", "--name-only", "-z", base, "--")
             diffstat = index_git("diff", "--cached", "--stat", base, "--").decode(errors="replace").strip()
+            check_deadline()
             atomic_bytes(directory / "result.patch", patch)
         finally:
             for suffix in ("", ".lock"):
@@ -2168,27 +2194,71 @@ _SCHEMA_SUPPORTED = frozenset({
 
 
 class SchemaValidationLimitError(ValueError):
-    """Raised when schema validation exceeds its visit budget; never swallowed by combinators."""
+    """Raised when schema validation exceeds its visit or depth budget; never swallowed by combinators."""
 
 
 def validate(value, schema, root=None, path="$", depth=0, *,
-             max_visits=SCHEMA_VALIDATE_MAX_VISITS, deadline=None, cancelled=None):
+             max_visits=SCHEMA_VALIDATE_MAX_VISITS, deadline=None, cancelled=None, allow_pattern=True):
     """Validate the JSON Schema subset used by worker schemas; fail closed otherwise."""
     root = schema if root is None else root
     visits = 0
+    next_abort_check = SCHEMA_VALIDATE_ABORT_STRIDE
     check_abort = deadline is not None or cancelled is not None
     if check_abort:
         _check_local_abort(deadline, cancelled, "Local schema validation")
 
-    def _validate(val, sch, cur_path, cur_depth):
-        nonlocal visits
-        visits += 1
-        if check_abort and visits % SCHEMA_VALIDATE_ABORT_STRIDE == 0:
+    def _charge(n=1):
+        nonlocal visits, next_abort_check
+        visits += n
+        if check_abort and visits >= next_abort_check:
             _check_local_abort(deadline, cancelled, "Local schema validation")
+            next_abort_check = ((visits // SCHEMA_VALIDATE_ABORT_STRIDE) + 1) * SCHEMA_VALIDATE_ABORT_STRIDE
         if visits > max_visits:
             raise SchemaValidationLimitError("schema validation limit exceeded")
+
+    def _json_equal(a, b):
+        _charge()
+        if isinstance(a, bool) or isinstance(b, bool):
+            return type(a) is type(b) and a == b
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            return a == b
+        if isinstance(a, str) and isinstance(b, str):
+            if len(a) != len(b):
+                return False
+            if len(a) >= 4096:
+                _charge(len(a) // 4096)
+            return a == b
+        if isinstance(a, list) and isinstance(b, list):
+            if len(a) != len(b):
+                return False
+            return all(_json_equal(x, y) for x, y in zip(a, b))
+        if isinstance(a, dict) and isinstance(b, dict):
+            if len(a) != len(b):
+                return False
+            if a.keys() != b.keys():
+                _charge(len(a))
+                return False
+            return all(_json_equal(a[k], b[k]) for k in a)
+        return type(a) is type(b) and a == b
+
+    def _json_key(v):
+        _charge()
+        if isinstance(v, bool) or v is None:
+            return (type(v).__name__, v)
+        if isinstance(v, str):
+            if len(v) >= 4096:
+                _charge(len(v) // 4096)
+            return ("str", v)
+        if isinstance(v, (int, float)):
+            return ("number", v)
+        if isinstance(v, list):
+            return ("array", tuple(_json_key(x) for x in v))
+        return ("object", frozenset((k, _json_key(item)) for k, item in v.items()))
+
+    def _validate(val, sch, cur_path, cur_depth):
+        _charge()
         if cur_depth > 100:
-            raise ValueError(f"{cur_path}: schema recursion limit")
+            raise SchemaValidationLimitError(f"{cur_path}: schema recursion limit")
         if sch is True:
             return
         if sch is False:
@@ -2215,7 +2285,7 @@ def validate(value, schema, root=None, path="$", depth=0, *,
                 try:
                     _validate(val, sub, cur_path, cur_depth + 1)
                     matches += 1
-                except SchemaValidationLimitError:
+                except (SchemaValidationLimitError, RecursionError):
                     raise
                 except ValueError:
                     pass
@@ -2227,14 +2297,25 @@ def validate(value, schema, root=None, path="$", depth=0, *,
                  "integer": isinstance(val, int) and not isinstance(val, bool),
                  "number": isinstance(val, (int, float)) and not isinstance(val, bool)}
         wanted = sch.get("type")
-        if wanted is not None and not any(types.get(t, False) for t in (wanted if isinstance(wanted, list) else [wanted])):
-            raise ValueError(f"{cur_path}: expected {wanted}")
-        if "enum" in sch and not any(json_equal(val, item) for item in sch["enum"]):
-            raise ValueError(f"{cur_path}: not in enum")
-        if "const" in sch and not json_equal(val, sch["const"]):
+        if wanted is not None:
+            wanted_list = wanted if isinstance(wanted, list) else [wanted]
+            if len(wanted_list) > 1:
+                _charge(len(wanted_list))
+            if not any(types.get(t, False) for t in wanted_list):
+                raise ValueError(f"{cur_path}: expected {wanted}")
+        if "enum" in sch:
+            enum_values = sch["enum"]
+            if not isinstance(enum_values, list):
+                raise ValueError(f"{cur_path}: invalid enum")
+            if not any(_json_equal(val, item) for item in enum_values):
+                raise ValueError(f"{cur_path}: not in enum")
+        if "const" in sch and not _json_equal(val, sch["const"]):
             raise ValueError(f"{cur_path}: const mismatch")
         if isinstance(val, dict):
-            missing = set(sch.get("required", [])) - set(val)
+            req = sch.get("required")
+            if req:
+                _charge(len(req))
+            missing = set(req or ()) - set(val)
             if missing:
                 raise ValueError(f"{cur_path}: missing {', '.join(sorted(missing))}")
             props = sch.get("properties", {})
@@ -2252,13 +2333,21 @@ def validate(value, schema, root=None, path="$", depth=0, *,
                 _validate(item, items_schema, f"{cur_path}[{i}]", cur_depth + 1)
             if len(val) < sch.get("minItems", 0) or len(val) > sch.get("maxItems", len(val)):
                 raise ValueError(f"{cur_path}: array length")
-            if sch.get("uniqueItems") and len({json_key(x) for x in val}) != len(val):
-                raise ValueError(f"{cur_path}: nonunique items")
+            if sch.get("uniqueItems"):
+                seen_items = set()
+                for x in val:
+                    key = _json_key(x)
+                    if key in seen_items:
+                        raise ValueError(f"{cur_path}: nonunique items")
+                    seen_items.add(key)
         if isinstance(val, str):
             if len(val) < sch.get("minLength", 0) or len(val) > sch.get("maxLength", len(val)):
                 raise ValueError(f"{cur_path}: string length")
-            if "pattern" in sch and not re.search(sch["pattern"], val):
-                raise ValueError(f"{cur_path}: pattern mismatch")
+            if "pattern" in sch:
+                if not allow_pattern:
+                    raise ValueError(f"{cur_path}: 'pattern' is not allowed")
+                if not re.search(sch["pattern"], val):
+                    raise ValueError(f"{cur_path}: pattern mismatch")
         if types["number"]:
             if isinstance(val, float) and not math.isfinite(val):
                 raise ValueError(f"{cur_path}: non-finite number")
@@ -2282,7 +2371,9 @@ def _check_local_abort(deadline, cancelled, phase):
 
 
 def jsonl(path, issues, *, root=None, max_records=None, deadline=None, cancelled=None):
-    _check_local_abort(deadline, cancelled, "Local verification")
+    check_abort = deadline is not None or cancelled is not None
+    if check_abort:
+        _check_local_abort(deadline, cancelled, "Local verification")
     try:
         with open_read(path, root=root) as src:
             if os.fstat(src.fileno()).st_size > MAX_WORKER_BYTES:
@@ -2290,9 +2381,14 @@ def jsonl(path, issues, *, root=None, max_records=None, deadline=None, cancelled
             total = 0
             n = 0
             bad = 0
-            while line := src.readline(MAX_JSONL_LINE + 1):
+            while True:
+                if check_abort:
+                    _check_local_abort(deadline, cancelled, "Local verification")
+                line = src.readline(MAX_JSONL_LINE + 1)
+                if not line:
+                    break
                 n += 1
-                if n % 64 == 0 or len(line) >= 65536:
+                if check_abort:
                     _check_local_abort(deadline, cancelled, "Local verification")
                 if max_records is not None and n > max_records:
                     raise ValueError("worker JSONL record limit exceeded")
@@ -2316,7 +2412,8 @@ def jsonl(path, issues, *, root=None, max_records=None, deadline=None, cancelled
                         issues.append(f"invalid JSONL: {path}: further invalid lines not listed")
                     continue
                 yield item
-            _check_local_abort(deadline, cancelled, "Local verification")
+            if check_abort:
+                _check_local_abort(deadline, cancelled, "Local verification")
     except TimeoutError:
         raise
     except (OSError, ValueError) as exc:
@@ -2569,17 +2666,101 @@ def refuse_agy_private(path):
     return resolved
 
 
+_SCHEMA_SINGLE_SUBSCHEMAS = frozenset({
+    "not", "additionalProperties", "contains", "propertyNames", "if", "then", "else",
+    "unevaluatedItems", "unevaluatedProperties", "additionalItems", "contentSchema",
+})
+_SCHEMA_LIST_SUBSCHEMAS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SCHEMA_MAP_SUBSCHEMAS = frozenset({
+    "properties", "$defs", "definitions", "patternProperties", "dependentSchemas",
+})
+
+
 def schema_uses_pattern(schema):
+    """True when schema contains a 'pattern' keyword in any reachable subschema position."""
+    root = schema
     stack = [schema]
+    seen = set()
     while stack:
         node = stack.pop()
-        if isinstance(node, dict):
-            if "pattern" in node and isinstance(node["pattern"], str):
-                return True
-            stack.extend(node.values())
-        elif isinstance(node, list):
-            stack.extend(node)
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if "pattern" in node:
+            return True
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            target = root
+            for part in ref[2:].split("/"):
+                key = part.replace("~1", "/").replace("~0", "~")
+                if isinstance(target, dict) and key in target:
+                    target = target[key]
+                elif isinstance(target, list) and key.isdigit() and int(key) < len(target):
+                    target = target[int(key)]
+                else:
+                    target = None
+                    break
+            if isinstance(target, dict):
+                stack.append(target)
+        items = node.get("items")
+        if isinstance(items, dict):
+            stack.append(items)
+        elif isinstance(items, list):
+            stack.extend(sub for sub in items if isinstance(sub, dict))
+        for kw in _SCHEMA_SINGLE_SUBSCHEMAS:
+            sub = node.get(kw)
+            if isinstance(sub, dict):
+                stack.append(sub)
+        for kw in _SCHEMA_LIST_SUBSCHEMAS:
+            subs = node.get(kw)
+            if isinstance(subs, list):
+                stack.extend(sub for sub in subs if isinstance(sub, dict))
+        for kw in _SCHEMA_MAP_SUBSCHEMAS:
+            mapping = node.get(kw)
+            if isinstance(mapping, dict):
+                stack.extend(sub for sub in mapping.values() if isinstance(sub, dict))
+        deps = node.get("dependencies")
+        if isinstance(deps, dict):
+            stack.extend(sub for sub in deps.values() if isinstance(sub, dict))
     return False
+
+
+def _open_nofollow_dir(parts, symlink_error):
+    """Walk every unnormalized directory component with O_NOFOLLOW before resolving '..'."""
+    dir_flags = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open("/", (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(symlink_error) from exc
+                if exc.errno == errno.ENOTDIR:
+                    with contextlib.suppress(OSError):
+                        if stat.S_ISLNK(os.stat(part, dir_fd=parent, follow_symlinks=False).st_mode):
+                            raise ValueError(symlink_error) from exc
+                raise
+            os.close(parent)
+            parent = next_fd
+        return parent
+    except BaseException:
+        os.close(parent)
+        raise
+
+
+def local_worker_repo(path):
+    """Normalize a Local worker --repo with abspath while rejecting any symlink component as given."""
+    expanded = os.path.expanduser(str(path))
+    raw = expanded if os.path.isabs(expanded) else os.path.join(os.getcwd(), expanded)
+    normalized = os.path.abspath(raw)
+    _, resolved = local_input("local worker repo", normalized, reject_links=True)
+    raw_parts = [part for part in raw.split("/") if part and part != "."]
+    real_target = Path(raw).resolve()
+    symlink_error = f"local worker repo {raw} contains a symlink (resolves to {real_target}); pass {real_target}"
+    fd = _open_nofollow_dir(raw_parts, symlink_error)
+    os.close(fd)
+    return resolved
 
 
 def read_local_file(label, path, *, max_bytes):
@@ -2590,44 +2771,23 @@ def read_local_file(label, path, *, max_bytes):
     raw_parts = [part for part in raw.split("/") if part and part != "."]
     if not raw_parts:
         raise ValueError(f"{label} {raw} is not a regular file")
-    dir_flags = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    symlink_error = f"{label} {raw} contains a symlink; pass a regular file with no symlink components"
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    parent = os.open("/", (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY)
+    # Walk every unnormalized component with O_NOFOLLOW before resolving '..', so a link
+    # cancelled by a following '..' (e.g. alias/../brief.md) is still refused.
+    parent = _open_nofollow_dir(raw_parts[:-1], symlink_error)
     fd = None
     try:
-        # Walk every unnormalized component with O_NOFOLLOW before resolving '..', so a link
-        # cancelled by a following '..' (e.g. alias/../brief.md) is still refused.
-        for part in raw_parts[:-1]:
-            try:
-                next_fd = os.open(part, dir_flags, dir_fd=parent)
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise ValueError(
-                        f"{label} {raw} contains a symlink; pass a regular file with no symlink components"
-                    ) from exc
-                if exc.errno == errno.ENOTDIR:
-                    with contextlib.suppress(OSError):
-                        if stat.S_ISLNK(os.stat(part, dir_fd=parent, follow_symlinks=False).st_mode):
-                            raise ValueError(
-                                f"{label} {raw} contains a symlink; pass a regular file with no symlink components"
-                            ) from exc
-                raise
-            os.close(parent)
-            parent = next_fd
         if trailing_dir:
             with contextlib.suppress(OSError):
                 if stat.S_ISLNK(os.stat(raw_parts[-1], dir_fd=parent, follow_symlinks=False).st_mode):
-                    raise ValueError(
-                        f"{label} {raw} contains a symlink; pass a regular file with no symlink components"
-                    )
+                    raise ValueError(symlink_error)
             raise ValueError(f"{label} {raw} is not a regular file")
         try:
             fd = os.open(raw_parts[-1], file_flags, dir_fd=parent)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
-                raise ValueError(
-                    f"{label} {raw} contains a symlink; pass a regular file with no symlink components"
-                ) from exc
+                raise ValueError(symlink_error) from exc
             raise
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -3351,29 +3511,22 @@ def scope_prefix():
             *(arg for limit in LOCAL_SCOPE_LIMITS for arg in ("-p", limit)), "--"], env
 
 
-def probe_scope(timeout=30, *, deadline=None):
+def probe_scope(timeout=30, *, deadline=None, cancelled=None):
     """Fail fast (and within a bound) when the Local resource scope cannot be created.
 
+    Cancel-aware while running; kills the probe's process group on cancel or expiry.
     Raises TimeoutError only when the run deadline expires; hitting only the probe's
     shorter cap is a setup failure (RuntimeError).
     """
+    _check_local_abort(deadline, cancelled, "Local resource scope probe")
     prefix, env = scope_prefix()
-    remaining = None
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Local resource scope probe timed out")
-        effective = min(timeout, remaining)
-    else:
-        effective = timeout
-    try:
-        probe = subprocess.run(prefix + ["/bin/true"], env=env, capture_output=True, text=True, cwd="/", timeout=effective)
-    except subprocess.TimeoutExpired as exc:
-        if deadline is not None and (remaining <= timeout or time.monotonic() >= deadline):
-            raise TimeoutError("Local resource scope probe timed out") from exc
-        raise RuntimeError(f"Local resource scope (systemd-run --user) did not start within {effective:g} s") from None
-    if probe.returncode:
-        raise RuntimeError("Local resource scope (systemd-run --user) failed: " + probe.stderr.strip())
+    _run_setup_probe(
+        prefix + ["/bin/true"], env=env, cap=timeout, deadline=deadline, cancelled=cancelled,
+        cancel_msg="Local resource scope probe cancelled",
+        deadline_msg="Local resource scope probe timed out",
+        cap_msg_fmt="Local resource scope (systemd-run --user) did not start within {:g} s",
+        fail_prefix="Local resource scope (systemd-run --user) failed: ",
+    )
 
 
 def extract_child_export(archive, target, *, deadline=None, cancelled=None):
@@ -3966,8 +4119,8 @@ def prepare(args, root, pool):
     refuse_writable_state(root, args.worktree_root, args.run_id)
     if pool == "local":
         shell_consult = args.lane == "ask" and "bash" in LOCAL_ASK_TOOLS
-        _, repo = (local_input("local worker repo", repo_given, reject_links=True) if args.lane == "local"
-                   else local_input("local consult path", repo_given, reject_links=shell_consult))
+        repo = (local_worker_repo(repo_given) if args.lane == "local"
+                else local_input("local consult path", repo_given, reject_links=shell_consult)[1])
         for path in getattr(args, "add_dir", []):
             local_input("local consult path", path, reject_links=shell_consult)
         local_path("AGENT_RUN_HOME", os.environ.get("AGENT_RUN_HOME", "~/.local/state/agent-runs"))
@@ -4215,7 +4368,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 meta["local_shell"] = "bash" in LOCAL_ASK_TOOLS
                 meta["offered_tools"] = ",".join(LOCAL_ASK_TOOLS)
                 if meta["local_shell"]:
-                    probe_scope(deadline=deadline)
+                    probe_scope(deadline=deadline, cancelled=is_cancelled)
                 sandbox_prefix = local_sandbox(
                     None, run, consult, [Path(d).expanduser() for d in args.add_dir], endpoint,
                     shell=meta["local_shell"], deadline=deadline,
@@ -4320,7 +4473,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             # Persist the partial patch before reading any worker-produced
             # transcript/result, even when verification later fails.
             if not (omp and time.monotonic() >= deadline):
-                capture_worker_patch(meta, run)
+                capture_worker_patch(meta, run, deadline=deadline if omp else None)
+            if omp and time.monotonic() >= deadline:
+                raise TimeoutError("Local patch capture timed out")
             read_token = WORKER_READ_BYTES.set(0)
             raw_result = None
             if harness == "codex":
@@ -4354,7 +4509,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     try:
                         if (run / "result.json").is_file():
                             result = strict_json.decode(read_bytes(run / "result.json").decode())
-                        validate(result, schema, deadline=deadline, cancelled=is_cancelled)
+                        validate(result, schema, deadline=deadline, cancelled=is_cancelled, allow_pattern=False)
                     except TimeoutError:
                         raise
                     except RuntimeError as exc:
@@ -4408,19 +4563,23 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["worker_bytes_read"] = WORKER_READ_BYTES.get()
             WORKER_READ_BYTES.reset(read_token)
         final_mono = None
-        if omp:
-            now_mono = time.monotonic()
-            if now_mono >= deadline:
-                final_mono = now_mono
-        if final_mono is None:
-            capture_worker_patch(meta, run)
+        def check_final_deadline():
+            nonlocal final_mono
+            if omp and final_mono is None:
+                now_mono = time.monotonic()
+                if now_mono >= deadline:
+                    final_mono = now_mono
+            return final_mono is not None
+
+        if not check_final_deadline():
+            capture_worker_patch(meta, run, deadline=deadline if omp else None)
         if meta.get("patch_error"):
             issue = "patch capture failed: " + meta["patch_error"]
             if issue not in meta["verification"]["issues"]:
                 meta["verification"]["issues"].append(issue)
             if terminal not in {"timeout", "cancelled"}:
                 terminal = "unverified"
-        if omp and final_mono is None and meta.get("profile_snapshot_before"):
+        if omp and not check_final_deadline() and meta.get("profile_snapshot_before"):
             try:
                 meta["profile_snapshot_after"] = profile_snapshot()
                 if meta["profile_snapshot_after"] != meta["profile_snapshot_before"]:
@@ -4473,16 +4632,28 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     return 0 if meta["state"] == "ok" else 1
 
 
-def capture_worker_patch(meta, run):
+def capture_worker_patch(meta, run, *, deadline=None):
     if not meta.get("worktree") or not Path(meta["worktree"]).is_dir():
         return
     # A successful pre-verification capture is final: no worker runs afterward.
     if meta.get("patch_captured"):
         return
+    if deadline is not None and time.monotonic() >= deadline:
+        return
     try:
-        meta["changed_paths"], meta["diffstat"] = capture_patch(meta["worktree"], meta["base"], run)
+        meta["changed_paths"], meta["diffstat"] = capture_patch(
+            meta["worktree"], meta["base"], run, deadline=deadline
+        )
+        if deadline is not None and time.monotonic() >= deadline:
+            return
+        meta["ignored_new_files"] = sorted(
+            ignored_files(meta["worktree"], deadline=deadline) - set(meta.get("ignored_base", []))
+        )
         meta["patch_captured"] = True
-        meta["ignored_new_files"] = sorted(ignored_files(meta["worktree"]) - set(meta.get("ignored_base", [])))
+    except TimeoutError:
+        if deadline is not None:
+            return
+        raise
     except Exception as exc:
         meta["patch_error"] = str(exc)
         meta["verification"]["issues"].append("patch capture failed: " + str(exc))

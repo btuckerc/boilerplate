@@ -5155,16 +5155,43 @@ def test_local_ask_inlines_a_brief_anywhere_and_never_binds_its_directory(tmp_pa
     assert sandboxes and sandboxes[0][3] == []
 
 
-def test_local_worker_refuses_unnormalized_and_private_repo_spellings(repo, environment):
-    # Audit-6 item 5: agent-run local no longer calls .resolve() before local_input, so
-    # spellings through /proc/self/root or '..' are refused like the consult path.
+def test_local_worker_refuses_unnormalized_and_private_repo_spellings(repo, environment, monkeypatch):
+    # Local worker --repo refuses /proc/self/root and any symlink component (including one
+    # cancelled by '..'), while accepting link-free '..' spellings via os.path.abspath.
     via_proc = Path("/proc/self/root") / repo.relative_to("/")
     p_proc = invoke(environment, "local", "--repo", via_proc, "--brief", environment[1])
     assert p_proc.returncode != 0 and "private /tmp" in p_proc.stderr, p_proc.stdout + p_proc.stderr
-    p_dotdot = invoke(environment, "local", "--repo", repo / "sub" / "..", "--brief", environment[1])
-    assert p_dotdot.returncode != 0 and "contains '..'" in p_dotdot.stderr and f"pass {repo}" in p_dotdot.stderr, (
-        p_dotdot.stdout + p_dotdot.stderr
-    )
+
+    sub = repo / "sub"
+    sub.mkdir()
+    (repo / "alias").symlink_to(sub)
+    (repo / "dotlink").symlink_to(".")
+
+    # Cancelled symlink components are still refused.
+    for bad in (repo / "alias" / "..", repo / "dotlink" / ".."):
+        p_bad = invoke(environment, "local", "--repo", bad, "--brief", environment[1])
+        assert p_bad.returncode != 0 and "symlink" in p_bad.stderr.lower(), (bad, p_bad.stdout + p_bad.stderr)
+
+    # Link-free '..' spellings (both explicit sub/.. and --repo .. from sub) are accepted by prepare().
+    env, _ = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    runs_dir = Path(env["AGENT_RUN_HOME"])
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    args_sub = type("Args", (), {
+        "lane": "local", "repo": str(repo / "sub" / ".."), "run_id": "20261206T000001-local-dotdot", "add_dir": [],
+    })()
+    assert runner.prepare(args_sub, runs_dir, "local") == repo
+
+    monkeypatch.chdir(sub)
+    args_rel = type("Args", (), {
+        "lane": "local", "repo": "..", "run_id": "20261206T000002-local-dotdot", "add_dir": [],
+    })()
+    assert runner.prepare(args_rel, runs_dir, "local") == repo
+
+    # CLI invocation with --repo .. from a link-free subdir gets past prepare() (never refused for '..').
+    p_rel = invoke(environment, "local", "--repo", "..", "--brief", environment[1], cwd=sub)
+    assert "contains '..'" not in p_rel.stderr and "symlink" not in p_rel.stderr.lower(), p_rel.stdout + p_rel.stderr
 
 
 def test_local_inputs_refuse_credential_stores(tmp_path, monkeypatch):
@@ -7555,33 +7582,69 @@ def test_local_scope_probe_deadline_and_cap(tmp_path, environment, monkeypatch):
         assert len(metas) == 1
         return json.loads(metas[0].read_text())
 
-    real_run = subprocess.run
-    scope_timeouts = []
-    def scope_probe_timeout(command, *args, **kwargs):
-        if command[0] == "/fake/systemd-run":
-            scope_timeouts.append(kwargs.get("timeout"))
-            raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 1))
-        return real_run(command, *args, **kwargs)
-    monkeypatch.setattr(subprocess, "run", scope_probe_timeout)
+    clock = [1000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(runner, "process_start", lambda _pid: None)
 
-    # Scope probe consuming the run deadline (10 s <= 30 s cap) -> timeout.
+    real_popen = subprocess.Popen
+    probed_durations = []
+
+    class StalledProbe:
+        def __init__(self, start_time):
+            self.pid = 999999
+            self.returncode = None
+            self.stderr = None
+            self.start_time = start_time
+            self.killed = False
+
+        def poll(self):
+            clock[0] += 5.0
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+            probed_durations.append(clock[0] - self.start_time)
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    probes = []
+
+    def fake_popen(command, *args, **kwargs):
+        if command[0] == "/fake/systemd-run":
+            p = StalledProbe(clock[0])
+            probes.append(p)
+            return p
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    # Scope probe consuming the run deadline (10 s <= 30 s cap) -> unverified (past Local deadline).
     runs_deadline = tmp_path / "runs-scope-probe-deadline"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs_deadline))
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
     assert code == 1
     meta = latest_meta(runs_deadline)
-    assert meta["state"] == "timeout", meta
-    assert len(scope_timeouts) == 1 and scope_timeouts[0] <= 10
+    assert meta["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
+    assert len(probes) == 1 and probes[0].killed
+    assert len(probed_durations) == 1 and probed_durations[0] <= 10.0
 
-    # Scope probe hitting only its 30 s cap in an 1800 s run -> failed.
-    scope_timeouts.clear()
+    # Scope probe hitting only its 30 s cap in an 1800 s run -> failed (well before run deadline).
+    probes.clear()
+    probed_durations.clear()
+    clock[0] = 2000.0
     runs_cap = tmp_path / "runs-scope-probe-cap"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs_cap))
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1800"])
     assert code == 1
     meta = latest_meta(runs_cap)
     assert meta["state"] == "failed", meta
-    assert scope_timeouts == [30]
+    assert "did not start within 30 s" in meta["error"]
+    assert len(probes) == 1 and probes[0].killed
+    assert probed_durations == [30.0]
 
 
 def test_local_input_symlinks_resolve_actually_not_lexically(tmp_path):
@@ -10483,5 +10546,343 @@ def test_local_schema_with_pattern_is_refused_before_run(environment, tmp_path):
                           env=dict(env, AGENT_RUN_HOME=str(runs)), capture_output=True, text=True, timeout=60)
     assert proc.returncode != 0 and "may not use 'pattern'" in proc.stderr
     assert not runs.exists() or not any(runs.glob("*/meta.json"))
-    assert runner.schema_uses_pattern({"anyOf": [{"items": [{"pattern": "x"}]}]})
+    # Data-valued keywords and property/def names named 'pattern' are accepted.
+    assert not runner.schema_uses_pattern({"type": "object", "examples": [{"pattern": "x"}]})
+    assert not runner.schema_uses_pattern({"properties": {"pattern": {"type": "string"}}})
+    assert not runner.schema_uses_pattern({
+        "type": "object",
+        "default": {"pattern": "x"},
+        "const": {"pattern": "x"},
+        "enum": [{"pattern": "x"}],
+        "$defs": {"pattern": {"type": "string"}},
+        "$ref": "#/$defs/pattern",
+    })
     assert not runner.schema_uses_pattern(runner.RESULT_SCHEMA)
+    # Real 'pattern' keywords in subschema positions (including via $ref) are refused.
+    assert runner.schema_uses_pattern({"anyOf": [{"items": [{"pattern": "x"}]}]})
+    assert runner.schema_uses_pattern({"type": "array", "items": {"type": "string", "pattern": "^a+$"}})
+    assert runner.schema_uses_pattern({"anyOf": [{"type": "string", "pattern": "^a+$"}]})
+    assert runner.schema_uses_pattern({"$defs": {"s": {"type": "string", "pattern": "^a+$"}}})
+    assert runner.schema_uses_pattern({"properties": {"pattern": {"type": "string", "pattern": "^a+$"}}})
+    assert runner.schema_uses_pattern({"examples": [{"type": "string", "pattern": "^(a+)+$"}], "$ref": "#/examples/0"})
+
+    # CLI accepts schemas with 'pattern' only in examples or as a property name (does not fail on 'pattern').
+    ok_schema = work / "ok-schema.json"
+    ok_schema.write_text(json.dumps({
+        "type": "object",
+        "properties": {"pattern": {"type": "string"}},
+        "examples": [{"pattern": "x"}],
+    }))
+    runs_ok = tmp_path / "runs-pattern-ok"
+    proc_ok = subprocess.run([sys.executable, str(RUN), "ask", "--model", "local", "--repo", str(work),
+                              "--brief", str(brief), "--schema", str(ok_schema), "--wait", "0"],
+                             env=dict(env, AGENT_RUN_HOME=str(runs_ok)), capture_output=True, text=True, timeout=60)
+    assert "may not use 'pattern'" not in proc_ok.stderr, proc_ok.stdout + proc_ok.stderr
+
+
+@pytest.mark.parametrize("via_finally", [False, True])
+def test_local_deadline_crossed_during_patch_capture_stops_git_diff_and_profile_snapshot(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, capsys, via_finally
+):
+    # Audit-7 item 1: crossing the deadline during patch capture stops starting further git calls
+    # (no git diff, no ls-files) and skips post-run profile_snapshot(); final state is unverified.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+
+    clock = [9000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    snap_calls = [0]
+
+    def counting_snapshot():
+        snap_calls[0] += 1
+        return {"local_profile_inputs": {"config.yml": "clean"}}
+
+    monkeypatch.setattr(runner, "profile_snapshot", counting_snapshot)
+
+    real_git = runner.git
+    index_git_ops = []
+
+    def tracking_git(tree, *args, **kwargs):
+        if "GIT_INDEX_FILE" in kwargs.get("env", {}) or (args and args[0] == "ls-files"):
+            index_git_ops.append(args[0] if args else "")
+        res = real_git(tree, *args, **kwargs)
+        if "GIT_INDEX_FILE" in kwargs.get("env", {}) and args and args[0] == "add":
+            clock[0] += 20.0  # cross the 10s deadline right before git diff
+        return res
+
+    monkeypatch.setattr(runner, "git", tracking_git)
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        (Path(cwd) / "keep.txt").write_text("worker edit\n")
+        if via_finally:
+            raise RuntimeError("simulated post-execute failure before pre-verify capture")
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-patch-deadline-{int(via_finally)}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert "read-tree" in index_git_ops and "add" in index_git_ops
+    assert "diff" not in index_git_ops, index_git_ops
+    assert "ls-files" not in index_git_ops[1:], index_git_ops  # only initial ignored_base before run
+    assert snap_calls[0] == 1, f"profile_snapshot called {snap_calls[0]} times (expected 1)"
+    assert "profile_snapshot_after" not in meta
+    assert not (run_dir / "result.patch").exists()
+    assert meta["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
+    assert out["result"] is None
+
+
+def test_jsonl_checks_deadline_before_every_record_and_before_eof(tmp_path, monkeypatch):
+    # Audit-7 item 2: with deadline/cancel configured, jsonl checks before every readline
+    # (including before record 2 and before the EOF read).
+    two_rec = tmp_path / "two.jsonl"
+    two_rec.write_text('{"n": 1}\n{"n": 2}\n')
+    one_rec = tmp_path / "one.jsonl"
+    one_rec.write_text('{"n": 1}\n')
+
+    real_open_read = runner.open_read
+    readline_calls = [0]
+
+    class CountingReader:
+        def __init__(self, inner):
+            self._inner = inner
+            self._file = None
+
+        def __enter__(self):
+            self._file = self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def fileno(self):
+            return self._file.fileno()
+
+        def readline(self, size=-1):
+            readline_calls[0] += 1
+            return self._file.readline(size)
+
+    monkeypatch.setattr(runner, "open_read", lambda path, root=None: CountingReader(real_open_read(path, root=root)))
+
+    # Two short records: clock passes deadline after the first -> second is never read.
+    clock = [500.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    issues = []
+    seen = []
+    with pytest.raises(TimeoutError, match="timed out"):
+        for rec in runner.jsonl(two_rec, issues, deadline=505.0):
+            seen.append(rec)
+            clock[0] = 506.0
+    assert seen == [{"n": 1}]
+    assert readline_calls[0] == 1, f"expected 1 readline call, got {readline_calls[0]}"
+
+    # Single short record: clock passes deadline after the first -> EOF readline is never called.
+    readline_calls[0] = 0
+    clock[0] = 500.0
+    seen.clear()
+    with pytest.raises(TimeoutError, match="timed out"):
+        for rec in runner.jsonl(one_rec, issues, deadline=505.0):
+            seen.append(rec)
+            clock[0] = 506.0
+    assert seen == [{"n": 1}]
+    assert readline_calls[0] == 1, f"expected 1 readline call before EOF, got {readline_calls[0]}"
+
+    # Cancellation after first record -> second is never read.
+    readline_calls[0] = 0
+    cancelled = [False]
+    seen.clear()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        for rec in runner.jsonl(two_rec, issues, cancelled=lambda: cancelled[0]):
+            seen.append(rec)
+            cancelled[0] = True
+    assert seen == [{"n": 1}]
+    assert readline_calls[0] == 1
+
+
+def test_validate_enum_const_unique_items_budget_and_deadline(monkeypatch):
+    # Audit-7 item 3: enum, const, and uniqueItems charge the visit budget and honour deadline/cancel.
+    enum_schema = {"type": "array", "items": {"enum": [f"v{i}" for i in range(1000)]}}
+    values = ["v999"] * 225  # matches the 1000th entry each time -> 225 * 1000 comparisons
+
+    # Without deadline: 225 * 1000 comparisons exceed SCHEMA_VALIDATE_MAX_VISITS (200_000).
+    started = time.monotonic()
+    with pytest.raises(runner.SchemaValidationLimitError, match="schema validation limit exceeded"):
+        runner.validate(values, enum_schema)
+    assert time.monotonic() - started < 5.0
+
+    # With deadline passing early: stops at the abort stride with TimeoutError.
+    calls = [0]
+    def ticking_clock():
+        calls[0] += 1
+        return 100.0 if calls[0] <= 2 else 200.0
+    monkeypatch.setattr(runner.time, "monotonic", ticking_clock)
+    with pytest.raises(TimeoutError, match="timed out"):
+        runner.validate(values, enum_schema, deadline=150.0)
+    assert calls[0] == 3
+
+    # Large const and uniqueItems are bounded by the visit budget and honour deadline too.
+    big_nested = [[i] * 500 for i in range(500)]
+    with pytest.raises(runner.SchemaValidationLimitError, match="schema validation limit exceeded"):
+        runner.validate(big_nested, {"const": big_nested})
+    with pytest.raises(runner.SchemaValidationLimitError, match="schema validation limit exceeded"):
+        runner.validate(big_nested, {"uniqueItems": True})
+    calls[0] = 0
+    with pytest.raises(TimeoutError, match="timed out"):
+        runner.validate(big_nested, {"const": big_nested}, deadline=150.0)
+    assert calls[0] == 3
+    calls[0] = 0
+    with pytest.raises(TimeoutError, match="timed out"):
+        runner.validate(big_nested, {"uniqueItems": True}, deadline=150.0)
+    assert calls[0] == 3
+
+
+def test_validate_depth_limit_and_recursion_error_propagate_out_of_combinators(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys
+):
+    # Audit-7 item 4: depth-limit error and RecursionError inside allOf/anyOf/oneOf/not
+    # must propagate like SchemaValidationLimitError, never count as a mismatch.
+    inner = {"type": "string"}
+    for _ in range(100):
+        inner = {"allOf": [inner]}
+    not_schema = {"not": inner}
+
+    with pytest.raises(runner.SchemaValidationLimitError, match="schema recursion limit"):
+        runner.validate("review", not_schema)
+    for kw in ("allOf", "anyOf", "oneOf"):
+        with pytest.raises(runner.SchemaValidationLimitError, match="schema recursion limit"):
+            runner.validate("review", {kw: [inner]})
+
+    # RecursionError inside a combinator also propagates rather than counting as non-match.
+    deep_a = []
+    cur = deep_a
+    for _ in range(sys.getrecursionlimit() + 50):
+        nxt = []
+        cur.append(nxt)
+        cur = nxt
+    with pytest.raises(RecursionError):
+        runner.validate(deep_a, {"not": {"const": deep_a}})
+
+    # End-to-end Local consult with the nested 'not' schema -> unverified, never ok.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    schema_file = tmp_path / "nested-not.json"
+    schema_file.write_text(json.dumps(not_schema))
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    model = "test-local"
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": '"review"'}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-depth"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-depth.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / "runs-depth-not"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--schema", str(schema_file), "--timeout", "30", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["meta"]["state"] == "unverified" and out["result"] is None
+    assert any("schema recursion limit" in i for i in out["meta"]["verification"]["issues"])
+
+
+def test_scope_probe_returns_promptly_on_cancel_and_kills_process_group(tmp_path, monkeypatch):
+    # Audit-7 item 7: probe_scope is cancel-aware while waiting and kills its process group promptly.
+    import threading
+
+    child_pid_file = tmp_path / "scope-probe-child.pid"
+    script = (
+        "import pathlib, subprocess, time\n"
+        "p = subprocess.Popen(['sleep', '30'])\n"
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(p.pid))\n"
+        "time.sleep(30)\n"
+    )
+    monkeypatch.setattr(runner, "scope_prefix", lambda: ([sys.executable, "-c", script], dict(os.environ)))
+    cancel_flag = [False]
+
+    def trigger_cancel():
+        wait_until = time.monotonic() + 5.0
+        while (not child_pid_file.exists() or not child_pid_file.read_text().strip()) and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        cancel_flag[0] = True
+
+    t = threading.Thread(target=trigger_cancel, daemon=True)
+    t.start()
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        runner.probe_scope(
+            timeout=30,
+            deadline=time.monotonic() + 30,
+            cancelled=lambda: cancel_flag[0],
+        )
+    elapsed = time.monotonic() - started
+    t.join(timeout=2)
+    assert elapsed < 2.0, f"scope probe took too long to cancel: {elapsed:.2f}s"
+    assert child_pid_file.exists()
+    child_pid = int(child_pid_file.read_text().strip())
+
+    def pid_alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        if sys.platform.startswith("linux"):
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text()
+                state = stat_text[stat_text.rfind(")") + 2:].split()[0]
+                if state == "Z":
+                    return False
+            except (OSError, IndexError):
+                return False
+        return True
+
+    deadline_dead = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline_dead:
+        if not pid_alive(child_pid):
+            alive = False
+            break
+        time.sleep(0.02)
+    if alive:
+        with contextlib.suppress(OSError):
+            os.kill(child_pid, 9)
+    assert not alive, f"scope probe child pid {child_pid} survived probe cancellation"

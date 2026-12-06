@@ -31,11 +31,11 @@ exists, pick another slug.
 ## Launch
 
 One background shell call per seat (in Claude Code: Bash with
-`run_in_background` and `timeout` of at least 3060000 ms):
+`run_in_background` and `timeout` 7200000):
 
 ```
 agent-run ask --model <model> --name <run>-<seat>-rN --repo <run-path>/tree-rN \
-  --add-dir <run-path> --schema <run-path>/schema.json --brief <run-path>/brief-<seat>-rN.md --timeout 1800
+  --add-dir <run-path> --schema <run-path>/schema.json --brief <run-path>/brief-<seat>-rN.md
 ```
 
 `<seat>` is the model's name, or for a second seat of the same model in a
@@ -136,7 +136,7 @@ Tiebreak: write `<run-path>/tiebreak-K.md` with only the claim, the evidence
 
 ```
 agent-run ask --model <opus, or astra when Opus raised the claim or is unavailable> --name <run>-tiebreak-K --repo <run-path>/tree-rN \
-  --add-dir <run-path> --schema <run-path>/schema-ruling.json --brief <run-path>/tiebreak-K.md --timeout 1800
+  --add-dir <run-path> --schema <run-path>/schema-ruling.json --brief <run-path>/tiebreak-K.md
 ```
 
 Record the ruling in `ledger.md` against the item and pass it to the seat in

@@ -160,6 +160,7 @@ LOCAL_EXPORT_FD = 63
 LOCAL_OMP_TIMEOUT_EXIT = 124  # SHELL_LAUNCHER signals OMP ran at least its --max-time; non-timeout 124 remaps to 125
 LOCAL_STREAM_BUDGET = 128 * 1024 * 1024
 LOCAL_GIT_MAX_OUTPUT = LOCAL_STREAM_BUDGET
+ABANDONED_PATCH_TIMEOUT = 120
 LOCAL_FILE_LIMIT = 256 * 1024 * 1024
 LOCAL_MAX_JSONL_RECORDS = 500_000  # Local transcripts so far peak near 75,000 records
 LOCAL_BRIEF_MAX_BYTES = 1024 * 1024
@@ -769,13 +770,17 @@ def visible_channels(roots, strict=(), *, deadline=None, cancelled=None):
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("Local sandbox scan timed out")
 
+    def is_strict(path):
+        return any(path.is_relative_to(p) for p in strict)
+
     def unlistable(path, error):
-        with contextlib.suppress(OSError):
-            if not os.access(path, os.X_OK):
-                return  # not searchable either: nothing inside is reachable from the sandbox
-            if (not any(path.is_relative_to(p) for p in strict)
-                    and os.stat(path).st_uid == 0 and not os.access(path, os.W_OK)):
-                return
+        if isinstance(error, PermissionError):
+            with contextlib.suppress(OSError):
+                if not os.access(path, os.X_OK):
+                    return  # not searchable either: nothing inside is reachable from the sandbox
+                if (not is_strict(path)
+                        and os.stat(path).st_uid == 0 and not os.access(path, os.W_OK)):
+                    return
         raise ValueError(f"Local sandbox path {path} cannot be listed; refusing to start") from error
 
     for root in roots:
@@ -783,7 +788,9 @@ def visible_channels(roots, strict=(), *, deadline=None, cancelled=None):
         root_path = Path(root)
         try:
             mode = os.lstat(root_path).st_mode
-        except OSError:
+        except OSError as error:
+            if is_strict(root_path):
+                raise ValueError(f"Local sandbox path {root_path} cannot be inspected; refusing to start") from error
             continue
         if not stat.S_ISDIR(mode):  # a single runtime file
             if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
@@ -793,6 +800,7 @@ def visible_channels(roots, strict=(), *, deadline=None, cancelled=None):
         while stack:
             check_abort()
             cur = stack.pop()
+            strict_cur = is_strict(cur)
             try:
                 it = os.scandir(cur)
             except OSError as error:
@@ -811,7 +819,9 @@ def visible_channels(roots, strict=(), *, deadline=None, cancelled=None):
                     path = Path(cur, entry.name)
                     try:
                         mode = entry.stat(follow_symlinks=False).st_mode
-                    except OSError:
+                    except OSError as error:
+                        if strict_cur or is_strict(path):
+                            raise ValueError(f"Local sandbox path {path} cannot be inspected; refusing to start") from error
                         continue
                     if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
                         found.append(path)
@@ -2364,7 +2374,7 @@ def _is_exact_integer(x):
 
 
 def _to_fraction(x):
-    return Fraction(x) if isinstance(x, int) else Fraction(str(x))
+    return Fraction(x)
 
 
 def validate(value, schema, root=None, path="$", depth=0, *,
@@ -2422,7 +2432,7 @@ def validate(value, schema, root=None, path="$", depth=0, *,
             if isinstance(x, float):
                 if not math.isfinite(x):
                     raise ValueError("non-finite number")
-                f = Fraction(str(x))
+                f = _to_fraction(x)
                 return f"{f.numerator:x}/{f.denominator:x}"
             if isinstance(x, str):
                 if x:
@@ -4957,8 +4967,12 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             try:
                 for name in os.listdir(run.fd):
                     if is_local_temp_artifact(name):
-                        with contextlib.suppress(OSError):
+                        try:
                             os.unlink(name, dir_fd=run.fd)
+                        except Exception as exc:
+                            msg = f"{name}: {exc or type(exc).__name__}"
+                            meta["verification"]["issues"].append("finalization cleanup: " + msg)
+                            meta["error"] = meta.get("error") or msg
             except Exception as exc:
                 msg = str(exc) or type(exc).__name__
                 meta["verification"]["issues"].append("finalization cleanup: " + msg)
@@ -5121,13 +5135,16 @@ def _settle_abandoned(run, meta, *, persist=True):
         if not persist:
             return meta
         if meta.get("worktree") and Path(meta["worktree"]).is_dir():
+            patch_deadline = time.monotonic() + ABANDONED_PATCH_TIMEOUT
             try:
                 meta["changed_paths"], meta["diffstat"] = capture_patch(
-                    meta["worktree"], meta["base"], run)
-                meta["ignored_new_files"] = sorted(ignored_files(meta["worktree"]) - set(meta.get("ignored_base", [])))
+                    meta["worktree"], meta["base"], run, deadline=patch_deadline)
+                meta["ignored_new_files"] = sorted(
+                    ignored_files(meta["worktree"], deadline=patch_deadline) - set(meta.get("ignored_base", [])))
             except Exception as exc:
-                meta["patch_error"] = str(exc)
-                meta.setdefault("verification", blank_verification())["issues"].append("patch capture failed: " + str(exc))
+                msg = str(exc) or type(exc).__name__
+                meta["patch_error"] = msg
+                meta.setdefault("verification", blank_verification())["issues"].append("patch capture failed: " + msg)
         atomic_json(run / "meta.json", meta)
         if "parent" in meta:
             append_index(run.parent, meta)

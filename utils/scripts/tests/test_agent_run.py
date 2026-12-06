@@ -11434,9 +11434,9 @@ def test_local_schema_subset_accepts_council_and_refuses_disallowed_keywords_and
 
 
 def test_validator_subset_and_cloud_correctness():
-    # Audit-9 C: type: integer accepts finite zero-fraction floats and rejects booleans;
-    # exact numeric bounds; empty combinators are schema errors; $ref leading-zero array tokens
-    # are schema errors; multipleOf exact via Fraction of decimal values.
+    # Audit-9 C / Audit-12 1: type: integer accepts finite zero-fraction floats and rejects booleans;
+    # exact numeric bounds using exact binary float values Fraction(x); empty combinators are schema
+    # errors; $ref leading-zero array tokens are schema errors; multipleOf exact via Fraction(x).
 
     # 1. type: integer
     for ok_int in (0, 1, -5, 1.0, 0.0, -0.0, 1e20):
@@ -11449,16 +11449,22 @@ def test_validator_subset_and_cloud_correctness():
             runner.validate(non_finite, {"not": {"type": "integer"}})
         assert not isinstance(ei.value, runner.SchemaMismatch)
 
-    # 2. Exact numeric comparisons (int vs float where float precision loses bits)
-    runner.validate(10**23, {"minimum": 1e23, "maximum": 1e23})
+    # 2. Exact numeric comparisons (int vs exact binary value of float)
+    exact_1e23 = int(1e23)  # 99999999999999991611392 < 10**23
+    runner.validate(exact_1e23, {"minimum": 1e23, "maximum": 1e23})
     with pytest.raises(runner.SchemaMismatch):
-        runner.validate(10**23 + 1, {"maximum": 1e23})
+        runner.validate(10**23, {"maximum": 1e23})
     with pytest.raises(runner.SchemaMismatch):
-        runner.validate(10**23 - 1, {"minimum": 1e23})
+        runner.validate(exact_1e23 + 1, {"maximum": 1e23})
     with pytest.raises(runner.SchemaMismatch):
-        runner.validate(10**23, {"exclusiveMaximum": 1e23})
+        runner.validate(exact_1e23 - 1, {"minimum": 1e23})
     with pytest.raises(runner.SchemaMismatch):
-        runner.validate(10**23, {"exclusiveMinimum": 1e23})
+        runner.validate(exact_1e23, {"exclusiveMaximum": 1e23})
+    with pytest.raises(runner.SchemaMismatch):
+        runner.validate(exact_1e23, {"exclusiveMinimum": 1e23})
+    runner.validate(10**20, {"minimum": 1e20, "maximum": 1e20})
+    with pytest.raises(runner.SchemaMismatch):
+        runner.validate(10**20 + 1, {"maximum": 1e20})
     runner.validate(2**53 + 1, {"exclusiveMinimum": float(2**53)})
     with pytest.raises(runner.SchemaMismatch):
         runner.validate(2**53 + 1, {"maximum": float(2**53)})
@@ -11487,11 +11493,12 @@ def test_validator_subset_and_cloud_correctness():
             runner.validate(1, {"not": {"$ref": bad_ref}, **ref_schema})
         assert not isinstance(ei2.value, runner.SchemaMismatch)
 
-    # 5. multipleOf exact via Fraction of decimal values
-    for val, mult in [(0.3, 0.1), (0.15, 0.05), (0.0, 0.1), (-0.3, 0.1), (1.0, 1),
-                      (10**20, 2), (1e20, 10), (1e308, 1e-308)]:
+    # 5. multipleOf exact via Fraction(x) (exact binary float values)
+    for val, mult in [(0.75, 0.25), (0.5, 0.125), (0.0, 0.1), (-0.75, 0.25), (1.0, 1),
+                      (10**20, 2), (1e20, 10), (2.0**500, 2.0**-500)]:
         runner.validate(val, {"type": "number", "multipleOf": mult})
-    for val, mult in [(0.30000000005, 0.1), (10**20 + 1, 2), (1.5, 1), (0.1 + 0.1 + 0.1000000001, 0.1)]:
+    for val, mult in [(0.3, 0.1), (0.30000000005, 0.1), (10**20 + 1, 2), (1.5, 1),
+                      (0.1 + 0.1 + 0.1000000001, 0.1)]:
         with pytest.raises(runner.SchemaMismatch, match="multipleOf"):
             runner.validate(val, {"type": "number", "multipleOf": mult})
 
@@ -11970,6 +11977,286 @@ def test_finalizer_cleanup_exception_before_decision_writes_unverified(
     assert not (run_dir / "result.json").exists()
     entries = _index_entries_for(runs_dir, meta["run"])
     assert [e["state"] for e in entries] == ["running", "unverified"], entries
+
+
+def test_validate_exact_binary_float_bounds_enum_const_and_multiple_of():
+    # Audit-12 item 1: decoded floats convert with Fraction(x) (exact binary value), never Fraction(str(x)).
+    answer = json.loads("1.0000000000000001e18")
+    target = 1000000000000000100
+    exact = 1000000000000000128
+    assert int(answer) == exact and str(answer) == "1.0000000000000001e+18"
+
+    with pytest.raises(runner.SchemaMismatch, match="maximum"):
+        runner.validate(answer, {"type": "number", "maximum": target})
+    with pytest.raises(runner.SchemaMismatch, match="not in enum"):
+        runner.validate(answer, {"type": "number", "enum": [target]})
+    with pytest.raises(runner.SchemaMismatch, match="const mismatch"):
+        runner.validate(answer, {"type": "number", "const": target})
+    with pytest.raises(runner.SchemaMismatch, match="multipleOf"):
+        runner.validate(answer, {"type": "number", "multipleOf": 100})
+    with pytest.raises(runner.SchemaMismatch):
+        runner.validate(answer, {"type": "number", "maximum": target, "enum": [target]})
+
+    # Exact binary value matches bounds, enum, const, multipleOf, and uniqueItems.
+    runner.validate(answer, {"type": "number", "minimum": exact, "maximum": exact,
+                             "enum": [exact], "const": exact, "multipleOf": 128})
+    runner.validate([answer, target], {"type": "array", "uniqueItems": True})
+    with pytest.raises(runner.SchemaMismatch, match="nonunique"):
+        runner.validate([answer, exact], {"type": "array", "uniqueItems": True})
+
+
+def test_finalizer_cleanup_unlink_error_writes_unverified(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys
+):
+    # Audit-12 item 2: any exception while unlinking Local temp artifacts (e.g. input-0.tar)
+    # is recorded as "finalization cleanup: ..." and produces state "unverified".
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    (caller / "hello.txt").write_text("hi\n")
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    payload = {"paths": [], "checks_run": [], "summary": "clean answer", "blockers": []}
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": "test-local", "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/test-local", "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-cleanup-unlink"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    run_fds = set()
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kw):
+        meta["sandbox_argv"] = list(command)
+        run_fds.add(run.fd)
+        rp = Path(str(run))
+        assert (rp / "input-0.tar").is_file()
+        (rp / "events.jsonl").write_text(events_text)
+        (rp / "stderr.log").write_text("")
+        _tar(rp / "child-export.tar", [
+            ("sessions/2026_s-cleanup-unlink.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return 0, None
+
+    real_unlink = runner.os.unlink
+
+    def failing_unlink(path, *, dir_fd=None):
+        if dir_fd in run_fds and path == "input-0.tar":
+            raise PermissionError("simulated unlink failure on input-0.tar")
+        if dir_fd is None:
+            return real_unlink(path)
+        return real_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    monkeypatch.setattr(runner.os, "unlink", failing_unlink)
+
+    runs_dir = tmp_path / "runs-cleanup-unlink"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--timeout", "30", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["state"] == "unverified" and out["meta"]["state"] == "unverified", meta
+    assert meta["verification"]["model_ok"] is True and meta["verification"]["effort_ok"] is True
+    assert meta["verification"]["sandbox_ok"] is True
+    assert any("finalization cleanup:" in i and "input-0.tar" in i and "simulated unlink failure" in i
+               for i in meta["verification"]["issues"]), meta["verification"]["issues"]
+    assert out["result"] is None
+    assert not (run_dir / "result.json").exists()
+    # Other Local temp artifacts were still removed despite input-0.tar failing.
+    assert not (run_dir / "inputs.json").exists()
+    assert not (run_dir / "child-export.tar").exists()
+
+
+@pytest.mark.parametrize("exc_cls,exc_msg", [
+    (TimeoutError, "metadata stat timed out"),
+    (PermissionError, "metadata stat denied"),
+    (OSError, "metadata i/o error"),
+])
+def test_visible_channels_strict_root_fails_closed_on_metadata_errors(
+    tmp_path, monkeypatch, mocked_bwrap_probe, exc_cls, exc_msg
+):
+    # Audit-12 item 3: any error while inspecting an entry or directory under a strict scan root
+    # must fail closed and refuse sandbox setup, while keeping deadline/cancel behaviour.
+    root = tmp_path / "strict-root"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    target = sub / "entry"
+    target.write_text("x")
+
+    class FailingStatEntry:
+        def __init__(self, name):
+            self.name = name
+
+        def stat(self, *, follow_symlinks=True):
+            raise exc_cls(exc_msg)
+
+    class SingleScandir:
+        def __init__(self, entries):
+            self._entries = entries
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def __iter__(self):
+            return iter(self._entries)
+
+    real_scandir = os.scandir
+
+    def intercept_entry_stat(p):
+        if Path(p) == sub:
+            return SingleScandir([FailingStatEntry("entry")])
+        return real_scandir(p)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", intercept_entry_stat)
+        with pytest.raises(ValueError, match="cannot be inspected; refusing to start") as ei:
+            runner.visible_channels([root], strict=[root])
+        assert isinstance(ei.value.__cause__, exc_cls)
+        # Non-strict scan preserves best-effort skip on entry.stat OSError.
+        assert runner.visible_channels([root], strict=[]) == []
+
+    # Root-level lstat failure under a strict root also refuses setup.
+    real_lstat = os.lstat
+
+    def intercept_root_lstat(p, *a, **kw):
+        if Path(p) == root:
+            raise exc_cls(exc_msg)
+        return real_lstat(p, *a, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "lstat", intercept_root_lstat)
+        with pytest.raises(ValueError, match="cannot be inspected; refusing to start") as ei:
+            runner.visible_channels([root], strict=[root])
+        assert isinstance(ei.value.__cause__, exc_cls)
+
+    # scandir raising TimeoutError/OSError on a directory under a strict root also refuses setup.
+    def intercept_scandir_err(p):
+        if Path(p) == sub:
+            raise exc_cls(exc_msg)
+        return real_scandir(p)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", intercept_scandir_err)
+        with pytest.raises(ValueError, match="cannot be listed; refusing to start") as ei:
+            runner.visible_channels([root], strict=[root])
+        assert isinstance(ei.value.__cause__, exc_cls)
+
+    # local_shell_sandbox refuses setup when metadata lookup under a strict rootfs entry fails.
+    home = tmp_path / "home"
+    natives = home / ".omp/natives"
+    natives.mkdir(parents=True)
+    (natives / "probe").write_text("x")
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    run = tmp_path / "run"
+    run.mkdir()
+
+    def intercept_natives(p):
+        if Path(p) == natives.resolve():
+            return SingleScandir([FailingStatEntry("probe")])
+        return real_scandir(p)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", intercept_natives)
+        with pytest.raises(ValueError, match="cannot be inspected; refusing to start"):
+            runner.local_sandbox(None, run, caller, shell=True)
+        # Deadline and cancellation still raise their own TimeoutError / RuntimeError.
+        with pytest.raises(TimeoutError, match="scan timed out"):
+            runner.local_sandbox(None, run, caller, shell=True, deadline=time.monotonic() - 1)
+        with pytest.raises(RuntimeError, match="scan cancelled"):
+            runner.local_sandbox(None, run, caller, shell=True, cancelled=lambda: True)
+
+
+@pytest.mark.parametrize("mode", ["diff_cap", "diff_sleep", "ls_files_cap", "ls_files_sleep"])
+def test_settle_abandoned_bounds_patch_capture_and_ignored_files(tmp_path, repo, monkeypatch, mode):
+    # Audit-12 item 4: _settle_abandoned bounds capture_patch and ignored_files with the same
+    # bounded subprocess runner, timeout, and stdout cap, recording patch_error and continuing
+    # to the abandoned receipt.
+    real_git = shutil.which("git")
+    assert real_git
+    base = subprocess.check_output([real_git, "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    stub_dir = tmp_path / f"stub-{mode}"
+    stub_dir.mkdir()
+    stub_git = stub_dir / "git"
+    stub_git.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys, time\n"
+        f"REAL_GIT = {real_git!r}\n"
+        f"MODE = {mode!r}\n"
+        "args = sys.argv[1:]\n"
+        "if MODE == 'diff_cap' and 'diff' in args:\n"
+        "    sys.stdout.buffer.write(b'x' * 65536)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "    sys.exit(0)\n"
+        "if MODE == 'diff_sleep' and 'diff' in args:\n"
+        "    time.sleep(30)\n"
+        "    sys.exit(0)\n"
+        "if MODE == 'ls_files_cap' and 'ls-files' in args:\n"
+        "    sys.stdout.buffer.write(b'y' * 65536)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "    sys.exit(0)\n"
+        "if MODE == 'ls_files_sleep' and 'ls-files' in args:\n"
+        "    time.sleep(30)\n"
+        "    sys.exit(0)\n"
+        "os.execv(REAL_GIT, [REAL_GIT, *args])\n"
+    )
+    stub_git.chmod(0o755)
+
+    run_dir = tmp_path / f"run-{mode}"
+    run_dir.mkdir()
+    (run_dir / "runner.lock").touch()
+    meta = {
+        "schema_version": 1, "run": f"20261206-abandoned-{mode}", "lane": "local",
+        "model": "test-local", "effort": "medium", "pool": "local", "state": "running",
+        "host": "test", "started_at": runner.now(), "ended_at": None,
+        "worktree": str(repo), "base": base, "ignored_base": [],
+        "verification": runner.blank_verification(),
+    }
+    runner.atomic_json(run_dir / "meta.json", meta)
+
+    monkeypatch.setenv("PATH", f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(runner, "LOCAL_GIT_MAX_OUTPUT", 4096)
+    monkeypatch.setattr(runner, "ABANDONED_PATCH_TIMEOUT", 0.3)
+    runner.trusted_excludes_file.cache_clear()
+    try:
+        started = time.monotonic()
+        settled = runner.settle_abandoned(run_dir, dict(meta), persist=True)
+        elapsed = time.monotonic() - started
+    finally:
+        runner.trusted_excludes_file.cache_clear()
+
+    assert elapsed < 5.0, f"abandoned recovery was not bounded ({elapsed:.2f}s)"
+    saved = json.loads((run_dir / "meta.json").read_text())
+    assert settled["state"] == "abandoned" and saved["state"] == "abandoned"
+    assert saved["decided_at"] is not None and saved["ended_at"] == saved["decided_at"]
+    assert saved.get("patch_error"), saved
+    if mode.endswith("_cap"):
+        assert "output exceeded" in saved["patch_error"], saved["patch_error"]
+    else:
+        assert "timed out" in saved["patch_error"], saved["patch_error"]
+    assert any("patch capture failed:" in i for i in saved["verification"]["issues"]), saved["verification"]["issues"]
+
 
 
 

@@ -60,6 +60,7 @@ build_timeout=${AGENT_RUN_ROOTFS_BUILD_TIMEOUT:-600}
 cmd_timeout=${AGENT_RUN_ROOTFS_CMD_TIMEOUT:-120}
 kill_grace=${AGENT_RUN_ROOTFS_KILL_GRACE:-5}
 stderr_max=${AGENT_RUN_ROOTFS_STDERR_MAX:-262144}
+stderr_timeout=${AGENT_RUN_ROOTFS_STDERR_TIMEOUT:-10}
 
 validate_timeout() {
   name=$1
@@ -102,6 +103,7 @@ validate_timeout AGENT_RUN_ROOTFS_BUILD_TIMEOUT "$build_timeout"
 validate_timeout AGENT_RUN_ROOTFS_CMD_TIMEOUT "$cmd_timeout"
 validate_timeout AGENT_RUN_ROOTFS_KILL_GRACE "$kill_grace"
 validate_positive_int AGENT_RUN_ROOTFS_STDERR_MAX "$stderr_max"
+validate_timeout AGENT_RUN_ROOTFS_STDERR_TIMEOUT "$stderr_timeout"
 
 run_timed() {
   label=$1
@@ -129,16 +131,19 @@ run_timed() {
   err_pid=""
   rm -f "$step_fifo"
   if [ -s "$step_err" ]; then
-    cat "$step_err" >&2
     err_size=$(LC_ALL=C stat -c '%s' -- "$step_err" 2>/dev/null || echo 0)
     if [ "${err_size:-0}" -ge "$stderr_max" ]; then
-      echo "agent-run-local-rootfs: $label stderr truncated at ${stderr_max} bytes" >&2
+      printf 'agent-run-local-rootfs: %s stderr truncated at %s bytes\n' "$label" "$stderr_max" >> "$step_err"
     fi
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+      printf 'agent-run-local-rootfs: %s timed out after %ss\n' "$label" "$limit" >> "$step_err"
+    fi
+    timeout --foreground -k 1 "$stderr_timeout" cat -- "$step_err" >&2 9>&- || true
+  elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    timeout --foreground -k 1 "$stderr_timeout" sh -c \
+      'printf "agent-run-local-rootfs: %s timed out after %ss\n" "$1" "$2" >&2' sh "$label" "$limit" 9>&- || true
   fi
   rm -f "$step_err"
-  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    echo "agent-run-local-rootfs: $label timed out after ${limit}s" >&2
-  fi
   return "$rc"
 }
 

@@ -4461,7 +4461,7 @@ def test_agy_director_is_recorded_and_its_markers_stay_out_of_workers(environmen
 
 
 def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, environment, monkeypatch,
-                                                           mocked_bwrap_probe):
+                                                           mocked_bwrap_probe, capsys):
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -4472,10 +4472,16 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
     export = tmp_path / "repos" / "tree-r1"  # a council export: not a Git repository
     export.mkdir(parents=True)
     (home / "src").symlink_to(export.parent)
-    given = home / "src" / export.name
     schema = tmp_path / "schema.json"
     schema.write_text(json.dumps({"type": "object", "required": ["score"],
                                   "properties": {"score": {"type": "number"}}}))
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    # Local shell consult refuses symlinked repo spelling and names the resolved path.
+    capsys.readouterr()
+    assert runner.main(["ask", "--model", "local", "--repo", "~/src/" + export.name, "--brief", str(brief),
+                        "--schema", str(schema), "--add-dir", str(evidence)]) == 1
+    assert f"pass {export}" in capsys.readouterr().err
     slots = []
     acquire = runner.acquire_slot
     monkeypatch.setattr(runner, "acquire_slot", lambda root, pool: slots.append(pool) or acquire(root, pool))
@@ -4483,7 +4489,6 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
     def inspect(command, cwd, run, meta, *args, **kwargs):
         mounts = {tuple(command[i:i + 3]) for i, op in enumerate(command) if op in {"--bind", "--ro-bind", "--symlink"}}
         tmpfs_targets = {command[i + 1] for i, op in enumerate(command) if op == "--tmpfs"}
-        assert ("--symlink", str(export), str(given)) in mounts
         assert ("--ro-bind", str(export), str(export)) not in mounts
         assert ("--ro-bind", str(evidence), str(evidence)) not in mounts
         assert str(export) in tmpfs_targets and str(evidence) in tmpfs_targets
@@ -4505,9 +4510,7 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
         assert all(f"\n  - {p}\n" in overlay for p in ("native", "agents", "mcp-json", "ssh-json", "vscode"))
         raise ValueError("inspected command")
     monkeypatch.setattr(runner, "execute", inspect)
-    evidence = tmp_path / "evidence"
-    evidence.mkdir()
-    assert runner.main(["ask", "--model", "local", "--repo", "~/src/" + export.name, "--brief", str(brief),
+    assert runner.main(["ask", "--model", "local", "--repo", str(export), "--brief", str(brief),
                         "--schema", str(schema), "--add-dir", str(evidence)]) == 1
     _, meta = last_run(environment)
     assert meta["error"] == "inspected command"
@@ -4603,8 +4606,8 @@ def test_verify_local_refuses_prose_after_the_object(tmp_path):
     meta = {"lane": "ask", "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
             "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,grep,glob,bash"],
             "child": {"transcript_path": None}}
-    with pytest.raises(ValueError):
-        runner.verify_local(tmp_path, meta)
+    verification = runner.verify_local(tmp_path, meta)
+    assert verification["issues"] and not (tmp_path / "result.json").exists()
 
 
 def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None, executed=None, extra_events=(),
@@ -4671,8 +4674,8 @@ def test_verify_local_accepts_a_scalar_answer_after_prose(tmp_path):
     'Actual answer:\n{"score": 8, "top_risk": "unfinished',
     'Actual answer:\n{"result": {"score": 9, "verdict": "APPROVE"}'])
 def test_verify_local_refuses_replies_without_a_complete_answer(tmp_path, text):
-    with pytest.raises(ValueError):
-        _local_reply(tmp_path, text)
+    verification = _local_reply(tmp_path, text)
+    assert verification["issues"] and not (tmp_path / "result.json").exists()
 
 
 def test_validator_accepts_large_integers():
@@ -6280,8 +6283,8 @@ def test_verify_local_fenced_long_whitespace_is_fast(tmp_path):
         case_dir = tmp_path / f"case-{i}"
         started = time.monotonic()
         if expected is None:
-            with pytest.raises(ValueError):
-                _local_reply(case_dir, text)
+            verification = _local_reply(case_dir, text)
+            assert verification["issues"] and not (case_dir / "result.json").exists()
         else:
             _local_reply(case_dir, text)
             assert json.loads((case_dir / "result.json").read_text())["score"] == expected
@@ -7330,12 +7333,22 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
 
     fake_omp = tmp_path / "fake-omp-local"
 
-    # Case 1: OMP runs at least its --max-time -> SHELL_LAUNCHER exits 124 -> runner labels timeout.
+    # Case 1: OMP runs at least its --max-time with clean verification -> SHELL_LAUNCHER exits 124 -> timeout.
     fake_omp.write_text(
         "#!/usr/bin/env python3\n"
-        "import sys, time\n"
+        "import json, pathlib, sys, time\n"
         "args = sys.argv[1:]\n"
         "mt = int(args[args.index('--max-time') + 1])\n"
+        "sdir = pathlib.Path(args[args.index('--session-dir') + 1])\n"
+        "sdir.mkdir(parents=True, exist_ok=True)\n"
+        "msg = {'role': 'assistant', 'provider': 'vllm', 'model': 'test-local', 'stopReason': 'stop',\n"
+        "       'content': [{'type': 'text', 'text': json.dumps({'paths': [], 'checks_run': [], 'summary': 'ok', 'blockers': []})}]}\n"
+        "tr = [json.dumps({'type': 'model_change', 'model': 'vllm/test-local', 'resolvedModelIsFallback': False}),\n"
+        "      json.dumps({'type': 'thinking_level_change', 'thinkingLevel': 'medium'}),\n"
+        "      json.dumps({'type': 'message', 'message': msg})]\n"
+        "(sdir / '2026_s1.jsonl').write_text('\\n'.join(tr) + '\\n')\n"
+        "print(json.dumps({'type': 'session', 'id': 's1'}))\n"
+        "print(json.dumps({'type': 'message_end', 'message': msg}))\n"
         "time.sleep(mt + 0.05)\n"
         "sys.exit(1)\n"
     )
@@ -7348,7 +7361,7 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
     meta = latest_meta(runs1)
     assert meta["state"] == "timeout" and meta["exit_code"] == runner.LOCAL_OMP_TIMEOUT_EXIT, meta
 
-    # Case 1b: OMP hits --max-time and emits JSON with non-stop stopReason (no integrity issue) -> timeout.
+    # Case 1b: OMP hits --max-time without transcript attestation (verification issue) -> unverified (fail closed).
     fake_omp.write_text(
         "#!/usr/bin/env python3\n"
         "import json, sys, time\n"
@@ -7366,9 +7379,9 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
     assert code == 1
     meta = latest_meta(runs1b)
-    assert meta["state"] == "timeout" and meta["exit_code"] == runner.LOCAL_OMP_TIMEOUT_EXIT, meta
+    assert meta["state"] == "unverified" and meta["exit_code"] == runner.LOCAL_OMP_TIMEOUT_EXIT, meta
 
-    # Case 2: OMP exits with code 2 early (well before --max-time), then slow export pushes total elapsed past --max-time -> failed (not timeout).
+    # Case 2: OMP exits with code 2 early (well before --max-time), then slow export pushes total elapsed past --max-time -> not timeout (exit_code=2).
     fake_omp.write_text(
         "#!/usr/bin/env python3\n"
         "import sys, time\n"
@@ -7382,9 +7395,9 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
     assert code == 1
     meta = latest_meta(runs2)
-    assert meta["state"] == "failed" and meta["exit_code"] == 2, meta
+    assert meta["state"] == "unverified" and meta["exit_code"] == 2, meta
 
-    # Case 2b: child exiting 124 early (before --max-time) cannot spoof launcher timeout signal (remapped to 125 -> failed).
+    # Case 2b: child exiting 124 early (before --max-time) cannot spoof launcher timeout signal (remapped to 125).
     fake_omp.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(124)\n")
     monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp))
     runs2b = tmp_path / "runs-spoof-124"
@@ -7392,7 +7405,7 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
     assert code == 1
     meta = latest_meta(runs2b)
-    assert meta["state"] == "failed" and meta["exit_code"] == 125, meta
+    assert meta["state"] == "unverified" and meta["exit_code"] == 125, meta
 
     # Case 2c: OMP exits 0 early, export fails (incomplete) after sleeping past --max-time -> unverified (not timeout).
     fake_omp.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
@@ -7495,7 +7508,8 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
     assert code == 1
     meta = latest_meta(runs4)
-    assert meta["state"] == "timeout", meta
+    assert meta["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
     assert len(probe_waits) == 1 and 10 <= probe_waits[0] < 12
 
     # Case 5: worker bwrap probe hitting its 60 s cap in an 1800 s run -> failed (not timeout).
@@ -7508,14 +7522,15 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
     assert meta["state"] == "failed", meta
     assert len(probe_waits) == 1 and 60 <= probe_waits[0] < 62
 
-    # Case 5b: worker bwrap probe consuming a short run deadline (10 s) -> timeout.
+    # Case 5b: worker bwrap probe consuming a short run deadline (10 s) -> unverified (late Local).
     probe_waits.clear()
     runs5b = tmp_path / "runs-worker-probe-deadline"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs5b))
     code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10"])
     assert code == 1
     meta = latest_meta(runs5b)
-    assert meta["state"] == "timeout", meta
+    assert meta["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
     assert len(probe_waits) == 1 and 10 <= probe_waits[0] < 12
 
 
@@ -8185,7 +8200,8 @@ def test_extract_child_export_and_verify_local_honour_deadline_and_cancel(
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
     assert code == 1
     meta = json.loads(next(runs_to.glob("*/meta.json")).read_text())
-    assert meta["state"] == "timeout", meta
+    assert meta["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
     assert not (next(runs_to.glob("*/meta.json")).parent / "result.json").exists()
 
     # 1c. End-to-end: cancel.requested written mid-verification -> cancelled promptly, not ok.
@@ -8219,13 +8235,13 @@ def test_extract_child_export_and_verify_local_honour_deadline_and_cancel(
     ("model_change_fallback", "unverified"),
     ("effort_change_mismatch", "unverified"),
     ("assistant_model_mismatch", "unverified"),
-    ("partial_missing_effort_and_assistant", "timeout"),
+    ("partial_missing_effort_and_assistant", "unverified"),
+    ("clean_omp_max_time", "timeout"),
 ])
 def test_local_timeout_classification_mismatch_is_unverified_not_timeout(
     tmp_path, environment, monkeypatch, mocked_bwrap_probe, case, expected_state
 ):
-    # Release-audit item 3: model/effort mismatch in transcript is an integrity failure -> unverified,
-    # never timeout; only missing/partial transcript/result may become timeout on OMP time-limit signal.
+    # On-time OMP --max-time: any verification issue yields unverified; only clean verification yields timeout.
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -8241,6 +8257,11 @@ def test_local_timeout_classification_mismatch_is_unverified_not_timeout(
         "role": "assistant", "provider": "vllm", "model": model, "stopReason": "aborted",
         "content": [{"type": "text", "text": "partial unfinished reply"}],
     }
+    clean_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps({"paths": [], "checks_run": [], "summary": "ok", "blockers": []})}],
+    }
+    event_msg = clean_msg if case == "clean_omp_max_time" else aborted_msg
     if case == "model_change_mismatch":
         records = [
             {"type": "model_change", "model": "vllm/other-model", "resolvedModelIsFallback": False},
@@ -8266,15 +8287,21 @@ def test_local_timeout_classification_mismatch_is_unverified_not_timeout(
             {"type": "thinking_level_change", "thinkingLevel": "medium"},
             {"type": "message", "message": wrong_msg},
         ]
-    else:  # partial_missing_effort_and_assistant
+    elif case == "partial_missing_effort_and_assistant":
         records = [
             {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+        ]
+    else:  # clean_omp_max_time
+        records = [
+            {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+            {"type": "thinking_level_change", "thinkingLevel": "medium"},
+            {"type": "message", "message": clean_msg},
         ]
 
     transcript_bytes = ("\n".join(json.dumps(r) for r in records) + "\n").encode()
     events_text = "\n".join([
         json.dumps({"type": "session", "id": "s1"}),
-        json.dumps({"type": "message_end", "message": aborted_msg}),
+        json.dumps({"type": "message_end", "message": event_msg}),
     ]) + "\n"
 
     def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
@@ -8321,8 +8348,9 @@ def test_verify_local_extracts_indented_final_report_after_indented_drafts(tmp_p
     # Also verify adversarial many-candidate reply stays bounded and fast.
     adversarial = "Prose:\n" + ('  {"draft": 1}\n' * 6000) + "  {not-json}"
     started = time.monotonic()
-    with pytest.raises(ValueError):
-        _local_reply(tmp_path / "adversarial-many-openers", adversarial)
+    adv_dir = tmp_path / "adversarial-many-openers"
+    verification = _local_reply(adv_dir, adversarial)
+    assert verification["issues"] and not (adv_dir / "result.json").exists()
     assert time.monotonic() - started < 2.0
 
 
@@ -8534,10 +8562,11 @@ def test_finalization_deadline_prevents_ok_or_blockers_after_profile_reread(
     assert snap_calls[0] == 2
     meta_path = next(runs_dir.glob("*/meta.json"))
     meta = json.loads(meta_path.read_text())
-    assert meta["state"] == "timeout", meta
+    assert meta["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
     assert not (meta_path.parent / "result.json").exists()
     index_records = [json.loads(line) for line in (runs_dir / "index.jsonl").read_text().splitlines() if line.strip()]
-    assert index_records[-1]["state"] == "timeout"
+    assert index_records[-1]["state"] == "unverified"
 
 
 def test_finalization_deadline_covers_audit_receipt_and_preserves_profile_tamper(
@@ -8621,138 +8650,6 @@ def test_finalization_deadline_covers_audit_receipt_and_preserves_profile_tamper
     meta_tamper = json.loads(next(runs_tamper.glob("*/meta.json")).read_text())
     assert meta_tamper["state"] == "unverified", meta_tamper
     assert any("profile integrity" in issue for issue in meta_tamper["verification"]["issues"])
-
-
-@pytest.mark.parametrize("case,abort_phase,expected_state,expected_issue", [
-    ("other_model_before_export_deadline", "export", "unverified", "local events model mismatch"),
-    ("wrong_provider_before_export_deadline", "export", "unverified", "local events model mismatch"),
-    ("prohibited_tool_before_export_deadline", "export", "unverified", "prohibited tool in events: web_search"),
-    ("other_model_mid_verify_deadline", "verify", "unverified", "local events model mismatch"),
-    ("clean_with_truncated_tail_before_export_deadline", "export", "timeout", None),
-])
-def test_local_deadline_runs_bounded_events_integrity_scan(
-    tmp_path, environment, monkeypatch, mocked_bwrap_probe, case, abort_phase, expected_state, expected_issue
-):
-    # Audit-2 item 2: when the run deadline aborts export or verification, a bounded integrity-only
-    # pass over events.jsonl already on disk still catches model/provider mismatches and prohibited
-    # tools and records unverified (never hiding them behind timeout).
-    env, brief = environment
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    caller = tmp_path / "caller"
-    caller.mkdir()
-    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-
-    model = "test-local"
-    good_msg = {
-        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "toolUse",
-        "content": [{"type": "text", "text": "checking"}],
-    }
-    if case == "other_model_before_export_deadline":
-        events_lines = [
-            json.dumps({"type": "session", "id": "s1"}),
-            json.dumps({"type": "message_end", "message": dict(good_msg, model="cloud-other-model")}),
-        ]
-    elif case == "wrong_provider_before_export_deadline":
-        events_lines = [
-            json.dumps({"type": "session", "id": "s1"}),
-            json.dumps({"type": "message_end", "message": dict(good_msg, provider="openai")}),
-        ]
-    elif case == "prohibited_tool_before_export_deadline":
-        events_lines = [
-            json.dumps({"type": "session", "id": "s1"}),
-            json.dumps({"type": "tool_execution_start", "toolName": "web_search"}),
-        ]
-    elif case == "other_model_mid_verify_deadline":
-        # 100 clean lines first, then a mismatched assistant event after the deadline triggers mid-scan.
-        events_lines = [json.dumps({"type": "session", "id": "s1"})]
-        events_lines.extend(json.dumps({"type": "message_update", "delta": {"text": f"step {i}"}}) for i in range(100))
-        events_lines.append(json.dumps({"type": "message_end", "message": dict(good_msg, model="other-late-model")}))
-    else:  # clean_with_truncated_tail_before_export_deadline
-        events_lines = [
-            json.dumps({"type": "session", "id": "s1"}),
-            json.dumps({"type": "message_end", "message": good_msg}),
-            '{"type": "message_update", "truncated": ',  # partial line from kill on deadline
-        ]
-    events_text = "\n".join(events_lines) + "\n"
-
-    clock = [3000.0]
-    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
-
-    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
-        meta["sandbox_argv"] = list(command)
-        run_path = Path(str(run))
-        (run_path / "events.jsonl").write_text(events_text)
-        (run_path / "stderr.log").write_text("")
-        _tar(run_path / "child-export.tar", [
-            ("sessions/2026_s1.jsonl", "file", b""),
-            (".export-complete", "fifo", b""),
-        ])
-        if abort_phase == "export":
-            # Deadline expires right as execute finishes, aborting extract_child_export.
-            clock[0] += 50.0
-            return -15, "timeout"
-        return 0, None
-
-    if abort_phase == "verify":
-        real_jsonl = runner.jsonl
-
-        def expire_mid_events(path, issues, **kw):
-            for idx, rec in enumerate(real_jsonl(path, issues, **kw), 1):
-                if str(path).endswith("events.jsonl") and idx == 30:
-                    clock[0] += 50.0  # expire before line 102 is reached by verify_local
-                yield rec
-
-        monkeypatch.setattr(runner, "jsonl", expire_mid_events)
-
-    monkeypatch.setattr(runner, "execute", _exec)
-    runs_dir = tmp_path / f"runs-{case}"
-    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
-    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
-    assert code == 1
-    meta = json.loads(next(runs_dir.glob("*/meta.json")).read_text())
-    assert meta["state"] == expected_state, (case, meta)
-    if expected_issue is not None:
-        assert expected_issue in meta["verification"]["issues"], (case, meta)
-    else:
-        assert not any("model mismatch" in i or "prohibited tool" in i for i in meta["verification"]["issues"])
-
-
-def test_scan_local_events_integrity_respects_record_and_byte_caps(tmp_path):
-    # Direct unit test of scan_local_events_integrity bounds: stopping at a cap before EOF
-    # fails closed with an issue (never silently clean); reaching EOF at or before the cap is clean.
-    run = tmp_path / "run"
-    run.mkdir()
-    meta = {"lane": "ask", "model": "test-local"}
-    filler = json.dumps({"type": "message_update", "delta": {"text": "x" * 20}}) + "\n"
-    bad = json.dumps({
-        "type": "message_end",
-        "message": {"role": "assistant", "provider": "vllm", "model": "other-model", "content": []},
-    }) + "\n"
-    (run / "events.jsonl").write_text(filler * 10 + bad)
-    # Record cap before line 11 fails closed; cap >= 11 catches the mismatch.
-    rec_capped = runner.scan_local_events_integrity(run, meta, max_records=5)
-    assert any("could not be fully checked" in i and "record cap" in i for i in rec_capped), rec_capped
-    rec_exact_before_bad = runner.scan_local_events_integrity(run, meta, max_records=10)
-    assert any("could not be fully checked" in i and "record cap" in i for i in rec_exact_before_bad), rec_exact_before_bad
-    assert runner.scan_local_events_integrity(run, meta, max_records=20) == ["local events model mismatch"]
-    # Byte cap before the bad line fails closed; larger byte cap catches the mismatch.
-    byte_capped = runner.scan_local_events_integrity(run, meta, max_bytes=len(filler) * 5)
-    assert any("could not be fully checked" in i and "byte cap" in i for i in byte_capped), byte_capped
-    byte_mid_line = runner.scan_local_events_integrity(run, meta, max_bytes=len(filler) * 5 + 3)
-    assert any("could not be fully checked" in i and "byte cap" in i for i in byte_mid_line), byte_mid_line
-    assert runner.scan_local_events_integrity(run, meta, max_bytes=len(filler) * 20 + len(bad)) == [
-        "local events model mismatch"
-    ]
-    # Clean file that reaches EOF exactly at the record or byte cap has no cap issue.
-    clean_run = tmp_path / "clean-run"
-    clean_run.mkdir()
-    (clean_run / "events.jsonl").write_text(filler * 5)
-    assert runner.scan_local_events_integrity(clean_run, meta, max_records=5) == []
-    assert runner.scan_local_events_integrity(clean_run, meta, max_bytes=len(filler) * 5) == []
 
 
 def test_local_rootfs_builder_refuses_short_or_malformed_digests(tmp_path, monkeypatch):
@@ -8963,94 +8860,6 @@ def test_local_rootfs_builder_group_cancel_stops_long_step_and_releases_lock(tmp
 
 
 # --- Release-audit round-3 repair tests ---
-
-def test_local_deadline_fallback_cap_fails_closed_on_100k_events(
-    tmp_path, environment, monkeypatch, mocked_bwrap_probe
-):
-    # Audit-3 item 1: 100,000 valid records followed by an assistant event with an unexpected
-    # model, deadline expired before export -> unverified both when the cap stops early (fail
-    # closed with an issue saying captured events could not be fully checked, never timeout)
-    # and when the cap is large enough to reach the event.
-    env, brief = environment
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    caller = tmp_path / "caller"
-    caller.mkdir()
-    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-
-    valid_prefix = '{"type":"session","id":"s100k"}\n' + ('{"type":"message_update"}\n' * 99_999)
-    bad_tail = json.dumps({
-        "type": "message_end",
-        "message": {
-            "role": "assistant", "provider": "vllm", "model": "unexpected-cloud-model",
-            "stopReason": "stop", "content": [{"type": "text", "text": "oops"}],
-        },
-    }) + "\n"
-    events_100k_plus_bad = valid_prefix + bad_tail
-
-    def run_case(name, events_text, *, max_records=None, max_bytes=None):
-        if max_records is not None:
-            monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_RECORDS", max_records)
-        else:
-            monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_RECORDS", 100_000)
-        if max_bytes is not None:
-            monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_BYTES", max_bytes)
-        else:
-            monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_BYTES", 64 * 1024 * 1024)
-
-        clock = [4000.0]
-        monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
-
-        def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
-            meta["sandbox_argv"] = list(command)
-            run_path = Path(str(run))
-            (run_path / "events.jsonl").write_text(events_text)
-            (run_path / "stderr.log").write_text("")
-            _tar(run_path / "child-export.tar", [
-                ("sessions/2026_s100k.jsonl", "file", b""),
-                (".export-complete", "fifo", b""),
-            ])
-            # Deadline expires before extract_child_export runs.
-            clock[0] += 50.0
-            return -15, "timeout"
-
-        monkeypatch.setattr(runner, "execute", _exec)
-        runs_dir = tmp_path / f"runs-100k-{name}"
-        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
-        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
-        assert code == 1
-        return json.loads(next(runs_dir.glob("*/meta.json")).read_text())
-
-    # 1a. Default record cap (100,000) stops before the 100,001st event -> fails closed as unverified.
-    meta_rec_cap = run_case("record-cap", events_100k_plus_bad, max_records=100_000)
-    assert meta_rec_cap["state"] == "unverified", meta_rec_cap
-    assert any(
-        "could not be fully checked" in issue and "record cap" in issue
-        for issue in meta_rec_cap["verification"]["issues"]
-    ), meta_rec_cap["verification"]["issues"]
-
-    # 1b. Byte cap low enough to hit before EOF -> fails closed as unverified.
-    meta_byte_cap = run_case("byte-cap", events_100k_plus_bad, max_bytes=4096)
-    assert meta_byte_cap["state"] == "unverified", meta_byte_cap
-    assert any(
-        "could not be fully checked" in issue and "byte cap" in issue
-        for issue in meta_byte_cap["verification"]["issues"]
-    ), meta_byte_cap["verification"]["issues"]
-
-    # 1c. Cap large enough to scan past all 100,000 valid records finds the unexpected model -> unverified.
-    meta_found = run_case("found-event", events_100k_plus_bad, max_records=100_010)
-    assert meta_found["state"] == "unverified", meta_found
-    assert "local events model mismatch" in meta_found["verification"]["issues"], meta_found["verification"]["issues"]
-    assert not any("could not be fully checked" in issue for issue in meta_found["verification"]["issues"])
-
-    # 1d. Exactly 100,000 valid records with EOF right at the cap -> fully checked -> timeout.
-    meta_exact_clean = run_case("exact-100k-clean", valid_prefix, max_records=100_000)
-    assert meta_exact_clean["state"] == "timeout", meta_exact_clean
-    assert not any("could not be fully checked" in issue for issue in meta_exact_clean["verification"]["issues"])
-
 
 def test_local_rootfs_builder_iidfile_ignores_lingering_child(tmp_path):
     # Audit-3 item 2: builder captures image digest via `docker build --iidfile <tmpfile>`
@@ -9322,26 +9131,28 @@ def test_local_decision_time_and_final_deadline_check_ordering(
     assert trace_ok[term_idx - 1] == "monotonic", trace_ok[snap2_idx:term_idx + 1]
     assert not any(ev.startswith("profile_snapshot") or ev == "sha256" for ev in trace_ok[term_idx - 1:term_idx])
 
-    # 3b. Decision after the deadline records timeout with decided_at > deadline_at and removes result.json.
+    # 3b. Decision after the deadline records unverified with decided_at > deadline_at and removes result.json.
     code_late, meta_late, run_late, _ = run_scenario("after-deadline", advance_after_second_snapshot=12.0)
-    assert code_late == 1 and meta_late["state"] == "timeout", meta_late
+    assert code_late == 1 and meta_late["state"] == "unverified", meta_late
+    assert meta_late["error"] == "run deadline exceeded; consistency not checked"
     decided_late = dt.datetime.fromisoformat(meta_late["decided_at"])
     deadline_late = dt.datetime.fromisoformat(meta_late["deadline_at"])
     assert decided_late.tzinfo == dt.timezone.utc and deadline_late.tzinfo == dt.timezone.utc
     assert decided_late > deadline_late
     assert not (run_late / "result.json").exists()
 
-    # 3c. Decision exactly at the deadline (3s + 7s == 10s) records timeout with decided_at == deadline_at.
+    # 3c. Decision exactly at the deadline (3s + 7s == 10s) records unverified with decided_at == deadline_at.
     code_exact, meta_exact, run_exact, _ = run_scenario("exact-deadline", advance_after_second_snapshot=7.0)
-    assert code_exact == 1 and meta_exact["state"] == "timeout", meta_exact
+    assert code_exact == 1 and meta_exact["state"] == "unverified", meta_exact
+    assert meta_exact["error"] == "run deadline exceeded; consistency not checked"
     assert meta_exact["decided_at"] == meta_exact["deadline_at"]
     assert not (run_exact / "result.json").exists()
 
 
-# --- Release-audit round-4 repair tests ---
+# --- Release-audit round-4 / round-5 repair tests ---
 
 def test_decide_receipt_state_table():
-    # Audit-4 contract: exhaustive table over candidate x timing x integrity_issue x cancelled.
+    # Exhaustive decision table for both Local (item A) and Cloud (item B).
     import datetime as dt
 
     start_mono = 1000.0
@@ -9358,42 +9169,55 @@ def test_decide_receipt_state_table():
         ("late", deadline + 3.25),
     )
 
-    for candidate in candidates:
-        for timing_name, now_mono in timings:
-            for integrity_issue in (False, True):
-                for cancelled in (False, True):
-                    state, decided_at, late = runner.decide_receipt_state(
-                        candidate,
-                        integrity_issue=integrity_issue,
-                        cancelled=cancelled,
-                        start_mono=start_mono,
-                        start_utc=start_utc,
-                        deadline=deadline,
-                        deadline_utc=deadline_utc,
-                        now_mono=now_mono,
-                    )
-                    if cancelled or candidate == "cancelled":
-                        expected = "cancelled"
-                    elif integrity_issue:
-                        expected = "unverified"
-                    elif timing_name in {"exact", "late"}:
-                        expected = "timeout"
-                    else:
-                        expected = candidate or "failed"
-                    assert state == expected, (candidate, timing_name, integrity_issue, cancelled, state)
-                    if timing_name == "on_time":
-                        assert late is False
-                        assert decided_at <= deadline_iso
-                    elif timing_name == "exact":
-                        assert late is True
-                        assert decided_at == deadline_iso
-                    else:
-                        assert late is True
-                        assert decided_at > deadline_iso
+    for local in (False, True):
+        for candidate in candidates:
+            for timing_name, now_mono in timings:
+                for has_issue in (False, True):
+                    for omp_timeout in (False, True):
+                        for cancelled in (False, True):
+                            state, decided_at, late = runner.decide_receipt_state(
+                                candidate,
+                                local=local,
+                                has_issue=has_issue,
+                                omp_timeout=omp_timeout,
+                                cancelled=cancelled,
+                                start_mono=start_mono,
+                                start_utc=start_utc,
+                                deadline=deadline,
+                                deadline_utc=deadline_utc,
+                                now_mono=now_mono,
+                            )
+                            base = candidate or "failed"
+                            if cancelled or base == "cancelled":
+                                expected = "cancelled"
+                            elif local:
+                                if timing_name in {"exact", "late"} or has_issue:
+                                    expected = "unverified"
+                                elif omp_timeout:
+                                    expected = "timeout"
+                                else:
+                                    expected = base
+                            else:
+                                if timing_name in {"exact", "late"} and base in {"ok", "blockers"}:
+                                    expected = "timeout"
+                                else:
+                                    expected = base
+                            assert state == expected, (
+                                local, candidate, timing_name, has_issue, omp_timeout, cancelled, state
+                            )
+                            if timing_name == "on_time":
+                                assert late is False
+                                assert decided_at <= deadline_iso
+                            elif timing_name == "exact":
+                                assert late is True
+                                assert decided_at == deadline_iso
+                            else:
+                                assert late is True
+                                assert decided_at > deadline_iso
 
     # Sub-microsecond on-time decision clamps decided_at <= deadline_at without mislabeling as late.
     state, decided_at, late = runner.decide_receipt_state(
-        "ok", integrity_issue=False, cancelled=False,
+        "ok", local=True, has_issue=False, omp_timeout=False, cancelled=False,
         start_mono=start_mono, start_utc=start_utc,
         deadline=deadline, deadline_utc=deadline_utc,
         now_mono=deadline - 1e-9,
@@ -9402,11 +9226,11 @@ def test_decide_receipt_state_table():
 
 
 @pytest.mark.parametrize("lane", ["ask", "local"])
-def test_late_setup_failure_becomes_timeout_with_decided_after_deadline(
+def test_late_setup_failure_becomes_unverified_with_decided_after_deadline(
     tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, lane
 ):
-    # Audit-4 item 3: a setup failure after the run deadline (e.g. 2s wait on a 1s deadline)
-    # must become timeout with decided_at > deadline_at, not failed.
+    # A Local setup failure after the run deadline becomes unverified (fail closed) with
+    # decided_at > deadline_at; an on-time setup failure stays failed.
     import datetime as dt
 
     env, brief = environment
@@ -9438,9 +9262,10 @@ def test_late_setup_failure_becomes_timeout_with_decided_after_deadline(
         meta_path = next(runs_dir.glob("*/meta.json"))
         return code, json.loads(meta_path.read_text()), meta_path.parent
 
-    # Late setup failure (2s wait on 1s deadline) -> timeout with decided_at > deadline_at.
+    # Late setup failure (2s wait on 1s deadline) -> unverified with decided_at > deadline_at.
     code_late, meta_late, run_late = run_case("late", 2.0)
-    assert code_late == 1 and meta_late["state"] == "timeout", meta_late
+    assert code_late == 1 and meta_late["state"] == "unverified", meta_late
+    assert meta_late["error"] == "run deadline exceeded; consistency not checked"
     assert dt.datetime.fromisoformat(meta_late["decided_at"]) > dt.datetime.fromisoformat(meta_late["deadline_at"])
     assert meta_late["ended_at"] == meta_late["decided_at"]
     assert not (run_late / "result.json").exists()
@@ -9451,119 +9276,15 @@ def test_late_setup_failure_becomes_timeout_with_decided_after_deadline(
     assert dt.datetime.fromisoformat(meta_fast["decided_at"]) <= dt.datetime.fromisoformat(meta_fast["deadline_at"])
 
 
-def test_local_deadline_fallback_scans_exported_transcript_for_effort_mismatch_and_caps(
-    tmp_path, environment, monkeypatch, mocked_bwrap_probe
-):
-    # Audit-4 item 2: when the transcript was already exported before deadline expiry,
-    # the fallback integrity pass checks it too (model/effort/tools/caps, cancel-aware).
-    env, brief = environment
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    caller = tmp_path / "caller"
-    caller.mkdir()
-    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-
-    model = "test-local"
-    good_msg = {
-        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "aborted",
-        "content": [{"type": "text", "text": "partial"}],
-    }
-    clean_events = "\n".join([
-        json.dumps({"type": "session", "id": "s-tr"}),
-        json.dumps({"type": "message_end", "message": good_msg}),
-    ]) + "\n"
-
-    def run_transcript_case(tag, transcript_lines, *, max_records=None, max_bytes=None):
-        monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_RECORDS", max_records or 100_000)
-        monkeypatch.setattr(runner, "LOCAL_INTEGRITY_SCAN_MAX_BYTES", max_bytes or (64 * 1024 * 1024))
-        clock = [8000.0]
-        monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
-
-        transcript_bytes = ("\n".join(transcript_lines) + "\n").encode()
-
-        def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
-            meta["sandbox_argv"] = list(command)
-            run_path = Path(str(run))
-            (run_path / "events.jsonl").write_text(clean_events)
-            (run_path / "stderr.log").write_text("")
-            _tar(run_path / "child-export.tar", [
-                ("sessions/2026_s-tr.jsonl", "file", transcript_bytes),
-                (".export-complete", "fifo", b""),
-            ])
-            return 0, None
-
-        real_extract = runner.extract_child_export
-
-        def extract_then_expire(*args, **kwargs):
-            issue = real_extract(*args, **kwargs)
-            # Expire the deadline right after export so verify_local aborts before scanning the transcript.
-            clock[0] += 50.0
-            return issue
-
-        monkeypatch.setattr(runner, "execute", _exec)
-        monkeypatch.setattr(runner, "extract_child_export", extract_then_expire)
-        runs_dir = tmp_path / f"runs-tr-fallback-{tag}"
-        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
-        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
-        assert code == 1
-        return json.loads(next(runs_dir.glob("*/meta.json")).read_text())
-
-    # 2a. Effort mismatch in exported transcript + deadline expiry -> unverified.
-    meta_effort = run_transcript_case("effort-mismatch", [
-        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
-        json.dumps({"type": "thinking_level_change", "thinkingLevel": "high"}),
-        json.dumps({"type": "message", "message": good_msg}),
-    ])
-    assert meta_effort["state"] == "unverified", meta_effort
-    assert "local transcript effort mismatch" in meta_effort["verification"]["issues"], meta_effort["verification"]
-
-    # 2b. Model fallback/mismatch in exported transcript + deadline expiry -> unverified.
-    meta_model = run_transcript_case("model-mismatch", [
-        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": True}),
-        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
-    ])
-    assert meta_model["state"] == "unverified", meta_model
-    assert "local transcript model mismatch" in meta_model["verification"]["issues"], meta_model["verification"]
-
-    # 2c. Exported transcript hitting record cap before EOF -> fails closed as unverified.
-    many_lines = [json.dumps({"type": "custom", "i": i}) for i in range(12)]
-    meta_capped = run_transcript_case("record-cap", many_lines, max_records=5)
-    assert meta_capped["state"] == "unverified", meta_capped
-    assert any(
-        "captured local transcript could not be fully checked" in issue and "record cap" in issue
-        for issue in meta_capped["verification"]["issues"]
-    ), meta_capped["verification"]
-
-    # 2d. Clean exported transcript within caps + deadline expiry -> timeout.
-    meta_clean = run_transcript_case("clean", [
-        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
-        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
-        json.dumps({"type": "message", "message": good_msg}),
-    ])
-    assert meta_clean["state"] == "timeout", meta_clean
-
-    # 2e. Direct unit check: transcript fallback is cancel-aware.
-    cancel_run = tmp_path / "cancel-tr-run"
-    (cancel_run / "child/sessions").mkdir(parents=True)
-    (cancel_run / "events.jsonl").write_text(clean_events)
-    (cancel_run / "child/sessions/2026_s-tr.jsonl").write_text(
-        json.dumps({"type": "thinking_level_change", "thinkingLevel": "high"}) + "\n"
-    )
-    assert runner.scan_local_events_integrity(
-        cancel_run, {"lane": "ask", "model": model, "effort": "medium"}, cancelled=lambda: True
-    ) == []
-
-
-@pytest.mark.parametrize("trigger", ["final_deadline", "omp_max_time"])
+@pytest.mark.parametrize("trigger,expected_state", [
+    ("final_deadline", "unverified"),
+    ("omp_max_time", "timeout"),
+])
 def test_local_timeout_during_result_publication_clears_result_file_and_return_value(
-    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys, trigger
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys, trigger, expected_state
 ):
-    # Audit-4 item 6: whenever the final decided state is timeout (whether deadline fires during
-    # result publication or OMP --max-time produced a late answer), result.json is removed and
-    # the returned/printed result is None.
+    # Whenever the final decided state is non-ok (late finalization -> unverified, or on-time
+    # OMP --max-time with clean verification -> timeout), result.json is removed and result is None.
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -9622,7 +9343,7 @@ def test_local_timeout_during_result_publication_clears_result_file_and_return_v
     assert code == 1
     out = json.loads(capsys.readouterr().out)
     run_dir = next(runs_dir.glob("*/meta.json")).parent
-    assert out["meta"]["state"] == "timeout", out
+    assert out["meta"]["state"] == expected_state, out
     assert out["result"] is None, out
     assert not (run_dir / "result.json").exists()
 
@@ -9932,6 +9653,444 @@ def test_local_rootfs_builder_stderr_bounded_when_lingering_child_keeps_writing(
             if txt.isdigit():
                 with contextlib.suppress(OSError):
                     os.kill(int(txt), sig_mod.SIGKILL)
+
+
+# --- Release-audit round-5 repair tests ---
+
+def test_cloud_audit_model_mismatch_decided_late_stays_unverified(tmp_path, repo, environment, monkeypatch):
+    # Item B: cloud audit with a model mismatch decided after deadline stays unverified (never timeout).
+    env, packet = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("FAKE_MODE", "wrong-turn")
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
+
+    clock = [9000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    real_audit_receipt = runner.audit_receipt
+
+    def slow_audit_receipt(*args, **kwargs):
+        receipt = real_audit_receipt(*args, **kwargs)
+        assert receipt["accepted"] is False and receipt["verdict"] == "UNVERIFIED"
+        clock[0] += 5000.0  # cross deadline after audit verification recorded model mismatch
+        return receipt
+
+    monkeypatch.setattr(runner, "audit_receipt", slow_audit_receipt)
+    runs_audit = tmp_path / "runs-cloud-audit-late-mismatch"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_audit))
+    assert runner.main(["audit", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo), "--timeout", "10"]) == 1
+    meta_path = next(runs_audit.glob("*/meta.json"))
+    meta = json.loads(meta_path.read_text())
+    assert meta["state"] == "unverified", meta
+    assert meta["verification"]["model_ok"] is False
+    receipt = json.loads((meta_path.parent / "result.json").read_text())
+    assert receipt["accepted"] is False and receipt["verdict"] == "UNVERIFIED"
+
+
+@pytest.mark.parametrize("candidate_mode", ["ok", "failed", "timeout"])
+def test_late_local_ok_failed_timeout_becomes_unverified_and_clears_answer(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys, candidate_mode
+):
+    # Item A: late Local ok/failed/timeout all decide unverified with the standard error and clear result.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    model = "test-local"
+    payload = {"paths": ["a.py"], "checks_run": [], "summary": "should be cleared", "blockers": []}
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-late"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    clock = [5000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-late.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        if candidate_mode == "ok":
+            return 0, None
+        if candidate_mode == "failed":
+            clock[0] += 50.0
+            return 2, None
+        clock[0] += 50.0
+        return -15, "timeout"
+
+    snaps = [0]
+    def snap():
+        snaps[0] += 1
+        if candidate_mode == "ok" and snaps[0] == 2:
+            clock[0] += 50.0
+        return {"local_profile_inputs": {"config.yml": "clean"}}
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    monkeypatch.setattr(runner, "profile_snapshot", snap)
+    runs_dir = tmp_path / f"runs-late-{candidate_mode}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--timeout", "10", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    assert out["meta"]["state"] == "unverified", out
+    assert out["meta"]["error"] == "run deadline exceeded; consistency not checked"
+    assert out["result"] is None
+    assert not (run_dir / "result.json").exists()
+
+
+@pytest.mark.parametrize("exit_code", [0, runner.LOCAL_OMP_TIMEOUT_EXIT])
+def test_local_ontime_entry_budget_overrun_is_unverified(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys, exit_code
+):
+    # Item A.3: on-time output entry-budget overrun is a verification issue -> unverified (even on OMP --max-time).
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    monkeypatch.setattr(runner, "LOCAL_CHILD_BUDGET_ENTRIES", 5)
+
+    model = "test-local"
+    payload = {"paths": [], "checks_run": [], "summary": "over budget", "blockers": []}
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-bud"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        members = [("sessions/2026_s-bud.jsonl", "file", transcript_bytes)]
+        members.extend((f"extra/f{i}.txt", "file", b"x") for i in range(10))
+        members.append((".export-complete", "fifo", b""))
+        _tar(run_path / "child-export.tar", members)
+        return exit_code, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-entry-budget-{exit_code}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--timeout", "30", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    assert out["meta"]["state"] == "unverified", out
+    assert "Local output exceeded its entry budget" in out["meta"]["verification"]["issues"]
+    assert out["result"] is None
+    assert not (run_dir / "result.json").exists()
+
+
+@pytest.mark.parametrize("case", [
+    "array_toolname_events",
+    "array_toolname_transcript",
+    "overdeep_record_events",
+    "overdeep_record_transcript",
+    "events_effort_mismatch",
+])
+def test_verify_local_and_events_fail_closed_on_bad_types_and_deep_records(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys, case
+):
+    # Item C: wrong JSON types (array toolName), over-deep records (RecursionError), and
+    # events thinking_level_change effort mismatch all record issues and write an unverified receipt.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    model = "test-local"
+    payload = {"paths": [], "checks_run": [], "summary": "ok", "blockers": []}
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    deep_line = '{"a":' * 25_000 + '1' + '}' * 25_000
+    events_lines = [json.dumps({"type": "session", "id": "s-c"})]
+    transcript_lines = [
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+    ]
+    if case == "array_toolname_events":
+        events_lines.append(json.dumps({"type": "tool_execution_start", "toolName": ["bash"]}))
+    elif case == "array_toolname_transcript":
+        bad_msg = dict(final_msg, content=[{"type": "toolCall", "name": ["bash"]}])
+        transcript_lines.append(json.dumps({"type": "message", "message": bad_msg}))
+        transcript_lines.append(json.dumps({"type": "message", "message": {"role": "toolResult", "toolName": ["bash"], "content": []}}))
+    elif case == "overdeep_record_events":
+        events_lines.append(deep_line)
+    elif case == "overdeep_record_transcript":
+        transcript_lines.append(deep_line)
+    elif case == "events_effort_mismatch":
+        events_lines.append(json.dumps({"type": "thinking_level_change", "thinkingLevel": "high"}))
+    events_lines.append(json.dumps({"type": "message_end", "message": final_msg}))
+    transcript_lines.append(json.dumps({"type": "message", "message": final_msg}))
+
+    events_text = "\n".join(events_lines) + "\n"
+    transcript_bytes = ("\n".join(transcript_lines) + "\n").encode()
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-c.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-c-{case}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--timeout", "30", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta_on_disk = json.loads((run_dir / "meta.json").read_text())
+    assert meta_on_disk["state"] == "unverified", (case, meta_on_disk)
+    assert out["meta"]["state"] == "unverified" and out["result"] is None
+    assert not (run_dir / "result.json").exists()
+    issues = meta_on_disk["verification"]["issues"]
+    assert issues, (case, meta_on_disk)
+    if case == "events_effort_mismatch":
+        assert "local events effort mismatch" in issues
+        assert meta_on_disk["verification"]["effort_ok"] is False
+    elif "overdeep" in case:
+        assert any("invalid JSONL" in i for i in issues), issues
+    else:
+        assert any("prohibited tool" in i for i in issues), issues
+
+
+def test_local_director_files_bounded_reader_relative_links_and_caps(
+    tmp_path, repo, environment, monkeypatch
+):
+    # Item D: one bounded reader for Local brief (1 MiB) and schema (256 KiB).
+    # Relative ../x.md with no links works; symlink components and oversize files are refused.
+    work = tmp_path / "work"
+    sub = work / "sub"
+    sub.mkdir(parents=True)
+    brief_file = work / "x.md"
+    brief_file.write_text("relative brief ok\n")
+    schema_file = work / "s.json"
+    schema_file.write_text('{"type": "object"}')
+
+    monkeypatch.chdir(sub)
+    assert runner.read_local_file("Local brief", "../x.md", max_bytes=runner.LOCAL_BRIEF_MAX_BYTES) == b"relative brief ok\n"
+    assert runner.read_local_file("Local schema", "../s.json", max_bytes=runner.LOCAL_SCHEMA_MAX_BYTES) == b'{"type": "object"}'
+
+    # Exact cap succeeds; cap + 1 byte is refused.
+    exact_brief = work / "exact-brief.md"
+    exact_brief.write_bytes(b"a" * runner.LOCAL_BRIEF_MAX_BYTES)
+    assert len(runner.read_local_file("Local brief", exact_brief, max_bytes=runner.LOCAL_BRIEF_MAX_BYTES)) == runner.LOCAL_BRIEF_MAX_BYTES
+    over_brief = work / "over-brief.md"
+    over_brief.write_bytes(b"a" * (runner.LOCAL_BRIEF_MAX_BYTES + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        runner.read_local_file("Local brief", over_brief, max_bytes=runner.LOCAL_BRIEF_MAX_BYTES)
+
+    over_schema = work / "over-schema.json"
+    over_schema.write_bytes(b" " * (runner.LOCAL_SCHEMA_MAX_BYTES + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        runner.read_local_file("Local schema", over_schema, max_bytes=runner.LOCAL_SCHEMA_MAX_BYTES)
+
+    # Link component (including link/.. and final symlink) refused for brief and schema.
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "secret.json").write_text('{"type": "object"}')
+    link_dir = sub / "linkdir"
+    link_dir.symlink_to(other)
+    link_schema = work / "schema-link.json"
+    link_schema.symlink_to(other / "secret.json")
+
+    with pytest.raises(ValueError, match="symlink"):
+        runner.read_local_file("Local brief", "linkdir/../x.md", max_bytes=runner.LOCAL_BRIEF_MAX_BYTES)
+    with pytest.raises(ValueError, match="symlink"):
+        runner.read_local_file("Local schema", link_schema, max_bytes=runner.LOCAL_SCHEMA_MAX_BYTES)
+    with pytest.raises(ValueError, match="symlink"):
+        runner.read_local_file("Local schema", link_dir / "secret.json", max_bytes=runner.LOCAL_SCHEMA_MAX_BYTES)
+
+    # CLI check: Local ask refuses symlinked schema and oversize brief without creating a run dir.
+    env, _ = environment
+    runs_dir = tmp_path / "runs-local-d"
+    local_env = dict(env, AGENT_RUN_HOME=str(runs_dir))
+    for extra_args, want in (
+        (["--brief", str(brief_file), "--schema", str(link_schema)], "symlink"),
+        (["--brief", str(over_brief)], "exceeds"),
+        (["--brief", str(brief_file), "--schema", str(over_schema)], "exceeds"),
+    ):
+        p = subprocess.run(
+            [sys.executable, str(RUN), "ask", "--model", "local", "--repo", str(repo), *extra_args],
+            env=local_env, capture_output=True, text=True, timeout=15,
+        )
+        assert p.returncode != 0 and want in p.stderr.lower(), (extra_args, p.stderr)
+    if runs_dir.exists():
+        assert not list(runs_dir.glob("*/meta.json"))
+
+
+def test_local_shell_inputs_refuse_links_with_resolved_path(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe
+):
+    # Item E: Local shell consult refuses consult repo or --add-dir with any link component
+    # and tells the director to pass the resolved path; no aliased-input --symlink branch remains.
+    env, brief = environment
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    real_repo = tmp_path / "real" / "repo"
+    real_extra = tmp_path / "real" / "extra"
+    real_repo.mkdir(parents=True)
+    real_extra.mkdir(parents=True)
+    link_parent = tmp_path / "linked"
+    link_parent.symlink_to(tmp_path / "real")
+    run = tmp_path / "run"
+    run.mkdir()
+
+    # Direct local_shell_sandbox refusal for linked consult repo and linked extra dir.
+    with pytest.raises(ValueError, match=rf"pass {re.escape(str(real_repo))}"):
+        runner.local_shell_sandbox(run, link_parent / "repo")
+    with pytest.raises(ValueError, match=rf"pass {re.escape(str(real_extra))}"):
+        runner.local_shell_sandbox(run, real_repo, [link_parent / "extra"])
+
+    # CLI refusal for both --repo and --add-dir via a symlink.
+    runs_dir = tmp_path / "runs-local-e"
+    local_env = dict(env, AGENT_RUN_HOME=str(runs_dir), HOME=str(home))
+    for args, resolved in (
+        (["--repo", str(link_parent / "repo")], real_repo),
+        (["--repo", str(real_repo), "--add-dir", str(link_parent / "extra")], real_extra),
+    ):
+        p = subprocess.run(
+            [sys.executable, str(RUN), "ask", "--model", "local", "--brief", str(brief), *args],
+            env=local_env, capture_output=True, text=True, timeout=15,
+        )
+        assert p.returncode != 0 and f"pass {resolved}" in p.stderr, (args, p.stderr)
+    assert not runs_dir.exists() or not list(runs_dir.glob("*/meta.json"))
+
+
+def test_local_rootfs_builder_stderr_replay_bounded_when_caller_stops_reading(tmp_path):
+    # Item F: replaying capped step stderr is bounded in time, so a caller that never drains
+    # stderr cannot stall the builder or hold .publish.lock.
+    import fcntl
+
+    script = BIN / "executable_agent-run-local-rootfs"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    xdg_data = tmp_path / "xdg"
+    work_tmp = tmp_path / "tmp"
+    work_tmp.mkdir()
+    store = xdg_data / "agent-run/local-rootfs"
+    tar_src = tmp_path / "export.tar"
+    _make_rootfs_tar(tar_src)
+    digest = "sha256:aa112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+    # docker create runs under .publish.lock and writes 200 KiB (>64 KiB pipe buffer) to stderr before failing.
+    (fake_bin / "docker").write_text(
+        "#!/bin/sh\n"
+        "cmd=$1; shift\n"
+        "case \"$cmd\" in\n"
+        "  build)\n"
+        "    iidfile=''\n"
+        "    while [ \"$#\" -gt 0 ]; do\n"
+        "      case \"$1\" in\n"
+        "        --iidfile) iidfile=$2; shift 2 ;;\n"
+        "        --iidfile=*) iidfile=${1#--iidfile=}; shift ;;\n"
+        "        *) shift ;;\n"
+        "      esac\n"
+        "    done\n"
+        "    [ -n \"$iidfile\" ] && printf '%s\\n' \"$FAKE_IMAGE_ID\" > \"$iidfile\"\n"
+        "    ;;\n"
+        "  create)\n"
+        "    dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'E' >&2\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  export) cat \"$FAKE_EXPORT_TAR\" ;;\n"
+        "  rm) exit 0 ;;\n"
+        "esac\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    (fake_bin / "bwrap").write_text("#!/bin/sh\nexit 0\n")
+    (fake_bin / "bwrap").chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "XDG_DATA_HOME": str(xdg_data),
+        "TMPDIR": str(work_tmp),
+        "FAKE_EXPORT_TAR": str(tar_src),
+        "FAKE_IMAGE_ID": digest,
+        "AGENT_RUN_ROOTFS_STDERR_MAX": "262144",
+        "AGENT_RUN_ROOTFS_STDERR_TIMEOUT": "0.5",
+        "AGENT_RUN_ROOTFS_CMD_TIMEOUT": "5",
+    }
+    proc = subprocess.Popen(
+        ["sh", str(script)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        # Deliberately never read proc.stderr so the 64 KiB OS pipe fills and blocks cat.
+        started = time.monotonic()
+        rc = proc.wait(timeout=6.0)
+        elapsed = time.monotonic() - started
+        assert rc != 0
+        assert elapsed < 4.0, f"stderr replay stalled builder for {elapsed:.2f}s"
+        assert not list(work_tmp.iterdir())
+        lock_file = store / ".publish.lock"
+        assert lock_file.exists()
+        with open(lock_file, "r+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
 
 
 

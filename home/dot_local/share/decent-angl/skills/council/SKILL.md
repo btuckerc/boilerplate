@@ -45,9 +45,10 @@ If the user did not say "council", stop: your own consult is one
 - Exit 75 (no slot within `--wait`): relaunch the seat once; a second 75 makes
   it unavailable. An unavailable seat, exit 77 (quota, with its reset time from
   `agent-quota --json`), a timeout or a failed receipt is reported and never
-  substituted, and the council is incomplete. Local is the exception: its 75 or
-  timeout is a reported skip that does not make a mixed council incomplete (a
-  Local-only council with no review is incomplete).
+  substituted, and the council is incomplete. Local is the exception: exit 75 or
+  any non-ok receipt (timeout, unverified, failed) is a reported skip that does
+  not make a mixed council incomplete (a Local-only council with no review is
+  incomplete).
 
 ## Packet
 

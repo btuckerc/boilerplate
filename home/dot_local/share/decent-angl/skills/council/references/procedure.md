@@ -44,7 +44,7 @@ round its name plus a number (`--model neon --name <run>-neon2-rN`, counted as
 
 Round 0: `--name <run>-<seat>-design --schema <run-path>/schema-r0.json`, and
 `--repo <run-path>/tree-r0` only when the question reviews existing code.
-Local: `--timeout 900 --wait 0` (its exit 75 or timeout is a skip) and end its
+Local: `--timeout 900 --wait 0` (exit 75 or any non-ok receipt — timeout, unverified, failed — is a skip) and end its
 brief with `Budget: answer within 12 tool calls. Read the diff first and open
 other files only to confirm a specific suspicion; a partial review with
 concrete findings beats no answer.`

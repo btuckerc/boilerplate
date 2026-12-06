@@ -159,8 +159,8 @@ LOCAL_OMP_TIMEOUT_EXIT = 124  # SHELL_LAUNCHER signals OMP ran at least its --ma
 LOCAL_STREAM_BUDGET = 128 * 1024 * 1024
 LOCAL_FILE_LIMIT = 256 * 1024 * 1024
 LOCAL_MAX_JSONL_RECORDS = 500_000  # Local transcripts so far peak near 75,000 records
-LOCAL_INTEGRITY_SCAN_MAX_RECORDS = 100_000
-LOCAL_INTEGRITY_SCAN_MAX_BYTES = 64 * 1024 * 1024
+LOCAL_BRIEF_MAX_BYTES = 1024 * 1024
+LOCAL_SCHEMA_MAX_BYTES = 256 * 1024
 MAX_JSONL_ISSUES = 20
 RELAY_MAX_CONNECTIONS = 4  # concurrent model connections per run; the server batches 4
 RELAY_IDLE_SECONDS = 1200  # a connection silent this long in both directions is closed
@@ -306,7 +306,7 @@ def local_path(label, path, *, allow_private=False):
     return given, resolved
 
 
-def local_input(label, path):
+def local_input(label, path, *, reject_links=False):
     given, resolved = local_path(label, path)
     home = Path.home().resolve()
     if home.is_relative_to(resolved):
@@ -329,6 +329,8 @@ def local_input(label, path):
                          "only ~/.local/state/{" + ",".join(LOCAL_STATE_INPUTS) + "} is allowed there")
     if hidden(given):
         raise ValueError(f"{label} {given} is spelled through a hidden directory under HOME; pass {resolved}")
+    if reject_links and given != resolved:
+        raise ValueError(f"{label} {given} contains a symlink (resolves to {resolved}); pass {resolved}")
     return given, resolved
 
 
@@ -1149,7 +1151,7 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
     home_given, home = local_path("HOME", Path.home())
     _, run = local_path("local run", run)
     home_state = state_home()
-    inputs = dict(local_input("readable path", p) for p in [consult, *readable])
+    inputs = dict(local_input("readable path", p, reject_links=True) for p in [consult, *readable])
     cwd = next(iter(inputs.values()))
 
     rootfs_dirs = []
@@ -1359,23 +1361,6 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
         if cwd not in top_roots:
             command += ["--dir", str(cwd)]
         command += ["--chdir", str(cwd)]
-
-        alias_roots = [
-            *rootfs_mounts, Path("/var/run"), home / ".cache", profile_inside,
-            home / ".omp/natives", run, *top_roots,
-        ]
-        for given, path in inputs.items():
-            if given == path:
-                continue
-            if home_given != home and given.is_relative_to(home_given) and home / given.relative_to(home_given) == path:
-                continue
-            if any(given != other and given.is_relative_to(other) and inputs[other] / given.relative_to(other) == path
-                   for other in inputs):
-                continue
-            if any(given.is_relative_to(other) for other in alias_roots) or any(
-                    given != other and given.is_relative_to(other) for other in inputs):
-                raise ValueError(f"input {given} cannot be aliased inside another input or system directory; pass {path}")
-            command += ["--symlink", str(path), str(given)]
 
         path_dirs = []
         if omp_dst is not None or omp_local_dst is not None:
@@ -2291,13 +2276,14 @@ def jsonl(path, issues, *, root=None, max_records=None, deadline=None, cancelled
                     item = json.loads(line)
                     if not isinstance(item, dict):
                         raise ValueError("not an object")
-                    yield item
-                except (ValueError, UnicodeError):
+                except (ValueError, UnicodeError, RecursionError):
                     bad += 1
                     if bad <= MAX_JSONL_ISSUES:
                         issues.append(f"invalid JSONL: {path}:{n}")
                     elif bad == MAX_JSONL_ISSUES + 1:
                         issues.append(f"invalid JSONL: {path}: further invalid lines not listed")
+                    continue
+                yield item
             _check_local_abort(deadline, cancelled, "Local verification")
     except TimeoutError:
         raise
@@ -2429,7 +2415,9 @@ def verify_messages(path, model, tools, issues, *, local=False, root=None, max_r
     if path and (path.is_file() if isinstance(path, DirPath) else Path(path).is_file()):
         for record in jsonl(path, issues, root=root, max_records=max_records,
                             deadline=deadline, cancelled=cancelled):
-            message = record.get("message", {})
+            message = record.get("message")
+            if not isinstance(message, dict):
+                message = {}
             if ((local and record.get("type") == "message" and message.get("role") == "assistant")
                     or (not local and record.get("type") == "assistant")):
                 if message.get("model") == "<synthetic>":
@@ -2440,14 +2428,22 @@ def verify_messages(path, model, tools, issues, *, local=False, root=None, max_r
                     if not model_mismatch_reported:
                         model_mismatch_reported = True
                         issues.append("assistant transcript model mismatch")
-                for part in message.get("content", []):
-                    if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"}:
-                        if part.get("name") not in tools:
-                            tools_ok = False
-                            name = str(part.get("name"))[:80]
-                            if name not in reported and len(reported) < MAX_JSONL_ISSUES:
-                                reported.add(name)
-                                issues.append("prohibited tool: " + name)
+                content = message.get("content", [])
+                if not isinstance(content, list):
+                    tools_ok = False
+                    issues.append("malformed assistant message content")
+                else:
+                    for part in content:
+                        if isinstance(part, dict):
+                            kind = part.get("type")
+                            if isinstance(kind, str) and kind in {"tool_use", "toolCall"}:
+                                raw_name = part.get("name")
+                                if not isinstance(raw_name, str) or raw_name not in tools:
+                                    tools_ok = False
+                                    name = str(raw_name)[:80]
+                                    if name not in reported and len(reported) < MAX_JSONL_ISSUES:
+                                        reported.add(name)
+                                        issues.append("prohibited tool: " + name)
     if not count:
         issues.append("missing, empty or zero-assistant transcript")
     model_ok = bool(count) and model_ok
@@ -2541,24 +2537,29 @@ def refuse_agy_private(path):
     return resolved
 
 
-def read_local_brief(path):
-    """Read a Local brief only when it is a regular file with no symlink in any path component."""
-    given = Path(str(path)).expanduser().absolute()
-    given = Path("/", *given.parts[1:])  # Linux treats a leading // as /
-    if ".." in given.parts:
-        raise ValueError(f"Local brief {given} contains '..'; pass a canonical regular file path")
-    real = os.path.realpath(str(given))
-    if real != str(given):
+def read_local_file(label, path, *, max_bytes):
+    """Read a director-supplied Local file only when it is a regular file with no symlink components and within cap."""
+    expanded = os.path.expanduser(str(path))
+    given = os.path.abspath(expanded)
+    if given.startswith("//"):
+        given = "/" + given.lstrip("/")
+    real = os.path.realpath(expanded)
+    if real != given or os.path.realpath(given) != given:
         raise ValueError(
-            f"Local brief {given} contains a symlink (resolves to {real}); "
+            f"{label} {given} contains a symlink (resolves to {real}); "
             "pass a regular file with no symlink components"
         )
     try:
         with open_read(given, root="/") as src:
-            return src.read()
+            if os.fstat(src.fileno()).st_size > max_bytes:
+                raise ValueError(f"{label} {given} exceeds {max_bytes} bytes")
+            data = src.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f"{label} {given} exceeds {max_bytes} bytes")
+            return data
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise ValueError(f"Local brief {given} must not be or traverse a symlink") from exc
+            raise ValueError(f"{label} {given} must not be or traverse a symlink") from exc
         raise
 
 
@@ -2708,7 +2709,8 @@ def event_parts(value, depth=0):
 def event_tool_names(value):
     """Tool names anywhere in an OMP event: toolCall/tool_use parts and toolName fields."""
     for part in event_parts(value):
-        if part.get("type") in {"tool_use", "toolCall"}:
+        kind = part.get("type")
+        if isinstance(kind, str) and kind in {"tool_use", "toolCall"}:
             yield part.get("name")
         if "toolName" in part:
             yield part["toolName"]
@@ -2814,352 +2816,185 @@ def omp_offered_tools(omp_cmd):
     return found[0] if len(found) == 1 else None
 
 
-def _check_local_event_integrity(record, model, allowed, flag):
-    """Check one Local events.jsonl record for model/provider mismatch or prohibited tools."""
-    message = record.get("message")
-    if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
-        if message.get("model") != model or message.get("provider") != "vllm":
-            flag("local events model mismatch")
-    for part in event_parts(record):  # assistant messages nested anywhere (agent_end.messages, ...)
-        if part.get("role") == "assistant" and (
-                ("model" in part and (part.get("model") != model or part.get("provider") != "vllm"))
-                or ("provider" in part and part.get("provider") != "vllm")):
-            flag("local events model mismatch")
-    tools_ok = True
-    for name in event_tool_names(record):
-        if name not in allowed:
-            tools_ok = False
-            flag("prohibited tool in events: " + str(name))
-    return tools_ok
-
-
-LOCAL_INTEGRITY_SCAN_MAX_TRANSCRIPT_FILES = 64
-
-
-def _check_local_transcript_integrity(record, model, effort, allowed, flag):
-    """Check one Local transcript record for model/provider/effort mismatch or prohibited tools."""
-    message = record.get("message")
-    if record.get("type") == "message" and isinstance(message, dict) and message.get("role") == "assistant":
-        if message.get("model") != "<synthetic>":
-            if not (message.get("model") == model and message.get("provider") == "vllm"):
-                flag("assistant transcript model mismatch")
-            content = message.get("content")
-            if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") in {"tool_use", "toolCall"}:
-                        if part.get("name") not in allowed:
-                            flag("prohibited tool: " + str(part.get("name"))[:80])
-    for name in event_tool_names(record):
-        if name not in allowed:
-            flag("prohibited tool in transcript: " + str(name))
-    if record.get("type") == "model_change":
-        if not (model is not None and record.get("model") == "vllm/" + model
-                and record.get("resolvedModelIsFallback") is False):
-            flag("local transcript model mismatch")
-    elif record.get("type") == "thinking_level_change":
-        if record.get("thinkingLevel") != effort:
-            flag("local transcript effort mismatch")
-
-
-def _scan_bounded_jsonl(path, *, root=None, cancelled=None, max_records, max_bytes, on_record):
-    """Stream up to max_records / max_bytes from one JSONL file, cancel-aware.
-
-    Returns (records_read, bytes_read, capped_reason, was_cancelled).
-    capped_reason is non-None when a cap stopped the scan before EOF.
-    """
-    capped_reason = None
-    total = 0
-    n = 0
-    reached_eof = False
-    with open_read(path, root=root) as src:
-        while total < max_bytes and n < max_records:
-            if n % 64 == 0 and cancelled is not None and cancelled():
-                return n, total, None, True
-            remaining = max_bytes - total
-            limit = min(MAX_JSONL_LINE + 1, remaining + 1)
-            line = src.readline(limit)
-            if not line:
-                reached_eof = True
-                break
-            n += 1
-            total += len(line)
-            if len(line) >= 65536 and cancelled is not None and cancelled():
-                return n, total, None, True
-            if len(line) > MAX_JSONL_LINE:
-                capped_reason = "line length cap"
-                break
-            if total > max_bytes:
-                capped_reason = "byte cap"
-                break
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line)
-            except (ValueError, UnicodeError, RecursionError):
-                continue
-            if not isinstance(record, dict):
-                continue
-            on_record(record)
-        if not reached_eof and capped_reason is None:
-            if src.read(1):
-                capped_reason = "byte cap" if total >= max_bytes else "record cap"
-    return n, total, capped_reason, False
-
-
-def scan_local_events_integrity(run, meta, *, cancelled=None,
-                                max_records=None,
-                                max_bytes=None):
-    """Bounded integrity-only pass over events.jsonl and any exported transcript on disk.
-
-    Capped by records and bytes, never by an expired run deadline, so a deadline aborting
-    export or verification cannot hide a model/provider/effort mismatch or prohibited tool
-    already captured on disk. If a cap stops either pass before EOF, fail closed.
-    """
-    if max_records is None:
-        max_records = LOCAL_INTEGRITY_SCAN_MAX_RECORDS
-    if max_bytes is None:
-        max_bytes = LOCAL_INTEGRITY_SCAN_MAX_BYTES
-    allowed = set(LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS)
-    model = meta.get("model")
-    effort = meta.get("effort")
-    found = []
-    seen = set()
-
-    def flag(issue):
-        issue = issue[:200]
-        if issue not in seen and len(seen) < MAX_JSONL_ISSUES:
-            seen.add(issue)
-            found.append(issue)
-
-    def add_cap_issue(issue):
-        if issue not in seen:
-            seen.add(issue)
-            found.append(issue)
-
-    # Pass 1: captured events.jsonl.
+def _check_local_event_integrity(record, model, effort, allowed, flag):
+    """Check one Local events.jsonl record for model/provider/effort mismatch or prohibited tools."""
     try:
-        _, _, capped_reason, was_cancelled = _scan_bounded_jsonl(
-            run / "events.jsonl", cancelled=cancelled,
-            max_records=max_records, max_bytes=max_bytes,
-            on_record=lambda rec: _check_local_event_integrity(rec, model, allowed, flag),
-        )
-        if was_cancelled:
-            return []
-        if capped_reason is not None:
-            add_cap_issue(f"captured local events could not be fully checked ({capped_reason} reached)")
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError) as exc:
-        flag(f"captured local events could not be fully checked ({exc})")
-
-    # Pass 2: any transcript already exported under run/child/sessions.
-    if cancelled is not None and cancelled():
-        return []
-    transcript_names = None
-    try:
-        with contextlib.ExitStack() as stack:
-            child_fd = open_fd(run / "child", os.O_RDONLY | os.O_DIRECTORY)
-            stack.callback(os.close, child_fd)
-            sessions_fd = os.open("sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=child_fd)
-            stack.callback(os.close, sessions_fd)
-            transcript_names = sorted(name for name in os.listdir(sessions_fd) if name.endswith(".jsonl"))
-    except FileNotFoundError:
-        transcript_names = []
-    except (OSError, ValueError) as exc:
-        flag(f"captured local transcript could not be fully checked ({exc})")
-        transcript_names = []
-
-    if len(transcript_names) > LOCAL_INTEGRITY_SCAN_MAX_TRANSCRIPT_FILES:
-        add_cap_issue("captured local transcript could not be fully checked (file cap reached)")
-        transcript_names = transcript_names[:LOCAL_INTEGRITY_SCAN_MAX_TRANSCRIPT_FILES]
-
-    rem_records = max_records
-    rem_bytes = max_bytes
-    for name in transcript_names:
-        if cancelled is not None and cancelled():
-            return []
-        try:
-            n, total, capped_reason, was_cancelled = _scan_bounded_jsonl(
-                run / "child/sessions" / name, root=run / "child", cancelled=cancelled,
-                max_records=rem_records, max_bytes=rem_bytes,
-                on_record=lambda rec: _check_local_transcript_integrity(rec, model, effort, allowed, flag),
-            )
-            if was_cancelled:
-                return []
-            rem_records = max(0, rem_records - n)
-            rem_bytes = max(0, rem_bytes - total)
-            if capped_reason is not None:
-                add_cap_issue(f"captured local transcript could not be fully checked ({capped_reason} reached)")
-                break
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError) as exc:
-            flag(f"captured local transcript could not be fully checked ({exc})")
-
-    return found
+        if not isinstance(record, dict):
+            flag("local events record is not an object")
+            return False
+        message = record.get("message")
+        if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
+            if message.get("model") != model or message.get("provider") != "vllm":
+                flag("local events model mismatch")
+        for part in event_parts(record):  # assistant messages and effort changes nested anywhere
+            if part.get("role") == "assistant" and (
+                    ("model" in part and (part.get("model") != model or part.get("provider") != "vllm"))
+                    or ("provider" in part and part.get("provider") != "vllm")):
+                flag("local events model mismatch")
+            if part.get("type") == "thinking_level_change" and part.get("thinkingLevel") != effort:
+                flag("local events effort mismatch")
+        tools_ok = True
+        for name in event_tool_names(record):
+            if not isinstance(name, str) or name not in allowed:
+                tools_ok = False
+                flag("prohibited tool in events: " + str(name))
+        return tools_ok
+    except Exception as exc:
+        flag(f"local events check error: {type(exc).__name__}: {exc}")
+        return False
 
 
 def verify_local(run, meta, *, deadline=None, cancelled=None):
+    _check_local_abort(deadline, cancelled, "Local verification")
     verification = blank_verification()
-    argv = meta.get("sandbox_argv", [])
-    bwrap_flags, omp_cmd = parse_local_sandbox_argv(argv)
-    sandbox_ok = (meta.get("sandbox") == "bwrap" and
-                  meta.get("sandbox_probe_ok") is True and
-                  "--ro-bind" in bwrap_flags and
-                  (not meta.get("local_shell") or
-                   ("--clearenv" in bwrap_flags and "--disable-userns" in bwrap_flags)))
-    verification.update(sandbox_ok=sandbox_ok,
-                        tools_ok=False, sandbox_evidence="runner-bwrap",
-                        attestation_evidence="omp-session-worker-writable")
     meta["verification"] = verification
-    if not verification["sandbox_ok"]:
-        verification["issues"].append("local bwrap sandbox not attested")
     issues = verification["issues"]
-    if meta.get("child_export_issue"):
-        issues.append(meta["child_export_issue"])
-    if meta.get("output_budget_exceeded"):
-        issues.append("Local stdout/stderr exceeded the output budget")
-    sessions = set()
-    transcript = None
-    allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
-    expected_tools = ",".join(allowed)
-    argv_tools = omp_offered_tools(omp_cmd)
-    offered = meta.get("offered_tools")
-    tools_clean = argv_tools == expected_tools and (offered is None or offered == expected_tools)
-    if not tools_clean:
-        issues.append(f"local offered tools {argv_tools!r} (meta {offered!r}), expected {expected_tools!r}")
-    _check_local_abort(deadline, cancelled, "Local verification")
-    seen = set()
-    def flag(issue):
-        issue = issue[:200]
-        if issue not in seen and len(seen) < MAX_JSONL_ISSUES:
-            seen.add(issue)
-            issues.append(issue)
-    # Every assistant message in any event must show the attested model, and every
-    # tool name anywhere in any event (nested updates included) an allowed tool.
-    # Constant state: keep the count, token total and last assistant message, not every message.
-    count = tokens = 0
-    last = {}
-    for record in jsonl(run / "events.jsonl", issues, max_records=LOCAL_MAX_JSONL_RECORDS,
-                        deadline=deadline, cancelled=cancelled):
-        if record.get("type") == "session" and isinstance(record.get("id"), str) and len(sessions) < 2:
-            sessions.add(record["id"])
-        message = record.get("message")
-        if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
-            count += 1
-            usage = message.get("usage")
-            total = usage.get("totalTokens", 0) if isinstance(usage, dict) else 0
-            tokens += total if isinstance(total, int) and not isinstance(total, bool) else 0
-            last = message
-        if not _check_local_event_integrity(record, meta["model"], allowed, flag):
-            tools_clean = False
-    if not count:
-        issues.append("local events have no assistant output")
-    if len(sessions) == 1:
-        session = sessions.pop()
-        if re.fullmatch(r"[A-Za-z0-9-]+", session):
-            meta["child"]["session_id"] = session
-            try:
-                with contextlib.ExitStack() as stack:
-                    child_fd = open_fd(run / "child", os.O_RDONLY | os.O_DIRECTORY)
-                    stack.callback(os.close, child_fd)
-                    sessions_fd = os.open("sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=child_fd)
-                    stack.callback(os.close, sessions_fd)
-                    matches = [run / "child/sessions" / name for name in os.listdir(sessions_fd)
-                               if name.endswith("_" + session + ".jsonl")]
-                if len(matches) == 1:
-                    meta["child"]["transcript_path"] = str(matches[0])
-                    transcript = matches[0]
-            except OSError as exc:
-                issues.append("local sessions unreadable: " + str(exc))
-    if not meta["child"]["transcript_path"]:
-        issues.append("local transcript not found by session id")
-    verification["model_ok"], verification["tools_ok"] = verify_messages(
-        transcript, meta["model"], set(allowed), issues, local=True, root=run / "child",
-        max_records=LOCAL_MAX_JSONL_RECORDS, deadline=deadline, cancelled=cancelled)
-    verification["tools_ok"] &= tools_clean
-    # Streamed: the transcript is sandbox-writable, so never hold it all in host memory.
-    changes = thinking = False
-    changes_ok = thinking_ok = True
-    for record in (jsonl(transcript, issues, root=run / "child", max_records=LOCAL_MAX_JSONL_RECORDS,
-                         deadline=deadline, cancelled=cancelled)
-                   if transcript else ()):
-        for name in event_tool_names(record):
-            if name not in allowed:
-                verification["tools_ok"] = False
-                flag("prohibited tool in transcript: " + str(name))
-        if record.get("type") == "model_change":
-            changes = True
-            if not (record.get("model") == "vllm/" + meta["model"]
-                    and record.get("resolvedModelIsFallback") is False):
-                changes_ok = False
-                flag("local transcript model mismatch")
-        elif record.get("type") == "thinking_level_change":
-            thinking = True
-            if record.get("thinkingLevel") != meta.get("effort"):
-                thinking_ok = False
-                flag("local transcript effort mismatch")
-    verification["model_ok"] &= changes and changes_ok
-    verification["effort_ok"] = thinking and thinking_ok
-    for field in ("model_ok", "effort_ok"):
-        if verification[field] is not True:
-            issues.append(f"local {field}: missing or mismatched transcript attestation")
-    meta["tokens"] = tokens
-    if not count or last.get("stopReason") != "stop":
-        issues.append("local worker did not finish normally")
-    _check_local_abort(deadline, cancelled, "Local verification")
-    final = last
-    text = "\n".join(p.get("text", "") for p in final.get("content", []) if p.get("type") == "text").strip()
-    if len(text.encode()) > 4 * LOCAL_RESULT_BYTES:
-        raise ValueError("Local reply size limit exceeded")
-    text = extract_local_answer(text)
-    # The answer is worker-written: bound its size and nesting before re-serializing it.
-    if len(text.encode()) > LOCAL_RESULT_BYTES:
-        raise ValueError("Local result size limit exceeded")
-    result = strict_json.decode(text)
-    if json_depth(result) > LOCAL_RESULT_DEPTH:
-        raise ValueError("Local result nesting limit exceeded")
-    _check_local_abort(deadline, cancelled, "Local verification")
-    atomic_json(run / "result.json", result)
+    try:
+        argv = meta.get("sandbox_argv", [])
+        bwrap_flags, omp_cmd = parse_local_sandbox_argv(argv)
+        sandbox_ok = (meta.get("sandbox") == "bwrap" and
+                      meta.get("sandbox_probe_ok") is True and
+                      "--ro-bind" in bwrap_flags and
+                      (not meta.get("local_shell") or
+                       ("--clearenv" in bwrap_flags and "--disable-userns" in bwrap_flags)))
+        verification.update(sandbox_ok=sandbox_ok,
+                            tools_ok=False, sandbox_evidence="runner-bwrap",
+                            attestation_evidence="omp-session-worker-writable")
+        if not verification["sandbox_ok"]:
+            issues.append("local bwrap sandbox not attested")
+        if meta.get("child_export_issue"):
+            issues.append(meta["child_export_issue"])
+        if meta.get("output_budget_exceeded"):
+            issues.append("Local stdout/stderr exceeded the output budget")
+        sessions = set()
+        transcript = None
+        allowed = LOCAL_ASK_TOOLS if meta.get("lane") == "ask" else LOCAL_TOOLS
+        expected_tools = ",".join(allowed)
+        argv_tools = omp_offered_tools(omp_cmd)
+        offered = meta.get("offered_tools")
+        tools_clean = argv_tools == expected_tools and (offered is None or offered == expected_tools)
+        if not tools_clean:
+            issues.append(f"local offered tools {argv_tools!r} (meta {offered!r}), expected {expected_tools!r}")
+        _check_local_abort(deadline, cancelled, "Local verification")
+        seen = set()
+        def flag(issue):
+            issue = issue[:200]
+            if issue not in seen and len(seen) < MAX_JSONL_ISSUES:
+                seen.add(issue)
+                issues.append(issue)
+        # Every assistant message in any event must show the attested model, and every
+        # tool name anywhere in any event (nested updates included) an allowed tool.
+        # Constant state: keep the count, token total and last assistant message, not every message.
+        count = tokens = 0
+        last = {}
+        for record in jsonl(run / "events.jsonl", issues, max_records=LOCAL_MAX_JSONL_RECORDS,
+                            deadline=deadline, cancelled=cancelled):
+            if record.get("type") == "session" and isinstance(record.get("id"), str) and len(sessions) < 2:
+                sessions.add(record["id"])
+            message = record.get("message")
+            if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
+                count += 1
+                usage = message.get("usage")
+                total = usage.get("totalTokens", 0) if isinstance(usage, dict) else 0
+                tokens += total if isinstance(total, int) and not isinstance(total, bool) else 0
+                last = message
+            if not _check_local_event_integrity(record, meta["model"], meta.get("effort"), allowed, flag):
+                tools_clean = False
+        if not count:
+            issues.append("local events have no assistant output")
+        if len(sessions) == 1:
+            session = sessions.pop()
+            if re.fullmatch(r"[A-Za-z0-9-]+", session):
+                meta["child"]["session_id"] = session
+                try:
+                    with contextlib.ExitStack() as stack:
+                        child_fd = open_fd(run / "child", os.O_RDONLY | os.O_DIRECTORY)
+                        stack.callback(os.close, child_fd)
+                        sessions_fd = os.open("sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=child_fd)
+                        stack.callback(os.close, sessions_fd)
+                        matches = [run / "child/sessions" / name for name in os.listdir(sessions_fd)
+                                   if name.endswith("_" + session + ".jsonl")]
+                    if len(matches) == 1:
+                        meta["child"]["transcript_path"] = str(matches[0])
+                        transcript = matches[0]
+                except (OSError, ValueError) as exc:
+                    issues.append("local sessions unreadable: " + str(exc))
+        if not meta["child"]["transcript_path"]:
+            issues.append("local transcript not found by session id")
+        verification["model_ok"], verification["tools_ok"] = verify_messages(
+            transcript, meta["model"], set(allowed), issues, local=True, root=run / "child",
+            max_records=LOCAL_MAX_JSONL_RECORDS, deadline=deadline, cancelled=cancelled)
+        verification["tools_ok"] &= tools_clean
+        # Streamed: the transcript is sandbox-writable, so never hold it all in host memory.
+        changes = thinking = False
+        changes_ok = thinking_ok = True
+        for record in (jsonl(transcript, issues, root=run / "child", max_records=LOCAL_MAX_JSONL_RECORDS,
+                             deadline=deadline, cancelled=cancelled)
+                       if transcript else ()):
+            for name in event_tool_names(record):
+                if not isinstance(name, str) or name not in allowed:
+                    verification["tools_ok"] = False
+                    flag("prohibited tool in transcript: " + str(name))
+            if record.get("type") == "model_change":
+                changes = True
+                if not (record.get("model") == "vllm/" + meta["model"]
+                        and record.get("resolvedModelIsFallback") is False):
+                    changes_ok = False
+                    flag("local transcript model mismatch")
+            elif record.get("type") == "thinking_level_change":
+                thinking = True
+                if record.get("thinkingLevel") != meta.get("effort"):
+                    thinking_ok = False
+                    flag("local transcript effort mismatch")
+        verification["model_ok"] &= changes and changes_ok and not any("model mismatch" in i for i in issues)
+        verification["effort_ok"] = thinking and thinking_ok and not any("effort mismatch" in i for i in issues)
+        for field in ("model_ok", "effort_ok"):
+            if verification[field] is not True:
+                issues.append(f"local {field}: missing or mismatched transcript attestation")
+        meta["tokens"] = tokens
+        if not count or last.get("stopReason") != "stop":
+            issues.append("local worker did not finish normally")
+        _check_local_abort(deadline, cancelled, "Local verification")
+        final = last
+        content = final.get("content", [])
+        if not isinstance(content, list):
+            raise ValueError("Local final message content is not a list")
+        text = "\n".join(
+            p.get("text", "") for p in content
+            if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text", ""), str)
+        ).strip()
+        if len(text.encode()) > 4 * LOCAL_RESULT_BYTES:
+            raise ValueError("Local reply size limit exceeded")
+        text = extract_local_answer(text)
+        # The answer is worker-written: bound its size and nesting before re-serializing it.
+        if len(text.encode()) > LOCAL_RESULT_BYTES:
+            raise ValueError("Local result size limit exceeded")
+        result = strict_json.decode(text)
+        if json_depth(result) > LOCAL_RESULT_DEPTH:
+            raise ValueError("Local result nesting limit exceeded")
+        _check_local_abort(deadline, cancelled, "Local verification")
+        atomic_json(run / "result.json", result)
+    except TimeoutError:
+        raise
+    except RuntimeError as exc:
+        if cancelled is not None and cancelled():
+            raise
+        issues.append(f"local verification error: {type(exc).__name__}: {exc}"[:200])
+    except Exception as exc:
+        issues.append(f"local verification error: {type(exc).__name__}: {exc}"[:200])
     return verification
 
 
-def has_local_integrity_issue(verification, *, verified=True):
-    """True when Local verification or fallback checks found an integrity failure.
-
-    Integrity failures must never be relabeled as timeout (only cancelled overrides them).
-    Missing/empty/partial transcript on a timeout with clean sandbox and argv is not an
-    integrity failure.
-    """
-    if verified and verification.get("sandbox_ok") is not True:
-        return True
-    issues = verification.get("issues") or []
-    return any(
-        issue.startswith((
-            "local bwrap sandbox not attested",
-            "local offered tools ",
-            "prohibited tool",
-            "local events model mismatch",
-            "captured local events could not be fully checked",
-            "captured local transcript could not be fully checked",
-            "assistant transcript model mismatch",
-            "local transcript model mismatch",
-            "local transcript effort mismatch",
-            "profile integrity:",
-        )) or "limit exceeded" in issue
-        for issue in issues
-    )
-
-
-def decide_receipt_state(candidate, *, integrity_issue=False, cancelled=False,
+def decide_receipt_state(candidate, *, local=False, has_issue=False, omp_timeout=False, cancelled=False,
                          start_mono, start_utc, deadline, deadline_utc, now_mono=None):
     """Single final decision point for a run's terminal receipt state and decision time.
 
     Precedence:
     1. cancelled wins over everything.
-    2. A known integrity issue yields unverified (overrides timeout and every non-cancelled state).
-    3. A decision at or after the run deadline yields timeout (for every non-cancelled state).
-    4. Otherwise the candidate state stands (defaulting to failed).
+    2. Local pool: a decision at or after the run deadline yields unverified (fail closed);
+       otherwise any recorded verification issue yields unverified, else OMP --max-time yields
+       timeout, else candidate stands.
+    3. Cloud pools: a late ok/blockers becomes timeout; unverified/failed/timeout stay untouched.
 
     For on-time decisions (decision_mono < deadline), decided_at never exceeds deadline_at.
     For late decisions (decision_mono >= deadline), decided_at records its real time (>= deadline_at).
@@ -3176,9 +3011,14 @@ def decide_receipt_state(candidate, *, integrity_issue=False, cancelled=False,
     base = candidate or "failed"
     if cancelled or base == "cancelled":
         state = "cancelled"
-    elif integrity_issue:
-        state = "unverified"
-    elif late:
+    elif local:
+        if late or has_issue:
+            state = "unverified"
+        elif omp_timeout:
+            state = "timeout"
+        else:
+            state = base
+    elif late and base in {"ok", "blockers"}:
         state = "timeout"
     else:
         state = base
@@ -3285,7 +3125,7 @@ def extract_local_answer(text):
             if idx < len(text) and len(text) - idx <= LOCAL_RESULT_BYTES:
                 try:
                     _, end = strict_json.raw_decode(text, idx)
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
                 else:
                     if end == len(text):
@@ -4024,10 +3864,11 @@ def prepare(args, root, pool):
     refuse_writable_state(root, args.worktree_root, args.run_id)
     if pool == "local":
         # A worker's checkout is never mounted (only its worktree and git dirs), so its spelling can be resolved.
+        shell_consult = args.lane == "ask" and "bash" in LOCAL_ASK_TOOLS
         _, repo = (local_input("local worker repo", Path(repo_given).expanduser().resolve()) if args.lane == "local"
-                   else local_input("local consult path", repo_given))
+                   else local_input("local consult path", repo_given, reject_links=shell_consult))
         for path in getattr(args, "add_dir", []):
-            local_input("local consult path", path)
+            local_input("local consult path", path, reject_links=shell_consult)
         local_path("AGENT_RUN_HOME", os.environ.get("AGENT_RUN_HOME", "~/.local/state/agent-runs"))
     if args.lane == "local":
         local_path("AGENT_RUN_WORKTREE_ROOT", worktree_root)
@@ -4084,11 +3925,14 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         brief = args.audit_packet
     else:
         brief_path = refuse_agy_private(args.brief)
-        brief = read_local_brief(args.brief) if omp else Path(args.brief).expanduser().read_bytes()
+        brief = (read_local_file("Local brief", args.brief, max_bytes=LOCAL_BRIEF_MAX_BYTES)
+                 if omp else Path(args.brief).expanduser().read_bytes())
     schema = AUDIT_SCHEMA if lane == "audit" else RESULT_SCHEMA
     if lane == "ask" and args.schema:
         refuse_agy_private(args.schema)
-        schema = json.loads(Path(args.schema).read_text())  # as given: /dev/stdin and <(...) stay readable
+        schema_text = (read_local_file("Local schema", args.schema, max_bytes=LOCAL_SCHEMA_MAX_BYTES).decode()
+                       if omp else Path(args.schema).read_text())  # cloud: /dev/stdin and <(...) stay readable
+        schema = json.loads(schema_text)
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
     if lane == "audit":
@@ -4169,7 +4013,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     read_token = None
     omp_max_time = None
     omp_max_time_reached = False
-    local_verified = False
     initial_verification = meta["verification"]
     try:
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
@@ -4390,7 +4233,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 meta["verification"] = verify_agy(run, meta)
             else:
                 meta["verification"] = verify_local(run, meta, deadline=deadline, cancelled=is_cancelled)
-                local_verified = True
             for field in ("model_ok", "effort_ok", "sandbox_ok"):
                 if meta["verification"].get(field) is not True:
                     issue = field + " not attested"
@@ -4401,16 +4243,16 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     result = strict_json.decode(raw_result.decode())
                 result = audit_receipt(result, args.candidate, meta["packet_sha256"], run_id,
                                        meta["verification"], packet, child_code == 0 and terminal is None)
-            else:
+            elif not (omp and meta["verification"]["issues"]):
                 if (run / "result.json").is_file():
                     result = strict_json.decode(read_bytes(run / "result.json").decode())
                 validate(result, schema)
             if terminal is None:
-                if omp and omp_max_time_reached:
+                if meta["verification"]["issues"]:
+                    terminal = "unverified"
+                elif omp and omp_max_time_reached:
                     terminal = "timeout"
                     meta["error"] = meta.get("error") or "Local consult reached OMP --max-time"
-                elif meta["verification"]["issues"]:
-                    terminal = "unverified"
                 elif child_code:
                     terminal = "failed"
                 elif lane == "audit":
@@ -4420,23 +4262,16 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 else:
                     terminal = "blockers" if isinstance(result, dict) and result.get("blockers") else "ok"
     except Exception as exc:
-        limit_issue = isinstance(exc, ValueError) and "limit exceeded" in str(exc)
-        if limit_issue:
-            meta["verification"]["issues"].append(str(exc))
         meta["error"] = meta.get("error") or str(exc)
         if isinstance(exc, TimeoutError):
             terminal = terminal or "timeout"
+        elif meta["verification"]["issues"]:
+            terminal = terminal or "unverified"
         elif omp_max_time_reached and terminal is None:
             terminal = "timeout"
             meta["error"] = "Local consult reached OMP --max-time"
         elif terminal is None:
-            if (omp and child_code and not limit_issue
-                    and not meta.get("child_export_issue") and not meta.get("output_budget_exceeded")):
-                terminal = "failed"
-            elif meta["verification"]["issues"]:
-                terminal = "unverified"
-            else:
-                terminal = "failed"
+            terminal = "failed"
         if lane == "audit":
             result = {"accepted": False, "verdict": "UNVERIFIED", "release": True,
                       "candidate": args.candidate, "packet_sha256": meta.get("packet_sha256", meta["brief_sha256"]),
@@ -4464,34 +4299,32 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     raise RuntimeError("local profile inputs changed")
             except Exception as exc:
                 meta["verification"]["issues"].append("profile integrity: " + str(exc))
-        if (omp and not local_verified and terminal != "cancelled" and not is_cancelled()
-                and (terminal == "timeout" or time.monotonic() >= deadline)):
-            fallback_issues = scan_local_events_integrity(run, meta, cancelled=is_cancelled)
-            for issue in fallback_issues:
-                if issue not in meta["verification"]["issues"]:
-                    meta["verification"]["issues"].append(issue)
         cancelled_now = is_cancelled()
-        integrity_issue = omp and has_local_integrity_issue(
-            meta["verification"],
-            verified=(meta["verification"] is not initial_verification),
+        has_issue = omp and (
+            bool(meta["verification"]["issues"])
+            or (meta["verification"] is not initial_verification
+                and meta["verification"].get("sandbox_ok") is not True)
         )
         # Single final decision point: last computation before the atomic receipt write.
         state, decided_at, late = decide_receipt_state(
             terminal,
-            integrity_issue=integrity_issue,
+            local=omp,
+            has_issue=has_issue,
+            omp_timeout=omp and omp_max_time_reached,
             cancelled=cancelled_now,
             start_mono=start_mono,
             start_utc=start_utc,
             deadline=deadline,
             deadline_utc=deadline_utc,
         )
-        if state == "timeout":
-            if late and not meta.get("error"):
-                meta["error"] = "Run deadline exceeded before finalization"
-            if lane != "audit":
-                result = None
-                with contextlib.suppress(OSError):
-                    (run / "result.json").unlink()
+        if omp and late and state == "unverified":
+            meta["error"] = "run deadline exceeded; consistency not checked"
+        elif state == "timeout" and late and not meta.get("error"):
+            meta["error"] = "Run deadline exceeded before finalization"
+        if lane != "audit" and (state == "timeout" or (omp and state not in {"ok", "blockers"})):
+            result = None
+            with contextlib.suppress(OSError):
+                (run / "result.json").unlink()
         meta.update(state=state, decided_at=decided_at, ended_at=decided_at, exit_code=child_code)
         atomic_json(run / "meta.json", meta)
         if lane == "audit":

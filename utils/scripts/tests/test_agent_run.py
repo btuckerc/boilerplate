@@ -7479,46 +7479,50 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
     monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp))
     runs1 = tmp_path / "runs-timeout"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs1))
-    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
-    assert code == 1
-    meta = latest_meta(runs1)
-    assert meta["state"] == "timeout" and meta["exit_code"] == runner.LOCAL_OMP_TIMEOUT_EXIT, meta
+    # Pin omp_max_time=1s while giving the outer runner deadline generous headroom (--timeout 10)
+    # so CPU load during Python startup/tar/verify cannot expire the outer deadline before launch/verify.
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "local_max_time", lambda _rem: 1)
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+        assert code == 1
+        meta = latest_meta(runs1)
+        assert meta["state"] == "timeout" and meta["exit_code"] == runner.LOCAL_OMP_TIMEOUT_EXIT, meta
 
-    # Case 1b: OMP hits --max-time without transcript attestation (verification issue) -> unverified (fail closed).
-    fake_omp.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, sys, time\n"
-        "args = sys.argv[1:]\n"
-        "mt = int(args[args.index('--max-time') + 1])\n"
-        "time.sleep(mt + 0.05)\n"
-        "msg = {'role': 'assistant', 'provider': 'vllm', 'model': 'test-local', 'stopReason': 'aborted',\n"
-        "       'content': [{'type': 'text', 'text': '{\"summary\": \"partial\", \"findings\": []}'}]}\n"
-        "print(json.dumps({'type': 'session', 'id': 's1'}))\n"
-        "print(json.dumps({'type': 'message_end', 'message': msg}))\n"
-        "sys.exit(0)\n"
-    )
-    runs1b = tmp_path / "runs-timeout-aborted"
-    monkeypatch.setenv("AGENT_RUN_HOME", str(runs1b))
-    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
-    assert code == 1
-    meta = latest_meta(runs1b)
-    assert meta["state"] == "unverified" and meta["exit_code"] == runner.LOCAL_OMP_TIMEOUT_EXIT, meta
+        # Case 1b: OMP hits --max-time without transcript attestation (verification issue) -> unverified (fail closed).
+        fake_omp.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "mt = int(args[args.index('--max-time') + 1])\n"
+            "time.sleep(mt + 0.05)\n"
+            "msg = {'role': 'assistant', 'provider': 'vllm', 'model': 'test-local', 'stopReason': 'aborted',\n"
+            "       'content': [{'type': 'text', 'text': '{\"summary\": \"partial\", \"findings\": []}'}]}\n"
+            "print(json.dumps({'type': 'session', 'id': 's1'}))\n"
+            "print(json.dumps({'type': 'message_end', 'message': msg}))\n"
+            "sys.exit(0)\n"
+        )
+        runs1b = tmp_path / "runs-timeout-aborted"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs1b))
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+        assert code == 1
+        meta = latest_meta(runs1b)
+        assert meta["state"] == "unverified" and meta["exit_code"] == runner.LOCAL_OMP_TIMEOUT_EXIT, meta
 
-    # Case 2: OMP exits with code 2 early (well before --max-time), then slow export pushes total elapsed past --max-time -> not timeout (exit_code=2).
-    fake_omp.write_text(
-        "#!/usr/bin/env python3\n"
-        "import sys, time\n"
-        "time.sleep(0.05)\n"
-        "sys.exit(2)\n"
-    )
-    monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp, slow_export_seconds=1.1))
-    runs2 = tmp_path / "runs-early-exit2-slow-export"
-    monkeypatch.setenv("AGENT_RUN_HOME", str(runs2))
-    # timeout=1.5 -> omp_max_time=1s; OMP runs 0.05s and exits 2, export sleeps 1.1s (total > 1s).
-    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
-    assert code == 1
-    meta = latest_meta(runs2)
-    assert meta["state"] == "unverified" and meta["exit_code"] == 2, meta
+        # Case 2: OMP exits with code 2 early (well before --max-time), then slow export pushes total elapsed past --max-time -> not timeout (exit_code=2).
+        fake_omp.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, time\n"
+            "time.sleep(0.05)\n"
+            "sys.exit(2)\n"
+        )
+        monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp, slow_export_seconds=1.1))
+        runs2 = tmp_path / "runs-early-exit2-slow-export"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs2))
+        # omp_max_time=1s (within 10s runner deadline); OMP runs 0.05s and exits 2, export sleeps 1.1s (total > 1s).
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+        assert code == 1
+        meta = latest_meta(runs2)
+        assert meta["state"] == "unverified" and meta["exit_code"] == 2, meta
 
     # Case 2b: child exiting 124 early (before --max-time) cannot spoof launcher timeout signal (remapped to 125).
     fake_omp.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(124)\n")
@@ -7530,57 +7534,59 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
     meta = latest_meta(runs2b)
     assert meta["state"] == "unverified" and meta["exit_code"] == 125, meta
 
-    # Case 2c: OMP exits 0 early, export fails (incomplete) after sleeping past --max-time -> unverified (not timeout).
-    fake_omp.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
-    def late_export_fail(command, cwd, run, meta, deadline, interrupted, **kwargs):
-        meta["sandbox_argv"] = list(command)
-        run_path = Path(str(run))
-        (run_path / "events.jsonl").write_text("")
-        (run_path / "stderr.log").write_text("")
-        time.sleep(1.1)
-        _tar(run_path / "child-export.tar", [("partial.txt", "file", b"hi")])  # missing FIFO sentinel
-        return 0, None
-    monkeypatch.setattr(runner, "execute", late_export_fail)
-    runs2c = tmp_path / "runs-late-export-fail"
-    monkeypatch.setenv("AGENT_RUN_HOME", str(runs2c))
-    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
-    assert code == 1
-    meta = latest_meta(runs2c)
-    assert meta["state"] == "unverified" and meta.get("child_export_issue") == "Local output export incomplete", meta
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "local_max_time", lambda _rem: 1)
+        # Case 2c: OMP exits 0 early, export fails (incomplete) after sleeping past --max-time -> unverified (not timeout).
+        fake_omp.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        def late_export_fail(command, cwd, run, meta, deadline, interrupted, **kwargs):
+            meta["sandbox_argv"] = list(command)
+            run_path = Path(str(run))
+            (run_path / "events.jsonl").write_text("")
+            (run_path / "stderr.log").write_text("")
+            time.sleep(1.1)
+            _tar(run_path / "child-export.tar", [("partial.txt", "file", b"hi")])  # missing FIFO sentinel
+            return 0, None
+        monkeypatch.setattr(runner, "execute", late_export_fail)
+        runs2c = tmp_path / "runs-late-export-fail"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs2c))
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+        assert code == 1
+        meta = latest_meta(runs2c)
+        assert meta["state"] == "unverified" and meta.get("child_export_issue") == "Local output export incomplete", meta
 
-    # Case 3: integrity issues near/at the limit are NEVER relabeled as timeout -> unverified.
-    # 3a: sandbox_ok false (missing --clearenv in sandbox_argv) when OMP hits --max-time.
-    fake_omp.write_text(
-        "#!/usr/bin/env python3\n"
-        "import sys, time\n"
-        "args = sys.argv[1:]\n"
-        "mt = int(args[args.index('--max-time') + 1])\n"
-        "time.sleep(mt + 0.05)\n"
-        "sys.exit(1)\n"
-    )
-    monkeypatch.setattr(
-        runner, "execute",
-        make_launcher_executor(fake_omp, mutate_meta=lambda m: m["sandbox_argv"].remove("--clearenv")),
-    )
-    runs3a = tmp_path / "runs-integrity-sandbox"
-    monkeypatch.setenv("AGENT_RUN_HOME", str(runs3a))
-    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
-    assert code == 1
-    meta = latest_meta(runs3a)
-    assert meta["state"] == "unverified" and meta["verification"]["sandbox_ok"] is False, meta
+        # Case 3: integrity issues near/at the limit are NEVER relabeled as timeout -> unverified.
+        # 3a: sandbox_ok false (missing --clearenv in sandbox_argv) when OMP hits --max-time.
+        fake_omp.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, time\n"
+            "args = sys.argv[1:]\n"
+            "mt = int(args[args.index('--max-time') + 1])\n"
+            "time.sleep(mt + 0.05)\n"
+            "sys.exit(1)\n"
+        )
+        monkeypatch.setattr(
+            runner, "execute",
+            make_launcher_executor(fake_omp, mutate_meta=lambda m: m["sandbox_argv"].remove("--clearenv")),
+        )
+        runs3a = tmp_path / "runs-integrity-sandbox"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs3a))
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+        assert code == 1
+        meta = latest_meta(runs3a)
+        assert meta["state"] == "unverified" and meta["verification"]["sandbox_ok"] is False, meta
 
-    # 3b: argv mismatch (--tools tampered in sandbox_argv) when OMP hits --max-time.
-    def tamper_tools(m):
-        ti = m["sandbox_argv"].index("--tools")
-        m["sandbox_argv"][ti + 1] = "read,edit,write,grep,glob"
+        # 3b: argv mismatch (--tools tampered in sandbox_argv) when OMP hits --max-time.
+        def tamper_tools(m):
+            ti = m["sandbox_argv"].index("--tools")
+            m["sandbox_argv"][ti + 1] = "read,edit,write,grep,glob"
 
-    monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp, mutate_meta=tamper_tools))
-    runs3b = tmp_path / "runs-integrity-argv"
-    monkeypatch.setenv("AGENT_RUN_HOME", str(runs3b))
-    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "1.5"])
-    assert code == 1
-    meta = latest_meta(runs3b)
-    assert meta["state"] == "unverified" and any("local offered tools" in i for i in meta["verification"]["issues"]), meta
+        monkeypatch.setattr(runner, "execute", make_launcher_executor(fake_omp, mutate_meta=tamper_tools))
+        runs3b = tmp_path / "runs-integrity-argv"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs3b))
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+        assert code == 1
+        meta = latest_meta(runs3b)
+        assert meta["state"] == "unverified" and any("local offered tools" in i for i in meta["verification"]["issues"]), meta
 
     # 3c: prohibited tool (tools_ok false) emitted in events right as runner deadline fires.
     fake_omp.write_text(
@@ -7602,26 +7608,42 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
 
     # Case 4: input-extraction probe consuming the run deadline -> timeout; hitting only its 60s cap -> failed.
     real_popen = subprocess.Popen
+    real_sleep = time.sleep
     clock = [2000.0]
     probe_waits = []
+    active_probes = []
     monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
 
-    def fake_sleep(dt):
-        clock[0] += max(dt, 0.5)
+    def probe_sleep(dt):
+        # Advance the fake clock only from the stalled probe's poll(), never from sleep().
+        # Skip real sleeping only while a fake hanging probe is alive; real subprocess poll
+        # loops (git worktree/config/patch capture) sleep normally with the fake clock frozen.
+        if any(p.returncode is None for p in active_probes):
+            return
+        real_sleep(dt)
 
-    monkeypatch.setattr(runner.time, "sleep", fake_sleep)
+    monkeypatch.setattr(runner.time, "sleep", probe_sleep)
 
     def probe_hang(command, *args, **kwargs):
         if command and command[0] == "/fake/bwrap":
             start = clock[0]
             proc = _FakeProbePopen(hang=True)
+            real_poll = proc.poll
             real_kill = proc.kill
+
+            def advance_poll():
+                rc = real_poll()
+                if rc is None:
+                    clock[0] += 0.5
+                return rc
 
             def record_kill():
                 probe_waits.append(clock[0] - start)
                 real_kill()
 
+            proc.poll = advance_poll
             proc.kill = record_kill
+            active_probes.append(proc)
             return proc
         return real_popen(command, *args, **kwargs)
 
@@ -7637,6 +7659,7 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
 
     # Case 5: worker bwrap probe hitting its 60 s cap in an 1800 s run -> failed (not timeout).
     probe_waits.clear()
+    active_probes.clear()
     runs5 = tmp_path / "runs-worker-probe-cap"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs5))
     code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "1800"])
@@ -7647,6 +7670,7 @@ def test_local_shell_timeout_on_omp_max_time_and_probe_expiry(tmp_path, repo, en
 
     # Case 5b: worker bwrap probe consuming a short run deadline (10 s) -> unverified (late Local).
     probe_waits.clear()
+    active_probes.clear()
     runs5b = tmp_path / "runs-worker-probe-deadline"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs5b))
     code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10"])
@@ -7675,8 +7699,13 @@ def test_local_scope_probe_deadline_and_cap(tmp_path, environment, monkeypatch):
         return json.loads(metas[0].read_text())
 
     clock = [1000.0]
+    real_sleep = time.sleep
+    probes = []
     monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(runner.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        runner.time, "sleep",
+        lambda dt: None if any(p.returncode is None for p in probes) else real_sleep(dt),
+    )
     monkeypatch.setattr(runner, "process_start", lambda _pid: None)
 
     real_popen = subprocess.Popen
@@ -7691,7 +7720,8 @@ def test_local_scope_probe_deadline_and_cap(tmp_path, environment, monkeypatch):
             self.killed = False
 
         def poll(self):
-            clock[0] += 5.0
+            if self.returncode is None:
+                clock[0] += 5.0
             return self.returncode
 
         def kill(self):
@@ -7701,8 +7731,6 @@ def test_local_scope_probe_deadline_and_cap(tmp_path, environment, monkeypatch):
 
         def wait(self, timeout=None):
             return self.returncode
-
-    probes = []
 
     def fake_popen(command, *args, **kwargs):
         if command[0] == "/fake/systemd-run":
@@ -11104,6 +11132,7 @@ def test_local_stub_git_sleeping_past_deadline_is_killed_and_publishes_unverifie
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
 
+    import shlex
     real_git = shutil.which("git")
     assert real_git
     trigger = tmp_path / "sleep-git.trigger"
@@ -11112,32 +11141,45 @@ def test_local_stub_git_sleeping_past_deadline_is_killed_and_publishes_unverifie
     stub_dir.mkdir()
     stub_git = stub_dir / "git"
     stub_git.write_text(
-        f"#!{sys.executable}\n"
-        "import os, pathlib, subprocess, sys, time\n"
-        f"trigger = pathlib.Path({str(trigger)!r})\n"
-        f"pid_file = pathlib.Path({str(child_pid_file)!r})\n"
-        "if trigger.exists() and any(a in ('diff', 'add', 'ls-files') for a in sys.argv[1:]):\n"
-        "    p = subprocess.Popen(['sleep', '30'])\n"
-        "    pid_file.write_text(str(p.pid))\n"
-        "    time.sleep(30)\n"
-        f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n"
+        "#!/bin/sh\n"
+        f"if [ -e {shlex.quote(str(trigger))} ]; then\n"
+        '  for arg in "$@"; do\n'
+        '    case "$arg" in\n'
+        "      diff|add|ls-files)\n"
+        "        sleep 30 &\n"
+        f'        printf "%s" "$!" > {shlex.quote(str(child_pid_file))}.tmp\n'
+        f"        mv {shlex.quote(str(child_pid_file))}.tmp {shlex.quote(str(child_pid_file))}\n"
+        "        exec sleep 30\n"
+        "        ;;\n"
+        "    esac\n"
+        "  done\n"
+        "fi\n"
+        f'exec {shlex.quote(real_git)} "$@"\n'
     )
     stub_git.chmod(0o755)
     monkeypatch.setenv("PATH", f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    real_monotonic = time.monotonic
+    clock_offset = [0.0]
 
     def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
         meta["sandbox_argv"] = list(command)
         (Path(cwd) / "keep.txt").write_text("edited\n")
         trigger.write_text("sleep\n")
+        # Leave generous setup headroom (--timeout 30) so CPU load cannot expire the deadline
+        # before _exec(), then leave 1.0 s for post-execute git patch capture to hang and expire.
+        clock_offset[0] = max(0.0, (deadline - real_monotonic()) - 1.0)
         return 0, None
 
     monkeypatch.setattr(runner, "execute", _exec)
     runs_dir = tmp_path / "runs-stub-git-sleep"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
     capsys.readouterr()
-    started = time.monotonic()
-    code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "1.0", "--json"])
-    elapsed = time.monotonic() - started
+    started = real_monotonic()
+    with monkeypatch.context() as mp:
+        mp.setattr(runner.time, "monotonic", lambda: real_monotonic() + clock_offset[0])
+        code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "30.0", "--json"])
+    elapsed = real_monotonic() - started
     assert elapsed < 5.0, f"runner waited too long on sleeping git: {elapsed:.2f}s"
     assert code == 1
     out = json.loads(capsys.readouterr().out)

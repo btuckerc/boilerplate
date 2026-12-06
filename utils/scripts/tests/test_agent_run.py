@@ -12595,6 +12595,37 @@ def test_verify_local_rejects_python_block_with_fake_json_fence_comment_as_unver
             '\t```json\n{"score": 1}\n```',
             id="fenced_opener_indented_tab",
         ),
+        pytest.param(
+            '```json\n{"score": 1}\n```\t',
+            id="fenced_closer_trailing_tab",
+        ),
+        pytest.param(
+            '```json\n{"score": 1}\n``` ',
+            id="fenced_closer_trailing_space",
+        ),
+        pytest.param(
+            '```json\n{"score": 1}\n```\t\n',
+            id="fenced_closer_trailing_tab_newline",
+        ),
+        pytest.param(
+            'Result:\n```json\n{"score": 6}\n```\n  \n',
+            id="fenced_closer_trailing_space_line",
+        ),
+        pytest.param(
+            '{"paths": [], "checks_run": [], "summary": "ok", "blockers": '
+            + "[" * (runner.LOCAL_RESULT_DEPTH + 1)
+            + "]" * (runner.LOCAL_RESULT_DEPTH + 1)
+            + ', "blockers": []}',
+            id="whole_duplicate_key_deep_blockers",
+        ),
+        pytest.param(
+            '```json\n{"score": 1, "score": 2}\n```',
+            id="fenced_duplicate_key",
+        ),
+        pytest.param(
+            'Result:\n{"score": 1, "score": 2}',
+            id="trailing_duplicate_key",
+        ),
     ],
 )
 def test_extract_local_answer_errors(text):
@@ -12611,7 +12642,12 @@ def test_extract_local_answer_errors(text):
             id="whole_json",
         ),
         pytest.param(
-            '```json\n{"score": 6}\n```   \n\t \n',
+            '{"score": 6} \t\n',
+            {"score": 6},
+            id="whole_json_trailing_whitespace",
+        ),
+        pytest.param(
+            '```json\n{"score": 6}\n```\n\n',
             {"score": 6},
             id="whole_reply_single_fence",
         ),
@@ -12621,9 +12657,14 @@ def test_extract_local_answer_errors(text):
             id="whole_reply_plain_fence",
         ),
         pytest.param(
-            'Result:\n```json\n{"score": 6}\n```\n  \n',
+            'Result:\n```json\n{"score": 6}\n```\n',
             {"score": 6},
             id="prose_then_fenced_final",
+        ),
+        pytest.param(
+            'Result:\n{"score": 6} \t\n',
+            {"score": 6},
+            id="prose_then_raw_trailing_whitespace",
         ),
         pytest.param(
             'Analysis:\n{\n  "items": [\n    {\n      "id": 1\n    },\n    {\n      "id": 2\n    }\n  ],\n  "ok": true\n}',
@@ -13124,6 +13165,230 @@ def test_local_worker_patch_capture_bounded_stdout_eio_is_unverified(
     assert os.strerror(_errno.EIO) in (meta.get("patch_error") or ""), meta
     assert any("patch capture failed:" in issue for issue in meta["verification"]["issues"]), meta
     assert not (run_dir / "result.json").exists()
+
+
+def test_verify_local_closing_fence_trailing_tab_errors_and_newlines_extract(tmp_path):
+    # Audit-19 item 1: closing fence line must be exact ``` (only trailing \r/\n removed);
+    # verify_local preserves trailing spaces/tabs so "```\t" fails closed while "```\n\n" extracts.
+    answer = {"paths": [], "checks_run": [], "summary": "ok", "blockers": []}
+    model = "test-local"
+
+    def run_verify(case_name, reply_text):
+        run = tmp_path / case_name
+        (run / "child/sessions").mkdir(parents=True)
+        msg = {
+            "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+            "content": [{"type": "text", "text": reply_text}],
+        }
+        records = [
+            {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+            {"type": "thinking_level_change", "thinkingLevel": "medium"},
+            {"type": "message", "message": dict(msg)},
+        ]
+        write_records(run / "child/sessions/time_session.jsonl", records)
+        write_records(run / "events.jsonl", [
+            {"type": "session", "id": "session"},
+            {"type": "message_end", "message": msg},
+        ])
+        meta = {
+            "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
+            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
+            "child": {"transcript_path": None},
+        }
+        return run, runner.verify_local(run, meta)
+
+    bad_run, bad_verif = run_verify("closing_tab", f"```json\n{json.dumps(answer)}\n```\t")
+    assert any("Local answer could not be extracted:" in issue for issue in bad_verif["issues"]), bad_verif
+    assert not (bad_run / "result.json").exists()
+
+    ok_run, ok_verif = run_verify("closing_newlines", f"```json\n{json.dumps(answer)}\n```\n\n")
+    assert ok_verif["issues"] == [], ok_verif
+    assert json.loads((ok_run / "result.json").read_text()) == answer
+
+    raw_run, raw_verif = run_verify("raw_trailing_ws", f"Final:\n{json.dumps(answer)} \t\n")
+    assert raw_verif["issues"] == [], raw_verif
+    assert json.loads((raw_run / "result.json").read_text()) == answer
+
+
+@pytest.mark.parametrize("probe_kind", ["bwrap", "scope"])
+def test_setup_probe_stderr_eio_refuses_launch(tmp_path, environment, monkeypatch, probe_kind):
+    # Audit-19 item 2: an OSError (EIO) while reading a zero-exit setup probe's stderr must
+    # raise RuntimeError and refuse launch for both bwrap and systemd scope probes.
+    import errno as _errno
+
+    real_popen = runner.subprocess.Popen
+    real_read = runner.os.read
+    target_fds = set()
+
+    def _popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if proc.stderr is not None:
+            target_fds.add(proc.stderr.fileno())
+        return proc
+
+    def _eio_read(fd, n):
+        if fd in target_fds:
+            target_fds.discard(fd)
+            raise OSError(_errno.EIO, os.strerror(_errno.EIO))
+        return real_read(fd, n)
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _popen)
+    monkeypatch.setattr(runner.os, "read", _eio_read)
+
+    zero_exit_cmd = [sys.executable, "-c", "import sys; sys.exit(0)"]
+    if probe_kind == "bwrap":
+        with pytest.raises(RuntimeError, match="stderr read failed"):
+            runner._run_bwrap_probe(zero_exit_cmd, cap=10, deadline=time.monotonic() + 10)
+    else:
+        monkeypatch.setattr(runner, "scope_prefix", lambda: (zero_exit_cmd, dict(os.environ)))
+        with pytest.raises(RuntimeError, match="stderr read failed"):
+            runner.probe_scope(timeout=10, deadline=time.monotonic() + 10)
+
+    # End-to-end launch path: probe EIO must refuse launch before execute() runs.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / f"home-{probe_kind}"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / f"caller-{probe_kind}"
+    caller.mkdir()
+    runs_dir = tmp_path / f"runs-{probe_kind}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("execute must not be called"))
+
+    if probe_kind == "bwrap":
+        monkeypatch.setattr(runner, "probe_scope", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            runner,
+            "local_sandbox",
+            lambda *a, **kw: (
+                runner._run_bwrap_probe(zero_exit_cmd, cap=10, deadline=kw.get("deadline"), cancelled=kw.get("cancelled"))
+                or ["/usr/bin/bwrap"]
+            ),
+        )
+    else:
+        monkeypatch.setattr(runner, "scope_prefix", lambda: (zero_exit_cmd, dict(os.environ)))
+
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    assert code == 1
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["state"] == "failed", meta
+    assert meta.get("sandbox_probe_ok") is not True, meta
+    assert "stderr read failed" in (meta.get("error") or ""), meta
+
+
+def test_setup_probe_non_selector_stderr_eio_raises(monkeypatch):
+    # Audit-19 item 2: the non-selector fallback stderr.read() path also fails closed on OSError.
+    import errno as _errno
+
+    class _FakeErr:
+        def fileno(self):
+            raise OSError(_errno.ENOTTY, "not a fd")
+
+        def read(self):
+            raise OSError(_errno.EIO, os.strerror(_errno.EIO))
+
+        def close(self):
+            pass
+
+    class _FakeProc:
+        pid = os.getpid()
+        returncode = 0
+        stderr = _FakeErr()
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    with pytest.raises(RuntimeError, match="stderr read failed"):
+        runner._run_bwrap_probe(["/bin/true"], cap=10, deadline=time.monotonic() + 10)
+
+
+def test_duplicate_object_keys_rejected_in_local_answer_and_result(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys
+):
+    # Audit-19 item 3: repeated JSON object keys must be rejected everywhere a Local answer,
+    # transcript-derived answer, or Local result.json is decoded so earlier values cannot be
+    # silently discarded before depth/schema checks.
+    deep = "[" * (runner.LOCAL_RESULT_DEPTH + 1) + "]" * (runner.LOCAL_RESULT_DEPTH + 1)
+    dup_reply = (
+        f'{{"paths": [], "checks_run": [], "summary": "ok", '
+        f'"blockers": {deep}, "blockers": []}}'
+    )
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        runner.strict_json.decode(dup_reply)
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        runner.strict_json.decode('{"nested": {"k": 1, "k": 2}}')
+    with pytest.raises(ValueError, match="Local answer could not be extracted:"):
+        runner.extract_local_answer(dup_reply)
+
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    model = "test-local"
+    monkeypatch.setattr(runner, "local_configuration", lambda: (model, None))
+
+    msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": dup_reply}],
+    }
+    records = [
+        {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+        {"type": "thinking_level_change", "thinkingLevel": "medium"},
+        {"type": "message", "message": msg},
+    ]
+    transcript_bytes = ("\n".join(json.dumps(r) for r in records) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-dup"}),
+        json.dumps({"type": "message_end", "message": msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-dup.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / "runs-dup"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["state"] == "unverified", meta
+    assert out["meta"]["state"] == "unverified", out
+    assert out["result"] is None
+    assert any("Local answer could not be extracted:" in issue for issue in meta["verification"]["issues"]), meta
+    assert not (run_dir / "result.json").exists()
+
+    # show must also refuse to decode/re-emit a Local result.json with duplicate keys.
+    ok_run_dir = runs_dir / "dup-show-check"
+    ok_run_dir.mkdir()
+    (ok_run_dir / "meta.json").write_text(json.dumps({
+        "run": "dup-show-check", "lane": "ask", "model": model, "state": "ok",
+        "started_at": "2026-01-01T00:00:00+00:00", "ended_at": "2026-01-01T00:00:01+00:00",
+    }))
+    (ok_run_dir / "result.json").write_text(dup_reply)
+    assert runner.main(["show", "dup-show-check", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert "not strict JSON" in captured.err
+    assert json.loads(captured.out)["result"] is None
+
 
 
 

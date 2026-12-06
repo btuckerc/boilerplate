@@ -1420,7 +1420,7 @@ def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
 
     Cancel-aware while running; kills the probe's process group on cancel or expiry.
     Raises TimeoutError only when the run deadline expires; hitting only the probe's
-    shorter cap is a setup failure (RuntimeError).
+    shorter cap or failing to read stderr is a setup failure (RuntimeError).
     """
     if cancelled is not None and cancelled():
         raise RuntimeError(cancel_msg)
@@ -1448,8 +1448,8 @@ def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
                 chunk = os.read(fd, 4096)
             except BlockingIOError:
                 return True
-            except OSError:
-                return False
+            except OSError as exc:
+                raise RuntimeError(f"{fail_prefix}stderr read failed: {exc}") from exc
             if not chunk:
                 return False
             stderr_buf.extend(chunk)
@@ -1498,7 +1498,7 @@ def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
                         raise TimeoutError(deadline_msg)
                     raise RuntimeError(cap_msg_fmt.format(probe_timeout))
                 if proc.poll() is not None:
-                    if use_selector:
+                    if sel is not None and sel.get_map():
                         drain_stderr(err_stream.fileno(), all_data=True)
                     break
                 wait = min(0.05, max(0.005, probe_deadline - now_mono))
@@ -1510,12 +1510,14 @@ def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
                     time.sleep(wait)
         if err_stream is not None:
             if not use_selector:
-                with contextlib.suppress(OSError):
+                try:
                     data = err_stream.read()
-                    if isinstance(data, str):
-                        data = data.encode(errors="replace")
-                    if data:
-                        stderr_buf.extend(data[-max_err_keep:])
+                except OSError as exc:
+                    raise RuntimeError(f"{fail_prefix}stderr read failed: {exc}") from exc
+                if isinstance(data, str):
+                    data = data.encode(errors="replace")
+                if data:
+                    stderr_buf.extend(data[-max_err_keep:])
             with contextlib.suppress(OSError):
                 err_stream.close()
     except BaseException:
@@ -3281,8 +3283,22 @@ def _finite_float(text):
     return value
 
 
-# NaN/Infinity are not JSON, and an overflowing exponent must not become infinity.
-strict_json = json.JSONDecoder(parse_constant=_no_constant, parse_float=_finite_float)
+def _unique_object_pairs(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON object key {key!r}")
+        obj[key] = value
+    return obj
+
+
+# NaN/Infinity are not JSON, an overflowing exponent must not become infinity,
+# and repeated object keys must not silently discard earlier values.
+strict_json = json.JSONDecoder(
+    parse_constant=_no_constant,
+    parse_float=_finite_float,
+    object_pairs_hook=_unique_object_pairs,
+)
 
 
 def event_parts(value, depth=0):
@@ -3573,7 +3589,7 @@ def verify_local(run, meta, *, deadline=None, cancelled=None):
         text = "\n".join(
             p.get("text", "") for p in content
             if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text", ""), str)
-        ).rstrip(JSON_WHITESPACE)
+        )
         if len(text.encode()) > 4 * LOCAL_RESULT_BYTES:
             raise ValueError("Local reply size limit exceeded")
         # The answer is worker-written: extraction bounds its size, syntax, and nesting.
@@ -3659,15 +3675,16 @@ def extract_local_answer(reply):
             return value
 
     # 2. Reply ends with a closing ``` fence line: scan backward for the opening fence line.
-    if s.endswith("\n```"):
-        pos = len(s) - 4
+    fenced = reply.rstrip("\r\n")
+    if fenced.endswith("\n```"):
+        pos = len(fenced) - 4
         while pos > 0:
-            prev_nl = s.rfind("\n", 0, pos)
+            prev_nl = fenced.rfind("\n", 0, pos)
             line_start = prev_nl + 1
-            if s.startswith("```", line_start):
-                if s[line_start:pos].removesuffix("\r") not in ("```", "```json"):
+            if fenced.startswith("```", line_start):
+                if fenced[line_start:pos].removesuffix("\r") not in ("```", "```json"):
                     raise ValueError("Local answer could not be extracted: invalid opening fence")
-                body = s[pos + 1 : len(s) - 4].strip(JSON_WHITESPACE)
+                body = fenced[pos + 1 : len(fenced) - 4].strip(JSON_WHITESPACE)
                 if len(body) > LOCAL_RESULT_BYTES or len(body.encode()) > LOCAL_RESULT_BYTES:
                     raise ValueError("Local answer could not be extracted: result size limit exceeded")
                 try:

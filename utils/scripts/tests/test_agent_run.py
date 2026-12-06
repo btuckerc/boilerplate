@@ -13302,6 +13302,7 @@ def test_setup_probe_non_selector_stderr_eio_raises(monkeypatch):
         def poll(self):
             return 0
 
+    monkeypatch.setattr(runner, "process_start", lambda _pid: "start")  # no ps on macOS
     monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **kw: _FakeProc())
     with pytest.raises(RuntimeError, match="stderr read failed"):
         runner._run_bwrap_probe(["/bin/true"], cap=10, deadline=time.monotonic() + 10)

@@ -13388,11 +13388,3 @@ def test_duplicate_object_keys_rejected_in_local_answer_and_result(
     captured = capsys.readouterr()
     assert "not strict JSON" in captured.err
     assert json.loads(captured.out)["result"] is None
-
-
-
-
-
-
-
-

@@ -68,4 +68,3 @@ than they return.
 
 Dissent (Sol): keep Local opt-in and trial it only on councils that opt in, so a
 default seat cannot add latency or noise before real-council evidence exists.
-

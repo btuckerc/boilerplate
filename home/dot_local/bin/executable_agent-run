@@ -157,6 +157,7 @@ LOCAL_CHILD_BUDGET_ENTRIES = 20_000
 LOCAL_EXPORT_FD = 63
 LOCAL_OMP_TIMEOUT_EXIT = 124  # SHELL_LAUNCHER signals OMP ran at least its --max-time; non-timeout 124 remaps to 125
 LOCAL_STREAM_BUDGET = 128 * 1024 * 1024
+LOCAL_GIT_MAX_OUTPUT = LOCAL_STREAM_BUDGET
 LOCAL_FILE_LIMIT = 256 * 1024 * 1024
 LOCAL_MAX_JSONL_RECORDS = 500_000  # Local transcripts so far peak near 75,000 records
 LOCAL_BRIEF_MAX_BYTES = 1024 * 1024
@@ -167,6 +168,7 @@ RELAY_IDLE_SECONDS = 1200  # a connection silent this long in both directions is
 MAX_WORKER_BYTES = 512 * 1024 * 1024
 MAX_JSONL_LINE = 16 * 1024 * 1024
 WORKER_READ_BYTES = contextvars.ContextVar("worker_read_bytes", default=None)
+_LOCAL_DEADLINE = contextvars.ContextVar("local_deadline", default=None)
 
 
 class StrictSchemaError(ValueError):
@@ -258,8 +260,12 @@ def strict_schema(schema, path="$"):
             strict_schema(sub, f"{path}.{key}[{i}]")
 
 
-def ignored_files(worktree, *, deadline=None):
-    kwargs = {"deadline": deadline} if deadline is not None else {}
+def ignored_files(worktree, *, deadline=None, cancelled=None):
+    kwargs = {}
+    if deadline is not None:
+        kwargs["deadline"] = deadline
+    if cancelled is not None:
+        kwargs["cancelled"] = cancelled
     return set(git(worktree, "ls-files", "-o", "-i", "--exclude-standard", "-z", **kwargs).decode().split("\0")) - {""}
 
 
@@ -1444,12 +1450,12 @@ def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
                 # before any SIGTERM-ignoring descendant in the group is stopped.
                 time.sleep(0.05)
                 kill_group(proc.pid, signal.SIGKILL, expected)
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=1)
             else:
                 with contextlib.suppress(OSError):
                     proc.kill()
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=1)
 
     try:
@@ -1993,25 +1999,168 @@ def child_env(environ=None, *, tmpdir=None, setup=False):
     return env
 
 
-@functools.cache
-def trusted_excludes_file():
+def _run_bounded_command(command, *, env=None, cwd=None, pass_fds=(), deadline=None, cancelled=None,
+                         max_stdout=LOCAL_GIT_MAX_OUTPUT, max_stderr=8192, label="subprocess"):
+    """Run a host subprocess bounded by remaining deadline, cancellation, and captured output size.
+
+    Kills the subprocess's process group on expiry, cancellation, or output overflow.
+    Raises TimeoutError on deadline expiry, RuntimeError on cancellation, ValueError on stdout overflow.
+    """
+    if cancelled is not None and cancelled():
+        raise RuntimeError(f"{label} cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError(f"{label} timed out")
+    proc = subprocess.Popen(
+        command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        pass_fds=pass_fds, start_new_session=True,
+    )
+    expected = process_start(proc.pid)
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+
+    def terminate():
+        if proc.returncode is None:
+            if expected is not None and kill_group(proc.pid, signal.SIGTERM, expected):
+                time.sleep(0.05)
+                kill_group(proc.pid, signal.SIGKILL, expected)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=1)
+            else:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=1)
+
+    def drain(fd, kind, *, all_data=False):
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            if kind == "stdout":
+                stdout_buf.extend(chunk)
+                if max_stdout is not None and len(stdout_buf) > max_stdout:
+                    terminate()
+                    raise ValueError(f"{label} output exceeded {max_stdout} bytes")
+            else:
+                stderr_buf.extend(chunk)
+                if max_stderr is not None and len(stderr_buf) > max_stderr:
+                    del stderr_buf[:-max_stderr]
+            if not all_data:
+                return True
+
+    try:
+        streams = []
+        use_selector = True
+        for stream, kind in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
+            if stream is not None:
+                try:
+                    os.set_blocking(stream.fileno(), False)
+                    streams.append((stream, kind))
+                except (OSError, AttributeError, ValueError):
+                    use_selector = False
+        with contextlib.ExitStack() as stack:
+            sel = None
+            if use_selector and streams:
+                sel = stack.enter_context(selectors.DefaultSelector())
+                for stream, kind in streams:
+                    sel.register(stream, selectors.EVENT_READ, kind)
+            while True:
+                if cancelled is not None and cancelled():
+                    terminate()
+                    raise RuntimeError(f"{label} cancelled")
+                now_mono = time.monotonic()
+                if deadline is not None and now_mono >= deadline:
+                    terminate()
+                    raise TimeoutError(f"{label} timed out")
+                if proc.poll() is not None:
+                    if sel is not None:
+                        for key in list(sel.get_map().values()):
+                            drain(key.fd, key.data, all_data=True)
+                    break
+                wait = 0.05 if deadline is None else min(0.05, max(0.005, deadline - now_mono))
+                if sel is not None and sel.get_map():
+                    for key, _ in sel.select(timeout=wait):
+                        if not drain(key.fd, key.data):
+                            sel.unregister(key.fileobj)
+                else:
+                    time.sleep(wait)
+        for stream, kind in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
+            if stream is not None:
+                if not use_selector:
+                    with contextlib.suppress(OSError):
+                        limit = (max_stdout + 1) if (kind == "stdout" and max_stdout is not None) else -1
+                        data = stream.read(limit)
+                        if isinstance(data, str):
+                            data = data.encode(errors="replace")
+                        if data:
+                            if kind == "stdout":
+                                stdout_buf.extend(data)
+                                if max_stdout is not None and len(stdout_buf) > max_stdout:
+                                    raise ValueError(f"{label} output exceeded {max_stdout} bytes")
+                            else:
+                                stderr_buf.extend(data[-max_stderr:] if max_stderr is not None else data)
+                with contextlib.suppress(OSError):
+                    stream.close()
+    except BaseException:
+        terminate()
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        raise
+    return proc.returncode, bytes(stdout_buf), bytes(stderr_buf)
+
+
+_TRUSTED_EXCLUDES_CACHE = None
+
+
+def trusted_excludes_file(*, deadline=None, cancelled=None):
     # Capture the director's excludes before neutralising global Git settings.
-    result = subprocess.run(["git", "config", "--global", "--path", "--get", "core.excludesFile"],
-                            cwd="/", capture_output=True, text=True)
-    if result.returncode == 0 and result.stdout.strip():
-        return str(Path(result.stdout.strip()).expanduser().absolute())
-    if result.returncode not in {0, 1}:
-        raise RuntimeError(result.stderr.strip() or "cannot read trusted global excludes")
-    default = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "git/ignore"
-    return str(default.absolute()) if default.is_file() else "/dev/null"
+    global _TRUSTED_EXCLUDES_CACHE
+    if _TRUSTED_EXCLUDES_CACHE is not None:
+        return _TRUSTED_EXCLUDES_CACHE
+    cmd = ["git", "config", "--global", "--path", "--get", "core.excludesFile"]
+    if deadline is not None or cancelled is not None:
+        rc, out_b, err_b = _run_bounded_command(
+            cmd, cwd="/", deadline=deadline, cancelled=cancelled,
+            max_stdout=65536, max_stderr=8192, label="git config",
+        )
+        out, err = out_b.decode(errors="replace"), err_b.decode(errors="replace")
+    else:
+        result = subprocess.run(cmd, cwd="/", capture_output=True, text=True)
+        rc, out, err = result.returncode, result.stdout, result.stderr
+    if rc == 0 and out.strip():
+        val = str(Path(out.strip()).expanduser().absolute())
+    elif rc not in {0, 1}:
+        raise RuntimeError(err.strip() or "cannot read trusted global excludes")
+    else:
+        default = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "git/ignore"
+        val = str(default.absolute()) if default.is_file() else "/dev/null"
+    _TRUSTED_EXCLUDES_CACHE = val
+    return val
 
 
-def git(repo, *args, env=None, pass_fds=(), with_stderr=False, deadline=None):
+def _clear_trusted_excludes_cache():
+    global _TRUSTED_EXCLUDES_CACHE
+    _TRUSTED_EXCLUDES_CACHE = None
+
+
+trusted_excludes_file.cache_clear = _clear_trusted_excludes_cache
+
+
+def git(repo, *args, env=None, pass_fds=(), with_stderr=False, deadline=None, cancelled=None):
     # The caller owns Git metadata, but workers own the worktree and may
     # replace any tracked attribute/filter script. Never run that code here.
-    if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError("git timed out")
-    excludes = trusted_excludes_file()
+    bounded = deadline is not None or cancelled is not None
+    if bounded:
+        _check_local_abort(deadline, cancelled, "git")
+    excludes = trusted_excludes_file(deadline=deadline, cancelled=cancelled)
     env = dict(child_env() if env is None else env)
     env.update(GIT_ATTR_SOURCE="4b825dc642cb6eb9a060e54bf8d69288fbee4904",
                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
@@ -2020,26 +2169,36 @@ def git(repo, *args, env=None, pass_fds=(), with_stderr=False, deadline=None):
     command += ["-c", f"core.excludesFile={excludes}"]
     # info/attributes in trusted Git metadata can still select a configured
     # filter even with an empty attribute tree. Neutralize those drivers too.
-    if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError("git timed out")
-    config = subprocess.run(command + ["config", "--null", "--name-only", "--get-regexp",
-                                      r"^filter\..*\.(clean|smudge|process|required)$"],
-                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds)
-    if config.returncode not in {0, 1}:
-        raise RuntimeError(config.stderr.decode(errors="replace").strip() or "git config failed")
-    drivers = {key.rsplit(".", 1)[0] for key in config.stdout.decode().split("\0") if key}
+    cfg_cmd = command + ["config", "--null", "--name-only", "--get-regexp",
+                         r"^filter\..*\.(clean|smudge|process|required)$"]
+    if bounded:
+        cfg_rc, cfg_out, cfg_err = _run_bounded_command(
+            cfg_cmd, env=env, pass_fds=pass_fds, deadline=deadline, cancelled=cancelled,
+            max_stdout=1024 * 1024, max_stderr=8192, label="git config",
+        )
+    else:
+        config = subprocess.run(cfg_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds)
+        cfg_rc, cfg_out, cfg_err = config.returncode, config.stdout, config.stderr
+    if cfg_rc not in {0, 1}:
+        raise RuntimeError(cfg_err.decode(errors="replace").strip() or "git config failed")
+    drivers = {key.rsplit(".", 1)[0] for key in cfg_out.decode().split("\0") if key}
     for driver in sorted(drivers):
         for setting, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
             command += ["-c", f"{driver}.{setting}={value}"]
     if args and args[0] == "diff":
         args = (args[0], "--no-ext-diff", "--no-textconv", *args[1:])
-    if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError("git timed out")
-    p = subprocess.run([*command, *args], env=env,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, pass_fds=pass_fds)
-    if p.returncode:
-        raise RuntimeError(p.stderr.decode(errors="replace").strip() or "git failed")
-    return (p.stdout, p.stderr) if with_stderr else p.stdout
+    if bounded:
+        rc, out, err = _run_bounded_command(
+            [*command, *args], env=env, pass_fds=pass_fds, deadline=deadline, cancelled=cancelled,
+            max_stdout=LOCAL_GIT_MAX_OUTPUT, max_stderr=8192, label="git",
+        )
+    else:
+        p = subprocess.run([*command, *args], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, pass_fds=pass_fds)
+        rc, out, err = p.returncode, p.stdout, p.stderr
+    if rc:
+        raise RuntimeError(err.decode(errors="replace").strip() or "git failed")
+    return (out, err) if with_stderr else out
 
 
 @functools.cache
@@ -2054,12 +2213,14 @@ def fd_directory_paths_supported():
         os.close(fd)
 
 
-def capture_patch(worktree, base, run, *, deadline=None):
+def capture_patch(worktree, base, run, *, deadline=None, cancelled=None):
     """Snapshot filesystem vs base without touching either real Git index."""
-    def check_deadline():
+    def check_abort():
+        if cancelled is not None and cancelled():
+            raise RuntimeError("patch capture cancelled")
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("patch capture timed out")
-    check_deadline()
+    check_abort()
     with pin_directory(run) as directory:
         name = ".index-" + secrets.token_hex(16)
         env = child_env()
@@ -2078,10 +2239,14 @@ def capture_patch(worktree, base, run, *, deadline=None):
                     raise RuntimeError("patch index directory identity mismatch")
         try:
             def index_git(*args):
-                check_deadline()
+                check_abort()
                 check_identity()
                 try:
-                    kwargs = {"deadline": deadline} if deadline is not None else {}
+                    kwargs = {}
+                    if deadline is not None:
+                        kwargs["deadline"] = deadline
+                    if cancelled is not None:
+                        kwargs["cancelled"] = cancelled
                     return git(worktree, *args, env=env, pass_fds=(directory.fd,) if fd_paths else (), **kwargs)
                 finally:
                     check_identity()
@@ -2090,7 +2255,7 @@ def capture_patch(worktree, base, run, *, deadline=None):
             patch = index_git("diff", "--cached", "--binary", "--full-index", base, "--")
             paths = index_git("diff", "--cached", "--name-only", "-z", base, "--")
             diffstat = index_git("diff", "--cached", "--stat", base, "--").decode(errors="replace").strip()
-            check_deadline()
+            check_abort()
             atomic_bytes(directory / "result.patch", patch)
         finally:
             for suffix in ("", ".lock"):
@@ -2156,30 +2321,6 @@ def extract_candidate(tar, destination):
             raise ValueError("unsupported candidate archive entry")
 
 
-def json_equal(a, b):
-    """JSON Schema equality: booleans never equal numbers; 1 equals 1.0."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a == b
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(map(json_equal, a, b))
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(json_equal(a[k], b[k]) for k in a)
-    return type(a) is type(b) and a == b
-
-
-def json_key(value):
-    """Hashable key with JSON equality: booleans stay apart from numbers, 1 == 1.0."""
-    if isinstance(value, bool) or value is None or isinstance(value, str):
-        return (type(value).__name__, value)
-    if isinstance(value, (int, float)):
-        return ("number", value)
-    if isinstance(value, list):
-        return ("array", tuple(map(json_key, value)))
-    return ("object", frozenset((k, json_key(v)) for k, v in value.items()))
-
-
 SCHEMA_VALIDATE_MAX_VISITS = 200_000
 SCHEMA_VALIDATE_ABORT_STRIDE = 1024
 _SCHEMA_ANNOTATIONS = frozenset({
@@ -2197,6 +2338,10 @@ class SchemaValidationLimitError(ValueError):
     """Raised when schema validation exceeds its visit or depth budget; never swallowed by combinators."""
 
 
+class SchemaMismatch(ValueError):
+    """Raised only for a genuine JSON Schema instance mismatch; combinators catch only this."""
+
+
 def validate(value, schema, root=None, path="$", depth=0, *,
              max_visits=SCHEMA_VALIDATE_MAX_VISITS, deadline=None, cancelled=None, allow_pattern=True):
     """Validate the JSON Schema subset used by worker schemas; fail closed otherwise."""
@@ -2206,6 +2351,10 @@ def validate(value, schema, root=None, path="$", depth=0, *,
     check_abort = deadline is not None or cancelled is not None
     if check_abort:
         _check_local_abort(deadline, cancelled, "Local schema validation")
+    canon_cache = {}
+    enum_cache = {}
+    const_cache = {}
+    digest_cache = {}
 
     def _charge(n=1):
         nonlocal visits, next_abort_check
@@ -2216,44 +2365,57 @@ def validate(value, schema, root=None, path="$", depth=0, *,
         if visits > max_visits:
             raise SchemaValidationLimitError("schema validation limit exceeded")
 
-    def _json_equal(a, b):
-        _charge()
-        if isinstance(a, bool) or isinstance(b, bool):
-            return type(a) is type(b) and a == b
-        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-            return a == b
-        if isinstance(a, str) and isinstance(b, str):
-            if len(a) != len(b):
-                return False
-            if len(a) >= 4096:
-                _charge(len(a) // 4096)
-            return a == b
-        if isinstance(a, list) and isinstance(b, list):
-            if len(a) != len(b):
-                return False
-            return all(_json_equal(x, y) for x, y in zip(a, b))
-        if isinstance(a, dict) and isinstance(b, dict):
-            if len(a) != len(b):
-                return False
-            if a.keys() != b.keys():
-                _charge(len(a))
-                return False
-            return all(_json_equal(a[k], b[k]) for k in a)
-        return type(a) is type(b) and a == b
+    def _canonical(v):
+        vid = id(v)
+        cached = canon_cache.get(vid)
+        if cached is not None:
+            _charge()
+            return cached
+        before = visits
 
-    def _json_key(v):
-        _charge()
-        if isinstance(v, bool) or v is None:
-            return (type(v).__name__, v)
-        if isinstance(v, str):
-            if len(v) >= 4096:
-                _charge(len(v) // 4096)
-            return ("str", v)
-        if isinstance(v, (int, float)):
-            return ("number", v)
-        if isinstance(v, list):
-            return ("array", tuple(_json_key(x) for x in v))
-        return ("object", frozenset((k, _json_key(item)) for k, item in v.items()))
+        def _normalize(x):
+            _charge()
+            if x is None or isinstance(x, bool):
+                return x
+            if isinstance(x, int):
+                bits = x.bit_length()
+                if bits >= 64:
+                    _charge(bits // 3)
+                return x
+            if isinstance(x, float):
+                if not math.isfinite(x):
+                    raise ValueError("non-finite number")
+                return int(x) if x.is_integer() else x
+            if isinstance(x, str):
+                if x:
+                    _charge(len(x))
+                return x
+            if isinstance(x, list):
+                return [_normalize(item) for item in x]
+            if isinstance(x, dict):
+                out = {}
+                for k, item in x.items():
+                    if not isinstance(k, str):
+                        raise ValueError("JSON object keys must be strings")
+                    _charge(len(k) + 1)
+                    out[k] = _normalize(item)
+                return out
+            raise ValueError(f"unsupported JSON value type: {type(x).__name__}")
+
+        normalized = _normalize(v)
+        canon = json.dumps(normalized, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False, allow_nan=False)
+        already = visits - before
+        if len(canon) > already:
+            _charge(len(canon) - already)
+        canon_cache[vid] = canon
+        return canon
+
+    def _is_number(x):
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+    def _is_nonneg_int(x):
+        return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
     def _validate(val, sch, cur_path, cur_depth):
         _charge()
@@ -2262,103 +2424,206 @@ def validate(value, schema, root=None, path="$", depth=0, *,
         if sch is True:
             return
         if sch is False:
-            raise ValueError(f"{cur_path}: forbidden by schema")
+            raise SchemaMismatch(f"{cur_path}: forbidden by schema")
         if not isinstance(sch, dict):
             raise ValueError("schema must be an object or boolean")
+        if len(sch) > 1:
+            _charge(len(sch) - 1)
         unknown = set(sch) - _SCHEMA_ANNOTATIONS - _SCHEMA_SUPPORTED
         if unknown:
             raise ValueError(f"{cur_path}: unsupported schema keywords: {', '.join(sorted(unknown))}")
+        if "pattern" in sch and not allow_pattern:
+            raise ValueError(f"{cur_path}: 'pattern' is not allowed")
         if "$ref" in sch:
             ref = sch["$ref"]
             if not isinstance(ref, str) or not ref.startswith("#/"):
                 raise ValueError("only local schema references are supported")
+            parts = ref[2:].split("/")
+            _charge(len(parts))
             target = root
-            for part in ref[2:].split("/"):
-                target = target[part.replace("~1", "/").replace("~0", "~")]
+            for part in parts:
+                key = part.replace("~1", "/").replace("~0", "~")
+                if isinstance(target, dict) and key in target:
+                    target = target[key]
+                elif isinstance(target, list) and key.isascii() and key.isdigit() and int(key) < len(target):
+                    target = target[int(key)]
+                else:
+                    raise ValueError(f"{cur_path}: invalid $ref {ref!r}")
             _validate(val, target, cur_path, cur_depth + 1)
         for keyword in ("allOf", "anyOf", "oneOf", "not"):
             if keyword not in sch:
                 continue
-            variants = [sch[keyword]] if keyword == "not" else sch[keyword]
+            if keyword == "not":
+                variants = [sch[keyword]]
+            else:
+                variants = sch[keyword]
+                if not isinstance(variants, list):
+                    raise ValueError(f"{cur_path}: invalid {keyword}")
             matches = 0
             for sub in variants:
                 try:
                     _validate(val, sub, cur_path, cur_depth + 1)
                     matches += 1
-                except (SchemaValidationLimitError, RecursionError):
-                    raise
-                except ValueError:
+                except SchemaMismatch:
                     pass
             if not {"allOf": matches == len(variants), "anyOf": matches > 0,
                     "oneOf": matches == 1, "not": matches == 0}[keyword]:
-                raise ValueError(f"{cur_path}: {keyword} failed")
+                raise SchemaMismatch(f"{cur_path}: {keyword} failed")
         types = {"object": isinstance(val, dict), "array": isinstance(val, list),
                  "string": isinstance(val, str), "boolean": isinstance(val, bool), "null": val is None,
                  "integer": isinstance(val, int) and not isinstance(val, bool),
                  "number": isinstance(val, (int, float)) and not isinstance(val, bool)}
         wanted = sch.get("type")
         if wanted is not None:
-            wanted_list = wanted if isinstance(wanted, list) else [wanted]
+            if isinstance(wanted, str):
+                wanted_list = [wanted]
+            elif isinstance(wanted, list) and all(isinstance(t, str) for t in wanted):
+                wanted_list = wanted
+            else:
+                raise ValueError(f"{cur_path}: invalid type {wanted!r}")
             if len(wanted_list) > 1:
                 _charge(len(wanted_list))
-            if not any(types.get(t, False) for t in wanted_list):
-                raise ValueError(f"{cur_path}: expected {wanted}")
+            if any(t not in types for t in wanted_list):
+                raise ValueError(f"{cur_path}: unsupported type {wanted!r}")
+            if not any(types[t] for t in wanted_list):
+                raise SchemaMismatch(f"{cur_path}: expected {wanted}")
+        val_canon = None
         if "enum" in sch:
             enum_values = sch["enum"]
             if not isinstance(enum_values, list):
                 raise ValueError(f"{cur_path}: invalid enum")
-            if not any(_json_equal(val, item) for item in enum_values):
-                raise ValueError(f"{cur_path}: not in enum")
-        if "const" in sch and not _json_equal(val, sch["const"]):
-            raise ValueError(f"{cur_path}: const mismatch")
+            sch_id = id(sch)
+            enum_canons = enum_cache.get(sch_id)
+            if enum_canons is None:
+                enum_canons = [_canonical(item) for item in enum_values]
+                enum_cache[sch_id] = enum_canons
+            val_canon = _canonical(val)
+            matched = False
+            for item_canon in enum_canons:
+                _charge(len(val_canon))
+                if val_canon == item_canon:
+                    matched = True
+                    break
+            if not matched:
+                raise SchemaMismatch(f"{cur_path}: not in enum")
+        if "const" in sch:
+            sch_id = id(sch)
+            const_canon = const_cache.get(sch_id)
+            if const_canon is None:
+                const_canon = _canonical(sch["const"])
+                const_cache[sch_id] = const_canon
+            if val_canon is None:
+                val_canon = _canonical(val)
+            _charge(len(val_canon))
+            if val_canon != const_canon:
+                raise SchemaMismatch(f"{cur_path}: const mismatch")
         if isinstance(val, dict):
             req = sch.get("required")
-            if req:
-                _charge(len(req))
-            missing = set(req or ()) - set(val)
-            if missing:
-                raise ValueError(f"{cur_path}: missing {', '.join(sorted(missing))}")
+            if req is not None:
+                if not isinstance(req, list) or not all(isinstance(k, str) for k in req):
+                    raise ValueError(f"{cur_path}: invalid required")
+                if req:
+                    _charge(len(req))
+                missing = [k for k in req if k not in val]
+                if missing:
+                    raise SchemaMismatch(f"{cur_path}: missing {', '.join(sorted(set(missing)))}")
             props = sch.get("properties", {})
+            if not isinstance(props, dict):
+                raise ValueError(f"{cur_path}: invalid properties")
             additional = sch.get("additionalProperties", True)
             for key, item in val.items():
                 subschema = props.get(key, additional)
                 _validate(item, subschema, f"{cur_path}.{key}", cur_depth + 1)
-            for k, compare in (("minProperties", len(val) >= sch.get("minProperties", 0)),
-                               ("maxProperties", len(val) <= sch.get("maxProperties", len(val)))):
-                if not compare:
-                    raise ValueError(f"{cur_path}: {k} failed")
+            if "minProperties" in sch:
+                bound = sch["minProperties"]
+                if not _is_nonneg_int(bound):
+                    raise ValueError(f"{cur_path}: invalid minProperties")
+                if len(val) < bound:
+                    raise SchemaMismatch(f"{cur_path}: minProperties failed")
+            if "maxProperties" in sch:
+                bound = sch["maxProperties"]
+                if not _is_nonneg_int(bound):
+                    raise ValueError(f"{cur_path}: invalid maxProperties")
+                if len(val) > bound:
+                    raise SchemaMismatch(f"{cur_path}: maxProperties failed")
         if isinstance(val, list):
+            if "items" in sch and not isinstance(sch["items"], (dict, bool)):
+                raise ValueError(f"{cur_path}: invalid items")
             items_schema = sch.get("items", True)
             for i, item in enumerate(val):
                 _validate(item, items_schema, f"{cur_path}[{i}]", cur_depth + 1)
-            if len(val) < sch.get("minItems", 0) or len(val) > sch.get("maxItems", len(val)):
-                raise ValueError(f"{cur_path}: array length")
-            if sch.get("uniqueItems"):
-                seen_items = set()
-                for x in val:
-                    key = _json_key(x)
-                    if key in seen_items:
-                        raise ValueError(f"{cur_path}: nonunique items")
-                    seen_items.add(key)
+            if "minItems" in sch:
+                bound = sch["minItems"]
+                if not _is_nonneg_int(bound):
+                    raise ValueError(f"{cur_path}: invalid minItems")
+                if len(val) < bound:
+                    raise SchemaMismatch(f"{cur_path}: array length")
+            if "maxItems" in sch:
+                bound = sch["maxItems"]
+                if not _is_nonneg_int(bound):
+                    raise ValueError(f"{cur_path}: invalid maxItems")
+                if len(val) > bound:
+                    raise SchemaMismatch(f"{cur_path}: array length")
+            if "uniqueItems" in sch:
+                unique = sch["uniqueItems"]
+                if not isinstance(unique, bool):
+                    raise ValueError(f"{cur_path}: invalid uniqueItems")
+                if unique:
+                    seen_items = set()
+                    for x in val:
+                        xid = id(x)
+                        digest = digest_cache.get(xid)
+                        if digest is None:
+                            was_cached = xid in canon_cache
+                            canon = _canonical(x)
+                            if was_cached:
+                                _charge(len(canon))
+                            digest = hashlib.sha256(canon.encode("utf-8")).digest()
+                            digest_cache[xid] = digest
+                        else:
+                            _charge()
+                        if digest in seen_items:
+                            raise SchemaMismatch(f"{cur_path}: nonunique items")
+                        seen_items.add(digest)
         if isinstance(val, str):
-            if len(val) < sch.get("minLength", 0) or len(val) > sch.get("maxLength", len(val)):
-                raise ValueError(f"{cur_path}: string length")
+            if "minLength" in sch:
+                bound = sch["minLength"]
+                if not _is_nonneg_int(bound):
+                    raise ValueError(f"{cur_path}: invalid minLength")
+                if len(val) < bound:
+                    raise SchemaMismatch(f"{cur_path}: string length")
+            if "maxLength" in sch:
+                bound = sch["maxLength"]
+                if not _is_nonneg_int(bound):
+                    raise ValueError(f"{cur_path}: invalid maxLength")
+                if len(val) > bound:
+                    raise SchemaMismatch(f"{cur_path}: string length")
             if "pattern" in sch:
-                if not allow_pattern:
-                    raise ValueError(f"{cur_path}: 'pattern' is not allowed")
-                if not re.search(sch["pattern"], val):
-                    raise ValueError(f"{cur_path}: pattern mismatch")
+                pat = sch["pattern"]
+                if not isinstance(pat, str):
+                    raise ValueError(f"{cur_path}: invalid pattern")
+                if not re.search(pat, val):
+                    raise SchemaMismatch(f"{cur_path}: pattern mismatch")
         if types["number"]:
             if isinstance(val, float) and not math.isfinite(val):
                 raise ValueError(f"{cur_path}: non-finite number")
-            for k, bad in (("minimum", val < sch.get("minimum", val)),
-                           ("maximum", val > sch.get("maximum", val)),
-                           ("exclusiveMinimum", "exclusiveMinimum" in sch and val <= sch["exclusiveMinimum"]),
-                           ("exclusiveMaximum", "exclusiveMaximum" in sch and val >= sch["exclusiveMaximum"])):
-                if bad:
-                    raise ValueError(f"{cur_path}: {k} failed")
-            if "multipleOf" in sch and abs(val / sch["multipleOf"] - round(val / sch["multipleOf"])) > 1e-9:
-                raise ValueError(f"{cur_path}: multipleOf failed")
+            for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+                if k in sch:
+                    bound = sch[k]
+                    if not _is_number(bound) or (isinstance(bound, float) and not math.isfinite(bound)):
+                        raise ValueError(f"{cur_path}: invalid {k}")
+                    bad = (val < bound if k == "minimum" else
+                           val > bound if k == "maximum" else
+                           val <= bound if k == "exclusiveMinimum" else
+                           val >= bound)
+                    if bad:
+                        raise SchemaMismatch(f"{cur_path}: {k} failed")
+            if "multipleOf" in sch:
+                mult = sch["multipleOf"]
+                if not _is_number(mult) or (isinstance(mult, float) and not math.isfinite(mult)) or mult <= 0:
+                    raise ValueError(f"{cur_path}: invalid multipleOf")
+                if abs(val / mult - round(val / mult)) > 1e-9:
+                    raise SchemaMismatch(f"{cur_path}: multipleOf failed")
 
     _validate(value, schema, path, depth)
 
@@ -3458,9 +3723,9 @@ def process_start(pid):
             boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             return boot + ":" + start_ticks
         if sys.platform == "darwin":
-            result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+            result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
             return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
-    except (OSError, IndexError, ValueError):
+    except (OSError, IndexError, ValueError, subprocess.SubprocessError):
         pass
     return None
 
@@ -3731,9 +3996,16 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
         reason = None
         orphan = False
         position = 0
-        # A shell consult's stdout+stderr and its run/child export land in host files: cap them.
+        # Local runs' stdout+stderr (and a shell consult's run/child export) land in host files: cap them.
         streams = [(proc.stdout, out, "streams"), (proc.stderr, err, "streams")]
-        budget = {"streams": LOCAL_STREAM_BUDGET, "export": LOCAL_CHILD_BUDGET_BYTES} if meta.get("local_shell") else {}
+        is_local_run = not setup and (
+            meta.get("local_shell") or meta["lane"] == "local" or meta.get("child", {}).get("harness") == "omp"
+        )
+        budget = {}
+        if is_local_run:
+            budget["streams"] = LOCAL_STREAM_BUDGET
+        if meta.get("local_shell"):
+            budget["export"] = LOCAL_CHILD_BUDGET_BYTES
         if export_read is not None:
             export_sink = descriptors.enter_context(atomic_stream(run / "child-export.tar"))
             streams.append((os.fdopen(export_read, "rb", buffering=0), export_sink, "export"))
@@ -3867,12 +4139,26 @@ def local_configuration():
         def redirect_request(self, *args, **kwargs):
             return None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    deadline = _LOCAL_DEADLINE.get()
+    probe_timeout = 2.0
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("local vLLM endpoint check timed out")
+        probe_timeout = min(2.0, remaining)
     try:
-        with opener.open(endpoint.rstrip("/") + "/models", timeout=2) as response:
-            models = json.load(response)
+        with opener.open(endpoint.rstrip("/") + "/models", timeout=probe_timeout) as response:
+            raw = response.read(LOCAL_RESULT_BYTES + 1)
+            if len(raw) > LOCAL_RESULT_BYTES:
+                raise RuntimeError("local vLLM /models response exceeds size limit")
+            models = json.loads(raw)
         if model not in {m.get("id") for m in models.get("data", [])}:
             raise RuntimeError("configured model not served")
+    except TimeoutError:
+        raise
     except Exception as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("local vLLM endpoint check timed out") from exc
         raise RuntimeError(f"local vLLM endpoint is not answering: {exc}") from exc
     return model, endpoint
 
@@ -4289,15 +4575,16 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {args.timeout:g} seconds. Network: {network_note}.\n"
         cwd = repo
         if lane in WORKER_LANES:
-            base = git(repo, "rev-parse", "--verify", (args.base or "HEAD") + "^{commit}").decode().strip()
+            git_kw = {"deadline": deadline, "cancelled": is_cancelled} if omp else {}
+            base = git(repo, "rev-parse", "--verify", (args.base or "HEAD") + "^{commit}", **git_kw).decode().strip()
             meta["base"] = base
             worktree_root = args.worktree_root
             worktree_root.mkdir(parents=True, exist_ok=True)
             cwd = args.worker_path
             meta.update(worktree=str(cwd), worktree_root=str(worktree_root))
             atomic_json(run / "meta.json", meta)
-            git(repo, "worktree", "add", "--detach", str(cwd), base)
-            meta["ignored_base"] = sorted(ignored_files(cwd))
+            git(repo, "worktree", "add", "--detach", str(cwd), base, **git_kw)
+            meta["ignored_base"] = sorted(ignored_files(cwd, **git_kw))
         if lane == "audit":
             candidate = args.candidate
             meta["base"] = candidate
@@ -4345,7 +4632,13 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         prompt += "\nOutput schema:\n" + json.dumps(schema) + "\n"
         atomic_bytes(run / "prompt.md", prompt.encode())
         if omp:
-            meta["model"], endpoint = local_configuration()
+            _check_local_abort(deadline, is_cancelled, "Local setup")
+            deadline_token = _LOCAL_DEADLINE.set(deadline)
+            try:
+                meta["model"], endpoint = local_configuration()
+            finally:
+                _LOCAL_DEADLINE.reset(deadline_token)
+            _check_local_abort(deadline, is_cancelled, "Local sandbox setup")
             # Explicitly pin all auxiliary roles, disable external discovery and URL
             # reads, and expose only basic coding tools. No fallback, hooks or cloud selector.
             overlay = run / "local.yml"
@@ -4374,6 +4667,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     shell=meta["local_shell"], deadline=deadline,
                     cancelled=is_cancelled,
                 )
+            _check_local_abort(deadline, is_cancelled, "Local launch")
             if meta.get("local_shell"):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -4391,7 +4685,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 "@" + str(run / "prompt.md"),
             ]
             meta["sandbox_probe_ok"] = True
+            _check_local_abort(deadline, is_cancelled, "Local pre-launch profile snapshot")
             meta["profile_snapshot_before"] = profile_snapshot()
+            _check_local_abort(deadline, is_cancelled, "Local launch")
         elif harness == "claude":
             command = ["claude", "-p", "--safe-mode", "--model", model, "--effort", effort,
                        "--tools", "Read,Grep,Glob,WebSearch,WebFetch",
@@ -4456,6 +4752,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["ignored_base"] = sorted(ignored_files(cwd))
             atomic_json(run / "meta.json", meta)
         if not terminal:
+            if omp:
+                _check_local_abort(deadline, is_cancelled, "Local launch")
             child_code, terminal = execute(command, cwd, run, meta, deadline, interrupted,
                                            runner_lock=runner_lock, slot_lock=slot)
             if meta.get("local_shell") and terminal is None and child_code == LOCAL_OMP_TIMEOUT_EXIT:
@@ -4472,10 +4770,11 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     meta["error"] = meta.get("error") or issue
             # Persist the partial patch before reading any worker-produced
             # transcript/result, even when verification later fails.
-            if not (omp and time.monotonic() >= deadline):
-                capture_worker_patch(meta, run, deadline=deadline if omp else None)
-            if omp and time.monotonic() >= deadline:
-                raise TimeoutError("Local patch capture timed out")
+            if not (omp and (is_cancelled() or time.monotonic() >= deadline)):
+                capture_worker_patch(meta, run, deadline=deadline if omp else None,
+                                     cancelled=is_cancelled if omp else None)
+            if omp:
+                _check_local_abort(deadline, is_cancelled, "Local patch capture")
             read_token = WORKER_READ_BYTES.set(0)
             raw_result = None
             if harness == "codex":
@@ -4572,7 +4871,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             return final_mono is not None
 
         if not check_final_deadline():
-            capture_worker_patch(meta, run, deadline=deadline if omp else None)
+            capture_worker_patch(meta, run, deadline=deadline if omp else None,
+                                 cancelled=is_cancelled if omp else None)
         if meta.get("patch_error"):
             issue = "patch capture failed: " + meta["patch_error"]
             if issue not in meta["verification"]["issues"]:
@@ -4586,33 +4886,43 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     raise RuntimeError("local profile inputs changed")
             except Exception as exc:
                 meta["verification"]["issues"].append("profile integrity: " + str(exc))
-        cancelled_now = is_cancelled()
-        has_issue = omp and (
-            bool(meta["verification"]["issues"])
-            or (meta["verification"] is not initial_verification
-                and meta["verification"].get("sandbox_ok") is not True)
-        )
-        # Single final decision point: last computation before the atomic receipt write.
-        state, decided_at, late = decide_receipt_state(
-            terminal,
-            local=omp,
-            has_issue=has_issue,
-            omp_timeout=omp and omp_max_time_reached,
-            cancelled=cancelled_now,
-            start_mono=start_mono,
-            start_utc=start_utc,
-            deadline=deadline,
-            deadline_utc=deadline_utc,
-            now_mono=final_mono,
-        )
+        # Single final decision point: any answer-discarding cleanup happens before
+        # the final decision, so no filesystem work occurs between deciding and writing meta.json.
+        cleaned_result = False
+        while True:
+            cancelled_now = is_cancelled()
+            has_issue = omp and (
+                bool(meta["verification"]["issues"])
+                or (meta["verification"] is not initial_verification
+                    and meta["verification"].get("sandbox_ok") is not True)
+            )
+            state, decided_at, late = decide_receipt_state(
+                terminal,
+                local=omp,
+                has_issue=has_issue,
+                omp_timeout=omp and omp_max_time_reached,
+                cancelled=cancelled_now,
+                start_mono=start_mono,
+                start_utc=start_utc,
+                deadline=deadline,
+                deadline_utc=deadline_utc,
+                now_mono=final_mono,
+            )
+            discards_answer = lane != "audit" and (state == "timeout" or (omp and state not in {"ok", "blockers"}))
+            if discards_answer:
+                result = None
+                if not cleaned_result:
+                    cleaned_result = True
+                    with contextlib.suppress(OSError):
+                        (run / "result.json").unlink()
+                    if final_mono is not None:
+                        final_mono = max(final_mono, time.monotonic())
+                    continue
+            break
         if omp and late and state == "unverified":
             meta["error"] = "run deadline exceeded; consistency not checked"
         elif state == "timeout" and late and not meta.get("error"):
             meta["error"] = "Run deadline exceeded before finalization"
-        if lane != "audit" and (state == "timeout" or (omp and state not in {"ok", "blockers"})):
-            result = None
-            with contextlib.suppress(OSError):
-                (run / "result.json").unlink()
         meta.update(state=state, decided_at=decided_at, ended_at=decided_at, exit_code=child_code)
         atomic_json(run / "meta.json", meta)
         if lane == "audit":
@@ -4632,22 +4942,27 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     return 0 if meta["state"] == "ok" else 1
 
 
-def capture_worker_patch(meta, run, *, deadline=None):
+def capture_worker_patch(meta, run, *, deadline=None, cancelled=None):
     if not meta.get("worktree") or not Path(meta["worktree"]).is_dir():
         return
     # A successful pre-verification capture is final: no worker runs afterward.
     if meta.get("patch_captured"):
         return
+    if cancelled is not None and cancelled():
+        return
     if deadline is not None and time.monotonic() >= deadline:
         return
     try:
         meta["changed_paths"], meta["diffstat"] = capture_patch(
-            meta["worktree"], meta["base"], run, deadline=deadline
+            meta["worktree"], meta["base"], run, deadline=deadline, cancelled=cancelled
         )
+        if cancelled is not None and cancelled():
+            return
         if deadline is not None and time.monotonic() >= deadline:
             return
         meta["ignored_new_files"] = sorted(
-            ignored_files(meta["worktree"], deadline=deadline) - set(meta.get("ignored_base", []))
+            ignored_files(meta["worktree"], deadline=deadline, cancelled=cancelled)
+            - set(meta.get("ignored_base", []))
         )
         meta["patch_captured"] = True
     except TimeoutError:
@@ -4655,6 +4970,8 @@ def capture_worker_patch(meta, run, *, deadline=None):
             return
         raise
     except Exception as exc:
+        if isinstance(exc, RuntimeError) and cancelled is not None and cancelled():
+            return
         meta["patch_error"] = str(exc)
         meta["verification"]["issues"].append("patch capture failed: " + str(exc))
 

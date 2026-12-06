@@ -10886,3 +10886,472 @@ def test_scope_probe_returns_promptly_on_cancel_and_kills_process_group(tmp_path
         with contextlib.suppress(OSError):
             os.kill(child_pid, 9)
     assert not alive, f"scope probe child pid {child_pid} survived probe cancellation"
+
+
+# --- Release-audit round-8 repair tests ---
+
+def test_validate_canonical_equality_enum_precompute_colliding_keys_and_work_bound():
+    # Audit-8 item 1: canonicalization replaces builtin JSON equality/hashing;
+    # enum/const canonical forms are precomputed once per schema node; uniqueItems uses SHA-256 digests;
+    # auditor's two shapes stay within budget or fail with SchemaValidationLimitError;
+    # total work is bounded by a small multiple of (schema bytes + answer bytes).
+    assert not hasattr(runner, "json_equal")
+    assert not hasattr(runner, "json_key")
+
+    # JSON Schema equality: 1 != True, 0 != False, 1 == 1.0, 0 == -0.0, 10**20 == 1e20.
+    for val, target, equal in [
+        (1, True, False), (0, False, False), (1, 1.0, True), (0, -0.0, True),
+        (10**20, 1e20, True), ({"b": 1.0, "a": [0, True]}, {"a": [-0.0, True], "b": 1}, True),
+        ({"a": 1}, {"a": True}, False),
+    ]:
+        for schema in ({"const": target}, {"enum": [target]}):
+            if equal:
+                runner.validate(val, schema)
+            else:
+                with pytest.raises(runner.SchemaMismatch):
+                    runner.validate(val, schema)
+        if equal:
+            with pytest.raises(runner.SchemaMismatch, match="nonunique"):
+                runner.validate([val, target], {"uniqueItems": True})
+        else:
+            runner.validate([val, target], {"uniqueItems": True})
+
+    # Auditor shape 1: 45 records vs a 100-value enum of 50-field objects.
+    enum_objs = [{f"f{j:02d}": (i if j == 49 else j) for j in range(50)} for i in range(100)]
+    enum_schema = {"type": "array", "items": {"enum": enum_objs}}
+    # Non-matching record fails on record 0 with SchemaMismatch within budget (no hidden dict comparisons).
+    mismatch_records = [{f"f{j:02d}": (999 if j == 49 else j) for j in range(50)} for _ in range(45)]
+    started = time.monotonic()
+    with pytest.raises(runner.SchemaMismatch, match="not in enum"):
+        runner.validate(mismatch_records, enum_schema)
+    assert time.monotonic() - started < 2.0
+    # 45 records matching the 100th entry exhausts the 200,000 work budget -> SchemaValidationLimitError.
+    last_match_records = [dict(enum_objs[99]) for _ in range(45)]
+    started = time.monotonic()
+    with pytest.raises(runner.SchemaValidationLimitError, match="schema validation limit exceeded"):
+        runner.validate(last_match_records, enum_schema)
+    assert time.monotonic() - started < 2.0
+    # 45 mismatching records inside anyOf (so every record tries all 100 enum values)
+    # also hits SchemaValidationLimitError rather than doing uncharged dict-key comparisons.
+    anyof_enum_schema = {"type": "array", "items": {"anyOf": [{"enum": enum_objs}, {"type": "object"}]}}
+    started = time.monotonic()
+    with pytest.raises(runner.SchemaValidationLimitError, match="schema validation limit exceeded"):
+        runner.validate(mismatch_records, anyof_enum_schema)
+    assert time.monotonic() - started < 2.0
+    # First-entry matches reuse precomputed enum canonical forms and stay within budget.
+    first_match_records = [dict(enum_objs[0]) for _ in range(45)]
+    runner.validate(first_match_records, enum_schema)
+
+    # Auditor shape 2: 1,000 integers whose old ("number", x) keys all collide in hash().
+    m61 = (1 << 61) - 1
+    colliding = [k * m61 for k in range(1, 1001)]
+    assert len({hash(("number", x)) for x in colliding}) == 1
+    started = time.monotonic()
+    runner.validate(colliding, {"type": "array", "uniqueItems": True})
+    assert time.monotonic() - started < 2.0
+    with pytest.raises(runner.SchemaMismatch, match="nonunique"):
+        runner.validate(colliding + [colliding[500]], {"type": "array", "uniqueItems": True})
+
+    # Total work of a validation is bounded by a small multiple of (schema bytes + answer bytes).
+    big_dict = {f"k{i:04d}": i for i in range(1500)}
+    const_obj = {f"f{j:02d}": f"val-{j}" for j in range(50)}
+    work_cases = [
+        (colliding, {"type": "array", "uniqueItems": True}),
+        (enum_objs[99], {"enum": enum_objs}),
+        (dict(const_obj), {"const": const_obj}),
+        (big_dict, {"anyOf": [{"required": [f"missing_{i}"]} for i in range(50)] + [{"type": "object"}]}),
+        ({"paths": ["a.py"], "checks_run": ["pytest"], "summary": "ok", "blockers": []}, runner.RESULT_SCHEMA),
+        ({"verdict": "PASS", "candidate": "a" * 40, "findings": [], "missing_evidence": [], "summary": "ok"},
+         runner.AUDIT_SCHEMA),
+    ]
+    for answer, schema in work_cases:
+        total_bytes = len(json.dumps(schema, separators=(",", ":")).encode()) + len(
+            json.dumps(answer, separators=(",", ":")).encode()
+        )
+        runner.validate(answer, schema, max_visits=4 * total_bytes)
+
+
+def test_validate_not_unsupported_keyword_is_error_not_success(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys
+):
+    # Audit-8 item 2: unsupported keyword inside 'not' raises an error, never succeeds;
+    # in a Local consult this yields unverified.
+    schema = {"not": {"contains": {"type": "integer"}}}
+    with pytest.raises(ValueError, match="unsupported schema keywords: contains") as exc_info:
+        runner.validate([1], schema)
+    assert not isinstance(exc_info.value, runner.SchemaMismatch)
+
+    # Genuine mismatch inside 'not' still succeeds, and direct mismatch raises SchemaMismatch(ValueError).
+    runner.validate([1], {"not": {"type": "string"}})
+    with pytest.raises(runner.SchemaMismatch):
+        runner.validate([1], {"type": "string"})
+
+    # End-to-end Local consult with {"not": {"contains": {"type": "integer"}}} -> unverified.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    schema_file = tmp_path / "not-contains.json"
+    schema_file.write_text(json.dumps(schema))
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    model = "test-local"
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": "[1]"}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-not-contains"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-not-contains.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / "runs-not-contains"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--schema", str(schema_file), "--timeout", "30", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    assert out["meta"]["state"] == "unverified" and out["result"] is None
+    assert not (run_dir / "result.json").exists()
+    assert any("unsupported schema keywords: contains" in i for i in out["meta"]["verification"]["issues"])
+
+
+def _deep_list():
+    head = []
+    cur = head
+    for _ in range(sys.getrecursionlimit() + 50):
+        nxt = []
+        cur.append(nxt)
+        cur = nxt
+    return head
+
+
+def _deep_schema(depth):
+    node = {"type": "string"}
+    for _ in range(depth):
+        node = {"allOf": [node]}
+    return node
+
+
+@pytest.mark.parametrize("combinator", ["allOf", "anyOf", "oneOf", "not"])
+@pytest.mark.parametrize("case_name,make_case", [
+    ("unsupported_keyword", lambda: ([1], {"contains": {"type": "integer"}}, ValueError, "unsupported schema keywords", {})),
+    ("non_local_ref", lambda: (1, {"$ref": "https://example.invalid/s.json"}, ValueError, "only local schema references", {})),
+    ("missing_ref", lambda: (1, {"$ref": "#/$defs/does_not_exist"}, ValueError, r"invalid \$ref", {})),
+    ("non_object_schema", lambda: (1, 123, ValueError, "schema must be an object or boolean", {})),
+    ("disallowed_pattern", lambda: ("abc", {"type": "string", "pattern": "^a+$"}, ValueError, "'pattern' is not allowed",
+                                    {"allow_pattern": False})),
+    ("invalid_enum", lambda: (1, {"enum": "not-a-list"}, ValueError, "invalid enum", {})),
+    ("invalid_required", lambda: ({}, {"required": 123}, ValueError, "invalid required", {})),
+    ("invalid_items", lambda: ([], {"items": [{"type": "integer"}]}, ValueError, "invalid items", {})),
+    ("invalid_type", lambda: (1, {"type": "bogus"}, ValueError, "unsupported type", {})),
+    ("visit_limit", lambda: (list(range(30)), {"type": "array", "items": {"type": "integer"}},
+                             runner.SchemaValidationLimitError, "schema validation limit exceeded", {"max_visits": 15})),
+    ("depth_limit", lambda: ("ok", _deep_schema(101), runner.SchemaValidationLimitError, "schema recursion limit", {})),
+    ("recursion_error", lambda: (d := _deep_list(), {"const": d}, RecursionError, None, {})),
+    ("deadline_expired", lambda: (1, {"type": "integer"}, TimeoutError, "timed out",
+                                  {"deadline": time.monotonic() - 1.0})),
+    ("cancelled", lambda: (1, {"type": "integer"}, RuntimeError, "cancelled", {"cancelled": lambda: True})),
+    ("non_finite", lambda: (float("nan"), {"type": "number"}, ValueError, "non-finite", {})),
+])
+def test_validate_combinators_propagate_every_non_mismatch_error(combinator, case_name, make_case):
+    # Audit-8 item 2: every non-mismatch error propagates out of allOf/anyOf/oneOf/not.
+    val, subschema, exc_type, match, kwargs = make_case()
+    wrapper = {combinator: subschema} if combinator == "not" else {combinator: [subschema]}
+    with pytest.raises(exc_type, match=match) as exc_info:
+        runner.validate(val, wrapper, **kwargs)
+    assert not isinstance(exc_info.value, runner.SchemaMismatch), (combinator, case_name, exc_info.value)
+
+
+def test_local_stub_git_sleeping_past_deadline_is_killed_and_publishes_unverified(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, capsys
+):
+    # Audit-8 item 3: every git subprocess started after a Local run begins is bounded by remaining
+    # deadline and captured output, killed on expiry/cancel, and expiry publishes unverified promptly.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+
+    real_git = shutil.which("git")
+    assert real_git
+    trigger = tmp_path / "sleep-git.trigger"
+    child_pid_file = tmp_path / "stub-git-child.pid"
+    stub_dir = tmp_path / "stub-bin"
+    stub_dir.mkdir()
+    stub_git = stub_dir / "git"
+    stub_git.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, subprocess, sys, time\n"
+        f"trigger = pathlib.Path({str(trigger)!r})\n"
+        f"pid_file = pathlib.Path({str(child_pid_file)!r})\n"
+        "if trigger.exists() and any(a in ('diff', 'add', 'ls-files') for a in sys.argv[1:]):\n"
+        "    p = subprocess.Popen(['sleep', '30'])\n"
+        "    pid_file.write_text(str(p.pid))\n"
+        "    time.sleep(30)\n"
+        f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n"
+    )
+    stub_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        (Path(cwd) / "keep.txt").write_text("edited\n")
+        trigger.write_text("sleep\n")
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / "runs-stub-git-sleep"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    started = time.monotonic()
+    code = runner.main(["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "1.0", "--json"])
+    elapsed = time.monotonic() - started
+    assert elapsed < 5.0, f"runner waited too long on sleeping git: {elapsed:.2f}s"
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["state"] == "unverified" and out["meta"]["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
+    assert out["result"] is None and not (run_dir / "result.json").exists()
+    assert not (run_dir / "result.patch").exists()
+
+    # The stub git's child process must have been killed with its process group.
+    assert child_pid_file.exists()
+    child_pid = int(child_pid_file.read_text().strip())
+
+    def pid_alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        if sys.platform.startswith("linux"):
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text()
+                if stat_text[stat_text.rfind(")") + 2:].split()[0] == "Z":
+                    return False
+            except (OSError, IndexError):
+                return False
+        return True
+
+    deadline_dead = time.monotonic() + 2.0
+    while time.monotonic() < deadline_dead and pid_alive(child_pid):
+        time.sleep(0.02)
+    if pid_alive(child_pid):
+        with contextlib.suppress(OSError):
+            os.kill(child_pid, 9)
+        pytest.fail(f"stub git child pid {child_pid} survived deadline kill")
+
+    # Bounded captured output and cancellation on _run_bounded_command.
+    with pytest.raises(ValueError, match="output exceeded"):
+        runner._run_bounded_command(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 65536)"],
+            deadline=time.monotonic() + 10, max_stdout=4096, label="git",
+        )
+    cancel_flag = [False]
+    import threading
+    t = threading.Timer(0.15, lambda: cancel_flag.__setitem__(0, True))
+    t.start()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            runner._run_bounded_command(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                deadline=time.monotonic() + 30, cancelled=lambda: cancel_flag[0], label="git",
+            )
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        t.cancel()
+
+
+@pytest.mark.parametrize("lane", ["ask", "local"])
+@pytest.mark.parametrize("expire_during", ["sandbox_setup", "profile_snapshot"])
+def test_local_setup_returning_after_deadline_skips_profile_snapshot_and_execute(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, capsys, lane, expire_during
+):
+    # Audit-8 item 4: deadline is checked immediately before initial profile_snapshot() and before execute();
+    # setup returning after deadline performs neither profile_snapshot nor execute and publishes unverified.
+    import datetime as dt
+
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    clock = [10000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    def slow_sandbox(*args, **kwargs):
+        if expire_during == "sandbox_setup":
+            clock[0] += 20.0  # cross 10s deadline right before returning from setup
+        return ["bwrap", "--ro-bind", "/", "/"]
+
+    monkeypatch.setattr(runner, "local_sandbox", slow_sandbox)
+    monkeypatch.setattr(runner, "probe_scope", lambda **kw: None)
+
+    snap_calls = [0]
+    def counting_snapshot():
+        snap_calls[0] += 1
+        if expire_during == "profile_snapshot":
+            clock[0] += 20.0  # cross 10s deadline during initial profile_snapshot
+        return {"local_profile_inputs": {"config.yml": "clean"}}
+
+    exec_calls = [0]
+    def forbidden_execute(*args, **kwargs):
+        exec_calls[0] += 1
+        return 0, None
+
+    monkeypatch.setattr(runner, "profile_snapshot", counting_snapshot)
+    monkeypatch.setattr(runner, "execute", forbidden_execute)
+
+    runs_dir = tmp_path / f"runs-setup-late-{lane}-{expire_during}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    argv = (
+        ["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10", "--json"]
+        if lane == "ask"
+        else ["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10", "--json"]
+    )
+    code = runner.main(argv)
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert exec_calls[0] == 0, "execute() must not start after deadline"
+    if expire_during == "sandbox_setup":
+        assert snap_calls[0] == 0, f"profile_snapshot() must not run after late setup (got {snap_calls[0]})"
+        assert "profile_snapshot_before" not in meta
+    else:
+        assert snap_calls[0] == 1, f"post-run profile_snapshot() must not run after late snapshot (got {snap_calls[0]})"
+        assert "profile_snapshot_after" not in meta
+    assert meta["state"] == "unverified" and out["meta"]["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
+    assert dt.datetime.fromisoformat(meta["decided_at"]) > dt.datetime.fromisoformat(meta["deadline_at"])
+    assert out["result"] is None and not (run_dir / "result.json").exists()
+
+
+def test_local_result_cleanup_crossing_deadline_redecides_unverified_after_cleanup(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys
+):
+    # Audit-8 item 5: result.json cleanup for a discarding state happens before the final decision;
+    # if cleanup crosses the deadline, the runner re-decides -> unverified with decided_at after cleanup
+    # and no filesystem work between the final decision and the receipt write.
+    import datetime as dt
+
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    model = "test-local"
+    payload = {"paths": ["a.py"], "checks_run": [], "summary": "timed-out answer", "blockers": []}
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-clean-late"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    clock = [11000.0]
+    trace = []
+
+    def traced_monotonic():
+        trace.append(("monotonic", clock[0]))
+        return clock[0]
+
+    real_unlink = runner.DirPath.unlink
+    def slow_result_unlink(self):
+        real_unlink(self)
+        if self.name == "result.json":
+            clock[0] = 11015.0  # cross the 10s deadline (11010.0) during result.json cleanup
+            trace.append(("unlink_result", clock[0]))
+
+    real_atomic_json = runner.atomic_json
+    def traced_atomic_json(path, value):
+        if str(path).endswith("meta.json") and isinstance(value, dict) and value.get("state") != "running":
+            trace.append(("atomic_terminal_meta", clock[0]))
+        return real_atomic_json(path, value)
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-clean-late.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        clock[0] = 11008.0  # on time before cleanup (deadline is 11010.0)
+        return runner.LOCAL_OMP_TIMEOUT_EXIT, None
+
+    monkeypatch.setattr(runner.time, "monotonic", traced_monotonic)
+    monkeypatch.setattr(runner.DirPath, "unlink", slow_result_unlink)
+    monkeypatch.setattr(runner, "atomic_json", traced_atomic_json)
+    monkeypatch.setattr(runner, "execute", _exec)
+
+    runs_dir = tmp_path / "runs-cleanup-late"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--timeout", "10", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["state"] == "unverified" and out["meta"]["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
+    assert out["result"] is None and not (run_dir / "result.json").exists()
+    started_at = dt.datetime.fromisoformat(meta["started_at"])
+    decided_at = dt.datetime.fromisoformat(meta["decided_at"])
+    deadline_at = dt.datetime.fromisoformat(meta["deadline_at"])
+    assert decided_at > deadline_at
+    assert (decided_at - started_at).total_seconds() >= 15.0
+    # Unlink happened strictly before the final monotonic decision and terminal receipt write.
+    unlink_idx = next(i for i, (ev, _) in enumerate(trace) if ev == "unlink_result")
+    term_idx = next(i for i, (ev, _) in enumerate(trace) if ev == "atomic_terminal_meta")
+    assert unlink_idx < term_idx
+    assert trace[term_idx - 1] == ("monotonic", 11015.0), trace[unlink_idx:term_idx + 1]

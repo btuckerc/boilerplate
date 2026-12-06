@@ -3578,13 +3578,8 @@ def verify_local(run, meta, *, deadline=None, cancelled=None):
         ).strip()
         if len(text.encode()) > 4 * LOCAL_RESULT_BYTES:
             raise ValueError("Local reply size limit exceeded")
-        text = extract_local_answer(text)
-        # The answer is worker-written: bound its size and nesting before re-serializing it.
-        if len(text.encode()) > LOCAL_RESULT_BYTES:
-            raise ValueError("Local result size limit exceeded")
-        result = strict_json.decode(text)
-        if json_depth(result) > LOCAL_RESULT_DEPTH:
-            raise ValueError("Local result nesting limit exceeded")
+        # The answer is worker-written: extraction bounds its size, syntax, and nesting.
+        result = extract_local_answer(text)
         _check_local_abort(deadline, cancelled, "Local verification")
         atomic_json(run / "result.json", result)
     except TimeoutError:
@@ -3644,130 +3639,100 @@ LOCAL_RESULT_BYTES = 1024 * 1024
 LOCAL_RESULT_DEPTH = 32
 LOCAL_EXTRACT_MAX_ATTEMPTS = 4096
 LOCAL_EXTRACT_MAX_BYTES = 64 * 1024 * 1024
-_NEXT_NON_HSPACE = re.compile(r"[\n\S]")
 
 
-def _last_fenced_block_with_end(text):
-    """Return (stripped_body, close_end) of the last ``` or ```json fenced block, in O(len(text)) time."""
-    last = None
-    last_end = None
-    n = len(text)
-    pos = 0
-    while pos < n:
-        i = text.find("```", pos)
-        if i == -1:
-            break
-        j = i + 3
-        if text.startswith("json", j):
-            j += 4
-        m = _NEXT_NON_HSPACE.search(text, j)
-        if m is None:
-            break
-        k = m.start()
-        if text[k] != "\n":
-            pos = k
-            continue
-        body_start = k + 1
-        close = text.find("\n```", body_start)
-        if close == -1:
-            break
-        last = text[body_start:close].strip()
-        last_end = close + 4
-        pos = last_end
-    return last, last_end
+def extract_local_answer(reply):
+    """Extract and decode the JSON value ending a Local reply without regex backtracking."""
+    s = reply.strip()
+    if not s:
+        raise ValueError("Local answer could not be extracted: empty reply")
 
-
-def _extract_trailing_raw_json(text):
-    """Return a trailing raw JSON object/array starting on a line, within bounds."""
-    if not text.endswith(("}", "]")):
-        return None
-    opener = "{" if text.endswith("}") else "["
-    n = len(text)
-    floor = max(0, n - LOCAL_RESULT_BYTES)
-    candidates = []
-    pos = text.find("\n")
-    while pos != -1:
-        line_start = pos + 1
-        if line_start < n and line_start >= floor:
-            ch = text[line_start]
-            if ch == opener:
-                candidates.append(line_start)
-            elif ch != "\n" and ch.isspace():
-                m = _NEXT_NON_HSPACE.search(text, line_start)
-                if m is not None and text[m.start()] == opener:
-                    candidates.append(m.start())
-        pos = text.find("\n", line_start)
-
-    attempts = 0
-    work_bytes = 0
-    for idx in reversed(candidates):
-        if attempts >= LOCAL_EXTRACT_MAX_ATTEMPTS or work_bytes >= LOCAL_EXTRACT_MAX_BYTES:
-            raise ValueError("Local answer extraction limit exceeded")
-        attempts += 1
+    # 1. Whole reply is a single JSON value within the size and depth limits.
+    if len(s) <= LOCAL_RESULT_BYTES and len(s.encode()) <= LOCAL_RESULT_BYTES:
         try:
-            _, end = strict_json.raw_decode(text, idx)
-        except json.JSONDecodeError as exc:
-            work_bytes += max(1, (exc.pos - idx) if exc.pos >= idx else (n - idx))
-            continue
+            value = strict_json.decode(s)
         except (ValueError, RecursionError):
-            work_bytes += n - idx
-            continue
-        work_bytes += max(1, end - idx)
-        if end == n:
-            if len(text[idx:].encode()) > LOCAL_RESULT_BYTES:
-                raise ValueError("Local result size limit exceeded")
-            return text[idx:]
-    return None
+            pass
+        else:
+            if json_depth(value) > LOCAL_RESULT_DEPTH:
+                raise ValueError("Local answer could not be extracted: result nesting limit exceeded")
+            return value
 
-
-def extract_local_answer(text):
-    """Extract the final JSON answer from a Local reply without regex backtracking."""
-    # Whole fence, raw object, fenced block (failing closed on trailing non-JSON text),
-    # or no-fence prose followed by a trailing raw JSON value.
-    if text.startswith("```") and text.endswith("```") and len(text) >= 6 and "\n```" not in text[:-3]:
-        body = text[3:-3]
-        if body.startswith("json"):
-            body = body[4:]
-        return body.strip()
-    if text.startswith("{"):
-        return text
-    fenced, fence_end = _last_fenced_block_with_end(text)
-    if fenced is not None:
-        trailing = text[fence_end:].strip()
-        if not trailing:
-            return fenced
-        if len(trailing.encode()) <= LOCAL_RESULT_BYTES:
-            try:
-                value = strict_json.decode(trailing)
-            except (ValueError, RecursionError):
-                pass
-            else:
-                if json_depth(value) <= LOCAL_RESULT_DEPTH:
-                    return trailing
-        raise ValueError("Local answer is ambiguous: text follows the last fenced block")
-    if "```" in text:
-        return text
-    if text.endswith(("}", "]")):
-        trailing = _extract_trailing_raw_json(text)
-        if trailing is not None:
-            return trailing
-    else:
-        last_nl = text.rfind("\n")
-        if last_nl != -1:
-            idx = last_nl + 1
-            while idx < len(text) and text[idx] in " \t\r":
-                idx += 1
-            if idx < len(text):
-                if len(text[idx:].encode()) > LOCAL_RESULT_BYTES:
-                    raise ValueError("Local result size limit exceeded")
+    # 2. Reply ends with a closing ``` fence line: scan backward for the opening fence line.
+    if s.endswith("\n```"):
+        pos = len(s) - 4
+        while pos > 0:
+            prev_nl = s.rfind("\n", 0, pos)
+            line_start = prev_nl + 1
+            if s.startswith("```", line_start):
+                if s[line_start:pos].rstrip(" \t\r") not in ("```", "```json"):
+                    raise ValueError("Local answer could not be extracted: invalid opening fence")
+                body = s[pos + 1 : len(s) - 4].strip()
+                if len(body) > LOCAL_RESULT_BYTES or len(body.encode()) > LOCAL_RESULT_BYTES:
+                    raise ValueError("Local answer could not be extracted: result size limit exceeded")
                 try:
-                    _, end = strict_json.raw_decode(text, idx)
+                    value = strict_json.decode(body)
                 except (ValueError, RecursionError):
-                    pass
+                    raise ValueError("Local answer could not be extracted: invalid fenced JSON") from None
+                if json_depth(value) > LOCAL_RESULT_DEPTH:
+                    raise ValueError("Local answer could not be extracted: result nesting limit exceeded")
+                return value
+            if prev_nl == -1:
+                break
+            pos = prev_nl
+        raise ValueError("Local answer could not be extracted: missing opening fence")
+
+    # 3. Reply ends with } or ]: bounded backward search over line starts with the matching opener.
+    if s.endswith(("}", "]")):
+        opener = "{" if s.endswith("}") else "["
+        n = len(s)
+        attempts = work_bytes = tail_bytes = 0
+        pos = n
+        while pos > 0:
+            nl = s.rfind("\n", 0, pos)
+            if nl == -1:
+                break
+            line_start = nl + 1
+            line_bytes = len(s[line_start:pos].encode())
+            if line_start < pos:
+                ch = s[line_start]
+                if ch == opener:
+                    idx = line_start
+                    cand_bytes = tail_bytes + line_bytes
+                elif ch.isspace():
+                    idx = pos - len(s[line_start:pos].lstrip())
+                    if idx < pos and s[idx] == opener:
+                        cand_bytes = tail_bytes + len(s[idx:pos].encode())
+                    else:
+                        idx = -1
                 else:
-                    if end == len(text):
-                        return text[idx:]
-    return text
+                    idx = -1
+                if idx != -1:
+                    if cand_bytes > LOCAL_RESULT_BYTES:
+                        raise ValueError("Local answer could not be extracted: result size limit exceeded")
+                    if attempts >= LOCAL_EXTRACT_MAX_ATTEMPTS or work_bytes >= LOCAL_EXTRACT_MAX_BYTES:
+                        raise ValueError("Local answer could not be extracted: extraction limit exceeded")
+                    attempts += 1
+                    try:
+                        value, end = strict_json.raw_decode(s, idx)
+                    except json.JSONDecodeError as exc:
+                        work_bytes += max(1, (exc.pos - idx) if exc.pos >= idx else (n - idx))
+                    except (ValueError, RecursionError):
+                        work_bytes += n - idx
+                    else:
+                        work_bytes += max(1, end - idx)
+                        if end == n:
+                            if json_depth(value) > LOCAL_RESULT_DEPTH:
+                                raise ValueError("Local answer could not be extracted: result nesting limit exceeded")
+                            return value
+            tail_bytes += line_bytes + 1
+            if tail_bytes > LOCAL_RESULT_BYTES:
+                raise ValueError("Local answer could not be extracted: result size limit exceeded")
+            pos = nl
+        raise ValueError("Local answer could not be extracted: no trailing JSON value")
+
+    # 4. Anything else fails closed.
+    raise ValueError("Local answer could not be extracted: reply does not end with a JSON value")
 
 
 def json_depth(value):

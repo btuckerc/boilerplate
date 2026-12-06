@@ -4738,9 +4738,19 @@ def test_verify_local_extraction_is_master_plus_prose_then_raw(tmp_path, text, s
     assert json.loads((tmp_path / "result.json").read_text())["score"] == score
 
 
-def test_verify_local_accepts_a_scalar_answer_after_prose(tmp_path):
-    _local_reply(tmp_path, "Result follows.\n42")
-    assert json.loads((tmp_path / "result.json").read_text()) == 42
+def test_verify_local_scalar_answer_requires_whole_reply_or_fence(tmp_path):
+    whole = tmp_path / "whole"
+    assert _local_reply(whole, "42")["issues"] == []
+    assert json.loads((whole / "result.json").read_text()) == 42
+
+    fenced = tmp_path / "fenced"
+    assert _local_reply(fenced, "Result follows.\n```json\n42\n```")["issues"] == []
+    assert json.loads((fenced / "result.json").read_text()) == 42
+
+    raw_after_prose = tmp_path / "raw-after-prose"
+    verification = _local_reply(raw_after_prose, "Result follows.\n42")
+    assert any("Local answer could not be extracted:" in i for i in verification["issues"]), verification
+    assert not (raw_after_prose / "result.json").exists()
 
 
 @pytest.mark.parametrize("text", [
@@ -12390,10 +12400,10 @@ def test_settle_abandoned_bounds_patch_capture_and_ignored_files(tmp_path, repo,
     assert any("patch capture failed:" in i for i in saved["verification"]["issues"]), saved["verification"]["issues"]
 
 
-def test_verify_local_rejects_ambiguous_text_after_fenced_draft_as_unverified(
+def test_verify_local_rejects_python_block_with_fake_json_fence_comment_as_unverified(
     tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys
 ):
-    # Fail-closed Local extraction: prose between a fenced draft and trailing raw JSON is unverified.
+    # Fail-closed Local extraction: a ```python block after a fenced answer whose comment mentions ```json is unverified.
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -12407,7 +12417,10 @@ def test_verify_local_rejects_ambiguous_text_after_fenced_draft_as_unverified(
 
     draft = {"paths": [], "checks_run": [], "summary": "draft ok", "blockers": []}
     final = {"paths": [], "checks_run": [], "summary": "found blocker", "blockers": ["missing test"]}
-    reply_text = f"Draft:\n```json\n{json.dumps(draft)}\n```\nFinal:\n{json.dumps(final)}"
+    reply_text = (
+        f"```json\n{json.dumps(draft)}\n```\n"
+        f"```python\n# The output starts with ```json\n{json.dumps(final)}\n```"
+    )
     msg = {
         "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
         "content": [{"type": "text", "text": reply_text}],
@@ -12443,29 +12456,21 @@ def test_verify_local_rejects_ambiguous_text_after_fenced_draft_as_unverified(
     meta = json.loads((run_dir / "meta.json").read_text())
     assert meta["state"] == "unverified", meta
     assert any(
-        "Local answer is ambiguous: text follows the last fenced block" in issue
+        "Local answer could not be extracted:" in issue
         for issue in meta["verification"]["issues"]
     ), meta
     assert not (run_dir / "result.json").exists()
     out = capsys.readouterr().out
     assert "unverified" in out
-    assert "Local answer is ambiguous: text follows the last fenced block" in out
+    assert "Local answer could not be extracted:" in out
     assert "result:" not in out and "summary:" not in out and "blocker:" not in out
     assert "draft ok" not in out and "found blocker" not in out and "missing test" not in out
 
-    # Trailing prose + array or non-JSON prose after a fenced block also fail closed.
-    arr_dir = tmp_path / "trailing-array"
-    arr_ver = _local_reply(arr_dir, 'Draft:\n```json\n{"score": 1}\n```\nFinal:\n[1, 2]')
-    assert any(
-        "Local answer is ambiguous: text follows the last fenced block" in issue
-        for issue in arr_ver["issues"]
-    ), arr_ver
-    assert not (arr_dir / "result.json").exists()
-
+    # Non-JSON prose after a fenced block also fails closed with an extraction issue.
     prose_dir = tmp_path / "prose-brace"
     prose_ver = _local_reply(prose_dir, 'Result:\n```json\n{"score": 7}\n```\nNote: {not json}')
     assert any(
-        "Local answer is ambiguous: text follows the last fenced block" in issue
+        "Local answer could not be extracted:" in issue
         for issue in prose_ver["issues"]
     ), prose_ver
     assert not (prose_dir / "result.json").exists()
@@ -12487,15 +12492,43 @@ def test_verify_local_rejects_ambiguous_text_after_fenced_draft_as_unverified(
             id="fenced_pass_then_final_and_scalar_block",
         ),
         pytest.param(
+            'Draft:\n```json\n"PASS"\n```\n"BLOCK"',
+            id="fence_then_newline_and_raw_scalar",
+        ),
+        pytest.param(
+            '```json\n{"verdict": "PASS"}\n```\n```python\n# The output starts with ```json\n{"verdict": "BLOCK"}\n```',
+            id="fenced_answer_then_python_block_with_fake_json_fence_comment",
+        ),
+        pytest.param(
             'Draft:\n```json\n{"items": []}\n```\nFinal:\n{"items": [\n'
             + ",\n".join("{}" for _ in range(4096))
             + "\n]}",
             id="fence_then_prose_and_4096_line_object",
         ),
         pytest.param(
+            'Final:\n{"items": [\n' + ",\n".join("{}" for _ in range(4096)) + "\n]}",
+            id="no_fence_4096_candidates_exhausted",
+        ),
+        pytest.param(
             'Draft:\n```json\n{"ok": true}\n```\n'
             + json.dumps({"pad": "x" * runner.LOCAL_RESULT_BYTES}),
             id="fence_then_over_1mib_object",
+        ),
+        pytest.param(
+            'Final:\n{"pad": "' + "é" * (runner.LOCAL_RESULT_BYTES // 2 + 16) + '"}',
+            id="no_fence_over_1mib_object",
+        ),
+        pytest.param(
+            json.dumps({"pad": "x" * runner.LOCAL_RESULT_BYTES}),
+            id="whole_over_1mib_object",
+        ),
+        pytest.param(
+            '```json\n' + json.dumps({"pad": "x" * runner.LOCAL_RESULT_BYTES}) + '\n```',
+            id="fenced_over_1mib_object",
+        ),
+        pytest.param(
+            'Final:\n"' + "x" * runner.LOCAL_RESULT_BYTES + '"',
+            id="no_fence_over_1mib_scalar",
         ),
         pytest.param(
             'Draft:\n```json\n{"ok": true}\n```\n'
@@ -12504,38 +12537,24 @@ def test_verify_local_rejects_ambiguous_text_after_fenced_draft_as_unverified(
             id="fence_then_over_depth_json",
         ),
         pytest.param(
-            'Draft:\n```json\n{"score": 1}\n```\n{"score": 2}\n{"score": 3}',
-            id="fence_then_two_json_values",
+            '```json\n'
+            + "[" * (runner.LOCAL_RESULT_DEPTH + 1)
+            + "]" * (runner.LOCAL_RESULT_DEPTH + 1)
+            + '\n```',
+            id="fenced_over_depth_json",
+        ),
+        pytest.param(
+            "[" * (runner.LOCAL_RESULT_DEPTH + 1) + "]" * (runner.LOCAL_RESULT_DEPTH + 1),
+            id="whole_over_depth_json",
+        ),
+        pytest.param(
+            '```json\n{"score": 1}\n{"score": 2}\n```',
+            id="fenced_two_json_values",
         ),
     ],
 )
-def test_extract_local_answer_fenced_ambiguity_errors(text):
-    with pytest.raises(ValueError, match="Local answer is ambiguous: text follows the last fenced block"):
-        runner.extract_local_answer(text)
-
-
-@pytest.mark.parametrize(
-    "text,expected_error",
-    [
-        pytest.param(
-            'Final:\n{"items": [\n' + ",\n".join("{}" for _ in range(4096)) + "\n]}",
-            "Local answer extraction limit exceeded",
-            id="no_fence_4096_candidates_exhausted",
-        ),
-        pytest.param(
-            'Final:\n{"pad": "' + "é" * (runner.LOCAL_RESULT_BYTES // 2 + 16) + '"}',
-            "Local result size limit exceeded",
-            id="no_fence_over_1mib_object",
-        ),
-        pytest.param(
-            'Final:\n"' + "x" * runner.LOCAL_RESULT_BYTES + '"',
-            "Local result size limit exceeded",
-            id="no_fence_over_1mib_scalar",
-        ),
-    ],
-)
-def test_extract_local_answer_no_fence_limits_raise(text, expected_error):
-    with pytest.raises(ValueError, match=expected_error):
+def test_extract_local_answer_errors(text):
+    with pytest.raises(ValueError, match="Local answer could not be extracted:"):
         runner.extract_local_answer(text)
 
 
@@ -12543,45 +12562,66 @@ def test_extract_local_answer_no_fence_limits_raise(text, expected_error):
     "text,expected",
     [
         pytest.param(
+            '{"score": 6}',
+            {"score": 6},
+            id="whole_json",
+        ),
+        pytest.param(
+            '```json\n{"score": 6}\n```   \n\t \n',
+            {"score": 6},
+            id="whole_reply_single_fence",
+        ),
+        pytest.param(
+            '```\n{"score": 6}\n```',
+            {"score": 6},
+            id="whole_reply_plain_fence",
+        ),
+        pytest.param(
+            'Result:\n```json\n{"score": 6}\n```\n  \n',
+            {"score": 6},
+            id="prose_then_fenced_final",
+        ),
+        pytest.param(
+            'Analysis:\n{\n  "items": [\n    {\n      "id": 1\n    },\n    {\n      "id": 2\n    }\n  ],\n  "ok": true\n}',
+            {"items": [{"id": 1}, {"id": 2}], "ok": True},
+            id="prose_then_raw_multiline_nested_final",
+        ),
+        pytest.param(
+            'Draft:\n```json\n{"verdict": "PASS"}\n```\nFinal:\n{\n  "verdict": "BLOCK",\n  "nested": {\n    "ok": false\n  }\n}',
+            {"verdict": "BLOCK", "nested": {"ok": False}},
+            id="fenced_draft_then_final_and_raw_multiline",
+        ),
+        pytest.param(
+            '{"verdict": "PASS"}\nCorrection:\n```json\n{"verdict": "BLOCK"}\n```',
+            {"verdict": "BLOCK"},
+            id="raw_draft_then_correction_and_fenced_final",
+        ),
+        pytest.param(
             'Draft:\n```json\n{"verdict": "PASS"}\n```\n{"verdict": "BLOCK"}',
-            '{"verdict": "BLOCK"}',
+            {"verdict": "BLOCK"},
             id="fence_then_newline_and_raw_object",
         ),
         pytest.param(
             'Draft:\n```json\n{"score": 1}\n```\n[1, 2]',
-            "[1, 2]",
+            [1, 2],
             id="fence_then_newline_and_raw_array",
         ),
         pytest.param(
-            'Draft:\n```json\n"PASS"\n```\n"BLOCK"',
-            '"BLOCK"',
-            id="fence_then_newline_and_raw_scalar",
-        ),
-        pytest.param(
-            '```json\n{"score": 6}\n```   \n\t \n',
-            '{"score": 6}',
-            id="fence_only_with_trailing_whitespace",
-        ),
-        pytest.param(
-            'Result:\n```json\n{"score": 6}\n```\n  \n',
-            '{"score": 6}',
-            id="prose_then_fence_with_trailing_whitespace",
-        ),
-        pytest.param(
             '```json\n{"draft": 1}\n```\nRevised:\n```json\n{"final": 2}\n```',
-            '{"final": 2}',
+            {"final": 2},
             id="whole_reply_fence_with_internal_fences",
         ),
     ],
 )
-def test_extract_local_answer_fenced_valid(text, expected):
+def test_extract_local_answer_valid(text, expected):
     assert runner.extract_local_answer(text) == expected
 
 
-def test_verify_local_receipt_accepts_raw_json_directly_after_fenced_draft(
-    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys
+@pytest.mark.parametrize("shape", ["fenced_then_raw_direct", "fenced_then_final_raw", "raw_then_correction_fenced"])
+def test_verify_local_receipt_extracts_final_answer_after_draft(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys, shape
 ):
-    # A raw JSON value directly after a fenced draft (no prose) decodes as a whole and wins.
+    # The final JSON value ending the reply wins over earlier drafts and yields a blockers receipt.
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -12595,7 +12635,12 @@ def test_verify_local_receipt_accepts_raw_json_directly_after_fenced_draft(
 
     draft = {"paths": [], "checks_run": [], "summary": "draft ok", "blockers": []}
     final = {"paths": [], "checks_run": [], "summary": "found blocker", "blockers": ["missing test"]}
-    reply_text = f"Draft:\n```json\n{json.dumps(draft)}\n```\n{json.dumps(final)}"
+    if shape == "fenced_then_raw_direct":
+        reply_text = f"Draft:\n```json\n{json.dumps(draft)}\n```\n{json.dumps(final)}"
+    elif shape == "fenced_then_final_raw":
+        reply_text = f"Draft:\n```json\n{json.dumps(draft)}\n```\nFinal:\n{json.dumps(final, indent=2)}"
+    else:
+        reply_text = f"{json.dumps(draft)}\nCorrection:\n```json\n{json.dumps(final, indent=2)}\n```"
     msg = {
         "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
         "content": [{"type": "text", "text": reply_text}],
@@ -12623,7 +12668,7 @@ def test_verify_local_receipt_accepts_raw_json_directly_after_fenced_draft(
         return 0, None
 
     monkeypatch.setattr(runner, "execute", _exec)
-    runs_dir = tmp_path / "runs"
+    runs_dir = tmp_path / f"runs-{shape}"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
     assert code == 1

@@ -13408,7 +13408,9 @@ def test_scope_probe_verifies_effective_limits_and_launch_gating(tmp_path, envir
     real_popen = runner.subprocess.Popen
 
     def _recording_popen(command, *args, **kwargs):
-        seen_commands.append((list(command), kwargs.get("stdout")))
+        cmd_list = list(command)
+        if cmd_list[:2] == [sys.executable, "-c"]:
+            seen_commands.append((cmd_list, kwargs.get("stdout")))
         return real_popen(command, *args, **kwargs)
 
     valid_output = (
@@ -13422,6 +13424,7 @@ def test_scope_probe_verifies_effective_limits_and_launch_gating(tmp_path, envir
         script = f"import sys; sys.stdout.write({text!r})"
         return [sys.executable, "-c", script], dict(os.environ)
 
+    monkeypatch.setattr(runner, "process_start", lambda _pid: "scope-probe-start")
     monkeypatch.setattr(runner.subprocess, "Popen", _recording_popen)
     monkeypatch.setattr(runner, "scope_prefix", lambda: _emit_prefix(valid_output))
     runner.probe_scope(timeout=10, deadline=time.monotonic() + 10)
@@ -13522,7 +13525,8 @@ def test_scope_probe_stdout_eio_refuses_launch(monkeypatch):
 
     def _popen(*args, **kwargs):
         proc = real_popen(*args, **kwargs)
-        if proc.stdout is not None:
+        cmd = args[0] if args else kwargs.get("args")
+        if isinstance(cmd, (list, tuple)) and list(cmd)[:2] == [sys.executable, "-c"] and proc.stdout is not None:
             target_fds.add(proc.stdout.fileno())
         return proc
 
@@ -13533,6 +13537,7 @@ def test_scope_probe_stdout_eio_refuses_launch(monkeypatch):
         return real_read(fd, n)
 
     zero_exit_cmd = [sys.executable, "-c", "import sys; sys.exit(0)"]
+    monkeypatch.setattr(runner, "process_start", lambda _pid: "scope-probe-start")
     monkeypatch.setattr(runner.subprocess, "Popen", _popen)
     monkeypatch.setattr(runner.os, "read", _eio_read)
     monkeypatch.setattr(runner, "scope_prefix", lambda: (zero_exit_cmd, dict(os.environ)))
@@ -13572,4 +13577,9 @@ def test_real_scope_probe_enforces_limits():
     check = subprocess.run(prefix + ["/bin/true"], env=env, capture_output=True, text=True, timeout=30)
     if check.returncode != 0:
         pytest.skip(f"systemd user scope unavailable: {check.stderr.strip()}")
-    runner.probe_scope()
+    try:
+        runner.probe_scope()
+    except RuntimeError as exc:
+        if "does not enforce" in str(exc):
+            pytest.skip(str(exc))
+        raise

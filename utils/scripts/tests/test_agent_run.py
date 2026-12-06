@@ -4759,7 +4759,10 @@ def test_verify_local_scalar_answer_requires_whole_reply_or_fence(tmp_path):
     'Actual answer:\n{"score": 9,',
     'Actual answer:\n{"score": 8, "top_risk": "unfinished',
     'Actual answer:\n{"result": {"score": 9, "verdict": "APPROVE"}',
-    'Worker result:\n```json\n{"score": 6}\n```\nThe director still needs to run the tests.'])
+    'Worker result:\n```json\n{"score": 6}\n```\nThe director still needs to run the tests.',
+    '\x0c{"score": 6}',
+    '```json\n\x0c{"score": 6}\n```',
+    '```json\t\n{"score": 6}\n```'])
 def test_verify_local_refuses_replies_without_a_complete_answer(tmp_path, text):
     verification = _local_reply(tmp_path, text)
     assert verification["issues"] and not (tmp_path / "result.json").exists()
@@ -6408,7 +6411,8 @@ def test_verify_local_fenced_long_whitespace_is_fast(tmp_path):
     # Audit item 5: no quadratic regex backtracking on long whitespace runs around fences.
     cases = [
         ("```" + " " * 500_000 + "```", None),
-        ("Result:\n```json" + " " * 500_000 + '\n{"score": 7}\n```', 7),
+        ("Result:\n```json" + " " * 500_000 + '\n{"score": 7}\n```', None),
+        ("Result:\n```json\n" + " " * 500_000 + '{"score": 7}\n```', 7),
         ("Result:\n```json" + " " * 500_000, None),
         ("```" * 50_000 + "\n", None),
     ]
@@ -12551,6 +12555,38 @@ def test_verify_local_rejects_python_block_with_fake_json_fence_comment_as_unver
             '```json\n{"score": 1}\n{"score": 2}\n```',
             id="fenced_two_json_values",
         ),
+        pytest.param(
+            '```json\t\n{"score": 1}\n```',
+            id="fenced_opener_trailing_tab",
+        ),
+        pytest.param(
+            '```json \n{"score": 1}\n```',
+            id="fenced_opener_trailing_space",
+        ),
+        pytest.param(
+            '```json\r\r\n{"score": 1}\n```',
+            id="fenced_opener_double_cr",
+        ),
+        pytest.param(
+            '```json\n\x0c{"score": 1}\n```',
+            id="fenced_leading_form_feed",
+        ),
+        pytest.param(
+            '\x0c{"score": 1}',
+            id="whole_leading_form_feed",
+        ),
+        pytest.param(
+            'Result:\n\x0c{"score": 1}',
+            id="trailing_line_leading_form_feed",
+        ),
+        pytest.param(
+            '```json\n\u00a0{"score": 1}\n```',
+            id="fenced_leading_nbsp",
+        ),
+        pytest.param(
+            '\u2028{"score": 1}',
+            id="whole_leading_line_separator",
+        ),
     ],
 )
 def test_extract_local_answer_errors(text):
@@ -12610,6 +12646,11 @@ def test_extract_local_answer_errors(text):
             '```json\n{"draft": 1}\n```\nRevised:\n```json\n{"final": 2}\n```',
             {"final": 2},
             id="whole_reply_fence_with_internal_fences",
+        ),
+        pytest.param(
+            '```json\r\n{"score": 6}\r\n```\r\n',
+            {"score": 6},
+            id="fenced_opener_crlf",
         ),
     ],
 )
@@ -12733,6 +12774,96 @@ def test_subsecond_claude_budget_after_admission_clamps_deadline_to_start(
     decided_dt = runner.dt.datetime.fromisoformat(meta["decided_at"])
     assert meta["deadline_at"] == meta["started_at"], meta
     assert decided_dt >= deadline_dt == started_dt, meta
+
+
+def test_verify_local_missing_result_file_with_null_schema_is_unverified(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys
+):
+    # Audit-17 item 3: missing/unreadable result.json after extraction must record
+    # "Local result file missing" and yield unverified, never validate placeholder None.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    schema_path = tmp_path / "null-schema.json"
+    schema_path.write_text('{"type": "null"}\n')
+    model = "test-local"
+    monkeypatch.setattr(runner, "local_configuration", lambda: (model, None))
+
+    msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": '{"leaked": "secret-answer"}'}],
+    }
+    records = [
+        {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+        {"type": "thinking_level_change", "thinkingLevel": "medium"},
+        {"type": "message", "message": msg},
+    ]
+    transcript_bytes = ("\n".join(json.dumps(r) for r in records) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s1"}),
+        json.dumps({"type": "message_end", "message": msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s1.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return 0, None
+
+    orig_stat = runner.DirPath.stat
+    orig_open_fd = runner.DirPath.open_fd
+
+    def _missing_stat(self):
+        if self.parts == ("result.json",):
+            raise FileNotFoundError(str(self))
+        return orig_stat(self)
+
+    def _missing_open_fd(self, flags, mode=0o600):
+        if self.parts == ("result.json",):
+            raise FileNotFoundError(str(self))
+        return orig_open_fd(self, flags, mode)
+
+    validate_calls = []
+    orig_validate = runner.validate
+
+    def _spy_validate(*args, **kwargs):
+        validate_calls.append(args[0])
+        return orig_validate(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    monkeypatch.setattr(runner.DirPath, "stat", _missing_stat)
+    monkeypatch.setattr(runner.DirPath, "open_fd", _missing_open_fd)
+    monkeypatch.setattr(runner, "validate", _spy_validate)
+
+    runs_dir = tmp_path / "runs-missing-result"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    code = runner.main([
+        "ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+        "--schema", str(schema_path), "--timeout", "10",
+    ])
+    assert code == 1
+    assert validate_calls == [], f"validate must not run on placeholder None: {validate_calls}"
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["state"] == "unverified", meta
+    assert "Local result file missing" in meta["verification"]["issues"], meta
+    assert not (run_dir / "result.json").exists()
+    out = capsys.readouterr().out
+    assert "unverified" in out
+    assert "Local result file missing" in out
+    assert "result:" not in out
+    assert "secret-answer" not in out
+
 
 
 

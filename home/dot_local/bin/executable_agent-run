@@ -3575,7 +3575,7 @@ def verify_local(run, meta, *, deadline=None, cancelled=None):
         text = "\n".join(
             p.get("text", "") for p in content
             if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text", ""), str)
-        ).strip()
+        ).strip(JSON_WHITESPACE)
         if len(text.encode()) > 4 * LOCAL_RESULT_BYTES:
             raise ValueError("Local reply size limit exceeded")
         # The answer is worker-written: extraction bounds its size, syntax, and nesting.
@@ -3639,11 +3639,12 @@ LOCAL_RESULT_BYTES = 1024 * 1024
 LOCAL_RESULT_DEPTH = 32
 LOCAL_EXTRACT_MAX_ATTEMPTS = 4096
 LOCAL_EXTRACT_MAX_BYTES = 64 * 1024 * 1024
+JSON_WHITESPACE = " \t\n\r"
 
 
 def extract_local_answer(reply):
     """Extract and decode the JSON value ending a Local reply without regex backtracking."""
-    s = reply.strip()
+    s = reply.strip(JSON_WHITESPACE)
     if not s:
         raise ValueError("Local answer could not be extracted: empty reply")
 
@@ -3665,9 +3666,9 @@ def extract_local_answer(reply):
             prev_nl = s.rfind("\n", 0, pos)
             line_start = prev_nl + 1
             if s.startswith("```", line_start):
-                if s[line_start:pos].rstrip(" \t\r") not in ("```", "```json"):
+                if s[line_start:pos].removesuffix("\r") not in ("```", "```json"):
                     raise ValueError("Local answer could not be extracted: invalid opening fence")
-                body = s[pos + 1 : len(s) - 4].strip()
+                body = s[pos + 1 : len(s) - 4].strip(JSON_WHITESPACE)
                 if len(body) > LOCAL_RESULT_BYTES or len(body.encode()) > LOCAL_RESULT_BYTES:
                     raise ValueError("Local answer could not be extracted: result size limit exceeded")
                 try:
@@ -3699,8 +3700,8 @@ def extract_local_answer(reply):
                 if ch == opener:
                     idx = line_start
                     cand_bytes = tail_bytes + line_bytes
-                elif ch.isspace():
-                    idx = pos - len(s[line_start:pos].lstrip())
+                elif ch in JSON_WHITESPACE:
+                    idx = pos - len(s[line_start:pos].lstrip(JSON_WHITESPACE))
                     if idx < pos and s[idx] == opener:
                         cand_bytes = tail_bytes + len(s[idx:pos].encode())
                     else:
@@ -4920,9 +4921,14 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 if omp:
                     _check_local_abort(deadline, is_cancelled, "Local schema validation")
                     try:
-                        if (run / "result.json").is_file():
-                            result = strict_json.decode(read_bytes(run / "result.json").decode())
-                        validate(result, schema, deadline=deadline, cancelled=is_cancelled, allow_pattern=False)
+                        try:
+                            raw = read_bytes(run / "result.json")
+                        except OSError:
+                            meta["verification"]["issues"].append("Local result file missing")
+                            meta["error"] = meta.get("error") or "Local result file missing"
+                        else:
+                            result = strict_json.decode(raw.decode())
+                            validate(result, schema, deadline=deadline, cancelled=is_cancelled, allow_pattern=False)
                     except TimeoutError:
                         raise
                     except RuntimeError as exc:

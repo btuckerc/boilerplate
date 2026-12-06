@@ -2154,92 +2154,124 @@ def json_key(value):
     return ("object", frozenset((k, json_key(v)) for k, v in value.items()))
 
 
-def validate(value, schema, root=None, path="$", depth=0):
+SCHEMA_VALIDATE_MAX_VISITS = 200_000
+SCHEMA_VALIDATE_ABORT_STRIDE = 1024
+_SCHEMA_ANNOTATIONS = frozenset({
+    "$schema", "$id", "$defs", "definitions", "title", "description", "default", "examples", "$comment",
+})
+_SCHEMA_SUPPORTED = frozenset({
+    "$ref", "type", "enum", "const", "properties", "required", "additionalProperties", "items",
+    "minItems", "maxItems", "uniqueItems", "minLength", "maxLength", "pattern", "minimum", "maximum",
+    "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "anyOf", "oneOf", "allOf", "not",
+    "minProperties", "maxProperties",
+})
+
+
+class SchemaValidationLimitError(ValueError):
+    """Raised when schema validation exceeds its visit budget; never swallowed by combinators."""
+
+
+def validate(value, schema, root=None, path="$", depth=0, *,
+             max_visits=SCHEMA_VALIDATE_MAX_VISITS, deadline=None, cancelled=None):
     """Validate the JSON Schema subset used by worker schemas; fail closed otherwise."""
     root = schema if root is None else root
-    if depth > 100:
-        raise ValueError(f"{path}: schema recursion limit")
-    if schema is True:
-        return
-    if schema is False:
-        raise ValueError(f"{path}: forbidden by schema")
-    if not isinstance(schema, dict):
-        raise ValueError("schema must be an object or boolean")
-    annotations = {"$schema", "$id", "$defs", "definitions", "title", "description", "default", "examples", "$comment"}
-    supported = {"$ref", "type", "enum", "const", "properties", "required", "additionalProperties", "items",
-                 "minItems", "maxItems", "uniqueItems", "minLength", "maxLength", "pattern", "minimum", "maximum",
-                 "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "anyOf", "oneOf", "allOf", "not",
-                 "minProperties", "maxProperties"}
-    unknown = set(schema) - annotations - supported
-    if unknown:
-        raise ValueError(f"{path}: unsupported schema keywords: {', '.join(sorted(unknown))}")
-    if "$ref" in schema:
-        ref = schema["$ref"]
-        if not ref.startswith("#/"):
-            raise ValueError("only local schema references are supported")
-        target = root
-        for part in ref[2:].split("/"):
-            target = target[part.replace("~1", "/").replace("~0", "~")]
-        validate(value, target, root, path, depth + 1)
-    for keyword in ("allOf", "anyOf", "oneOf", "not"):
-        if keyword not in schema:
-            continue
-        variants = [schema[keyword]] if keyword == "not" else schema[keyword]
-        matches = 0
-        for sub in variants:
-            try:
-                validate(value, sub, root, path, depth + 1)
-                matches += 1
-            except ValueError:
-                pass
-        if not {"allOf": matches == len(variants), "anyOf": matches > 0,
-                "oneOf": matches == 1, "not": matches == 0}[keyword]:
-            raise ValueError(f"{path}: {keyword} failed")
-    types = {"object": isinstance(value, dict), "array": isinstance(value, list),
-             "string": isinstance(value, str), "boolean": isinstance(value, bool), "null": value is None,
-             "integer": isinstance(value, int) and not isinstance(value, bool),
-             "number": isinstance(value, (int, float)) and not isinstance(value, bool)}
-    wanted = schema.get("type")
-    if wanted is not None and not any(types.get(t, False) for t in (wanted if isinstance(wanted, list) else [wanted])):
-        raise ValueError(f"{path}: expected {wanted}")
-    if "enum" in schema and not any(json_equal(value, item) for item in schema["enum"]):
-        raise ValueError(f"{path}: not in enum")
-    if "const" in schema and not json_equal(value, schema["const"]):
-        raise ValueError(f"{path}: const mismatch")
-    if isinstance(value, dict):
-        missing = set(schema.get("required", [])) - set(value)
-        if missing:
-            raise ValueError(f"{path}: missing {', '.join(sorted(missing))}")
-        for key, item in value.items():
-            subschema = schema.get("properties", {}).get(key, schema.get("additionalProperties", True))
-            validate(item, subschema, root, f"{path}.{key}", depth + 1)
-        for k, compare in (("minProperties", len(value) >= schema.get("minProperties", 0)),
-                           ("maxProperties", len(value) <= schema.get("maxProperties", len(value)))):
-            if not compare:
-                raise ValueError(f"{path}: {k} failed")
-    if isinstance(value, list):
-        for i, item in enumerate(value):
-            validate(item, schema.get("items", True), root, f"{path}[{i}]", depth + 1)
-        if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", len(value)):
-            raise ValueError(f"{path}: array length")
-        if schema.get("uniqueItems") and len({json_key(x) for x in value}) != len(value):
-            raise ValueError(f"{path}: nonunique items")
-    if isinstance(value, str):
-        if len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", len(value)):
-            raise ValueError(f"{path}: string length")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
-            raise ValueError(f"{path}: pattern mismatch")
-    if types["number"]:
-        if isinstance(value, float) and not math.isfinite(value):
-            raise ValueError(f"{path}: non-finite number")
-        for k, bad in (("minimum", value < schema.get("minimum", value)),
-                       ("maximum", value > schema.get("maximum", value)),
-                       ("exclusiveMinimum", "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]),
-                       ("exclusiveMaximum", "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"])):
-            if bad:
-                raise ValueError(f"{path}: {k} failed")
-        if "multipleOf" in schema and abs(value / schema["multipleOf"] - round(value / schema["multipleOf"])) > 1e-9:
-            raise ValueError(f"{path}: multipleOf failed")
+    visits = 0
+    check_abort = deadline is not None or cancelled is not None
+    if check_abort:
+        _check_local_abort(deadline, cancelled, "Local schema validation")
+
+    def _validate(val, sch, cur_path, cur_depth):
+        nonlocal visits
+        visits += 1
+        if check_abort and visits % SCHEMA_VALIDATE_ABORT_STRIDE == 0:
+            _check_local_abort(deadline, cancelled, "Local schema validation")
+        if visits > max_visits:
+            raise SchemaValidationLimitError("schema validation limit exceeded")
+        if cur_depth > 100:
+            raise ValueError(f"{cur_path}: schema recursion limit")
+        if sch is True:
+            return
+        if sch is False:
+            raise ValueError(f"{cur_path}: forbidden by schema")
+        if not isinstance(sch, dict):
+            raise ValueError("schema must be an object or boolean")
+        unknown = set(sch) - _SCHEMA_ANNOTATIONS - _SCHEMA_SUPPORTED
+        if unknown:
+            raise ValueError(f"{cur_path}: unsupported schema keywords: {', '.join(sorted(unknown))}")
+        if "$ref" in sch:
+            ref = sch["$ref"]
+            if not isinstance(ref, str) or not ref.startswith("#/"):
+                raise ValueError("only local schema references are supported")
+            target = root
+            for part in ref[2:].split("/"):
+                target = target[part.replace("~1", "/").replace("~0", "~")]
+            _validate(val, target, cur_path, cur_depth + 1)
+        for keyword in ("allOf", "anyOf", "oneOf", "not"):
+            if keyword not in sch:
+                continue
+            variants = [sch[keyword]] if keyword == "not" else sch[keyword]
+            matches = 0
+            for sub in variants:
+                try:
+                    _validate(val, sub, cur_path, cur_depth + 1)
+                    matches += 1
+                except SchemaValidationLimitError:
+                    raise
+                except ValueError:
+                    pass
+            if not {"allOf": matches == len(variants), "anyOf": matches > 0,
+                    "oneOf": matches == 1, "not": matches == 0}[keyword]:
+                raise ValueError(f"{cur_path}: {keyword} failed")
+        types = {"object": isinstance(val, dict), "array": isinstance(val, list),
+                 "string": isinstance(val, str), "boolean": isinstance(val, bool), "null": val is None,
+                 "integer": isinstance(val, int) and not isinstance(val, bool),
+                 "number": isinstance(val, (int, float)) and not isinstance(val, bool)}
+        wanted = sch.get("type")
+        if wanted is not None and not any(types.get(t, False) for t in (wanted if isinstance(wanted, list) else [wanted])):
+            raise ValueError(f"{cur_path}: expected {wanted}")
+        if "enum" in sch and not any(json_equal(val, item) for item in sch["enum"]):
+            raise ValueError(f"{cur_path}: not in enum")
+        if "const" in sch and not json_equal(val, sch["const"]):
+            raise ValueError(f"{cur_path}: const mismatch")
+        if isinstance(val, dict):
+            missing = set(sch.get("required", [])) - set(val)
+            if missing:
+                raise ValueError(f"{cur_path}: missing {', '.join(sorted(missing))}")
+            props = sch.get("properties", {})
+            additional = sch.get("additionalProperties", True)
+            for key, item in val.items():
+                subschema = props.get(key, additional)
+                _validate(item, subschema, f"{cur_path}.{key}", cur_depth + 1)
+            for k, compare in (("minProperties", len(val) >= sch.get("minProperties", 0)),
+                               ("maxProperties", len(val) <= sch.get("maxProperties", len(val)))):
+                if not compare:
+                    raise ValueError(f"{cur_path}: {k} failed")
+        if isinstance(val, list):
+            items_schema = sch.get("items", True)
+            for i, item in enumerate(val):
+                _validate(item, items_schema, f"{cur_path}[{i}]", cur_depth + 1)
+            if len(val) < sch.get("minItems", 0) or len(val) > sch.get("maxItems", len(val)):
+                raise ValueError(f"{cur_path}: array length")
+            if sch.get("uniqueItems") and len({json_key(x) for x in val}) != len(val):
+                raise ValueError(f"{cur_path}: nonunique items")
+        if isinstance(val, str):
+            if len(val) < sch.get("minLength", 0) or len(val) > sch.get("maxLength", len(val)):
+                raise ValueError(f"{cur_path}: string length")
+            if "pattern" in sch and not re.search(sch["pattern"], val):
+                raise ValueError(f"{cur_path}: pattern mismatch")
+        if types["number"]:
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError(f"{cur_path}: non-finite number")
+            for k, bad in (("minimum", val < sch.get("minimum", val)),
+                           ("maximum", val > sch.get("maximum", val)),
+                           ("exclusiveMinimum", "exclusiveMinimum" in sch and val <= sch["exclusiveMinimum"]),
+                           ("exclusiveMaximum", "exclusiveMaximum" in sch and val >= sch["exclusiveMaximum"])):
+                if bad:
+                    raise ValueError(f"{cur_path}: {k} failed")
+            if "multipleOf" in sch and abs(val / sch["multipleOf"] - round(val / sch["multipleOf"])) > 1e-9:
+                raise ValueError(f"{cur_path}: multipleOf failed")
+
+    _validate(value, schema, path, depth)
 
 
 def _check_local_abort(deadline, cancelled, phase):
@@ -2537,30 +2569,81 @@ def refuse_agy_private(path):
     return resolved
 
 
+def schema_uses_pattern(schema):
+    stack = [schema]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if "pattern" in node and isinstance(node["pattern"], str):
+                return True
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return False
+
+
 def read_local_file(label, path, *, max_bytes):
     """Read a director-supplied Local file only when it is a regular file with no symlink components and within cap."""
     expanded = os.path.expanduser(str(path))
-    given = os.path.abspath(expanded)
-    if given.startswith("//"):
-        given = "/" + given.lstrip("/")
-    real = os.path.realpath(expanded)
-    if real != given or os.path.realpath(given) != given:
-        raise ValueError(
-            f"{label} {given} contains a symlink (resolves to {real}); "
-            "pass a regular file with no symlink components"
-        )
+    raw = expanded if os.path.isabs(expanded) else os.path.join(os.getcwd(), expanded)
+    trailing_dir = raw.endswith("/") or raw.endswith("/.")
+    raw_parts = [part for part in raw.split("/") if part and part != "."]
+    if not raw_parts:
+        raise ValueError(f"{label} {raw} is not a regular file")
+    dir_flags = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    parent = os.open("/", (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY)
+    fd = None
     try:
-        with open_read(given, root="/") as src:
-            if os.fstat(src.fileno()).st_size > max_bytes:
-                raise ValueError(f"{label} {given} exceeds {max_bytes} bytes")
+        # Walk every unnormalized component with O_NOFOLLOW before resolving '..', so a link
+        # cancelled by a following '..' (e.g. alias/../brief.md) is still refused.
+        for part in raw_parts[:-1]:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(
+                        f"{label} {raw} contains a symlink; pass a regular file with no symlink components"
+                    ) from exc
+                if exc.errno == errno.ENOTDIR:
+                    with contextlib.suppress(OSError):
+                        if stat.S_ISLNK(os.stat(part, dir_fd=parent, follow_symlinks=False).st_mode):
+                            raise ValueError(
+                                f"{label} {raw} contains a symlink; pass a regular file with no symlink components"
+                            ) from exc
+                raise
+            os.close(parent)
+            parent = next_fd
+        if trailing_dir:
+            with contextlib.suppress(OSError):
+                if stat.S_ISLNK(os.stat(raw_parts[-1], dir_fd=parent, follow_symlinks=False).st_mode):
+                    raise ValueError(
+                        f"{label} {raw} contains a symlink; pass a regular file with no symlink components"
+                    )
+            raise ValueError(f"{label} {raw} is not a regular file")
+        try:
+            fd = os.open(raw_parts[-1], file_flags, dir_fd=parent)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(
+                    f"{label} {raw} contains a symlink; pass a regular file with no symlink components"
+                ) from exc
+            raise
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} {raw} is not a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(f"{label} {raw} exceeds {max_bytes} bytes")
+        os.set_blocking(fd, True)
+        with os.fdopen(fd, "rb", closefd=False) as src:
             data = src.read(max_bytes + 1)
             if len(data) > max_bytes:
-                raise ValueError(f"{label} {given} exceeds {max_bytes} bytes")
+                raise ValueError(f"{label} {raw} exceeds {max_bytes} bytes")
             return data
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"{label} {given} must not be or traverse a symlink") from exc
-        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(parent)
 
 
 def agy_settings(worktree=None, readable=(), scratch=None):
@@ -2816,6 +2899,23 @@ def omp_offered_tools(omp_cmd):
     return found[0] if len(found) == 1 else None
 
 
+def _local_model_change_ok(part, model):
+    if "resolvedModelIsFallback" in part and part.get("resolvedModelIsFallback") is not False:
+        return False
+    expected_full = "vllm/" + model
+    if "provider" in part:
+        if part.get("provider") != "vllm":
+            return False
+        if "modelId" in part and "model" in part:
+            return part.get("modelId") == model and part.get("model") in (model, expected_full)
+        if "modelId" in part:
+            return part.get("modelId") == model
+        return part.get("model") in (model, expected_full)
+    if "modelId" in part:
+        return False
+    return part.get("model") == expected_full
+
+
 def _check_local_event_integrity(record, model, effort, allowed, flag):
     """Check one Local events.jsonl record for model/provider/effort mismatch or prohibited tools."""
     try:
@@ -2826,10 +2926,12 @@ def _check_local_event_integrity(record, model, effort, allowed, flag):
         if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
             if message.get("model") != model or message.get("provider") != "vllm":
                 flag("local events model mismatch")
-        for part in event_parts(record):  # assistant messages and effort changes nested anywhere
+        for part in event_parts(record):  # assistant messages and model/effort changes nested anywhere
             if part.get("role") == "assistant" and (
                     ("model" in part and (part.get("model") != model or part.get("provider") != "vllm"))
                     or ("provider" in part and part.get("provider") != "vllm")):
+                flag("local events model mismatch")
+            if part.get("type") == "model_change" and not _local_model_change_ok(part, model):
                 flag("local events model mismatch")
             if part.get("type") == "thinking_level_change" and part.get("thinkingLevel") != effort:
                 flag("local events effort mismatch")
@@ -3863,9 +3965,8 @@ def prepare(args, root, pool):
     args.worktree_root = Path(worktree_root).expanduser().resolve()
     refuse_writable_state(root, args.worktree_root, args.run_id)
     if pool == "local":
-        # A worker's checkout is never mounted (only its worktree and git dirs), so its spelling can be resolved.
         shell_consult = args.lane == "ask" and "bash" in LOCAL_ASK_TOOLS
-        _, repo = (local_input("local worker repo", Path(repo_given).expanduser().resolve()) if args.lane == "local"
+        _, repo = (local_input("local worker repo", repo_given, reject_links=True) if args.lane == "local"
                    else local_input("local consult path", repo_given, reject_links=shell_consult))
         for path in getattr(args, "add_dir", []):
             local_input("local consult path", path, reject_links=shell_consult)
@@ -3935,6 +4036,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         schema = json.loads(schema_text)
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
+        if omp and schema_uses_pattern(schema):
+            # A supplied regex could backtrack without bound on the host while it checks the answer.
+            raise ValueError("Local schemas may not use 'pattern'")
     if lane == "audit":
         model, effort = CODEX_MODELS[args.model]
     elif lane == "sol":
@@ -4215,7 +4319,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     meta["error"] = meta.get("error") or issue
             # Persist the partial patch before reading any worker-produced
             # transcript/result, even when verification later fails.
-            capture_worker_patch(meta, run)
+            if not (omp and time.monotonic() >= deadline):
+                capture_worker_patch(meta, run)
             read_token = WORKER_READ_BYTES.set(0)
             raw_result = None
             if harness == "codex":
@@ -4244,9 +4349,26 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 result = audit_receipt(result, args.candidate, meta["packet_sha256"], run_id,
                                        meta["verification"], packet, child_code == 0 and terminal is None)
             elif not (omp and meta["verification"]["issues"]):
-                if (run / "result.json").is_file():
-                    result = strict_json.decode(read_bytes(run / "result.json").decode())
-                validate(result, schema)
+                if omp:
+                    _check_local_abort(deadline, is_cancelled, "Local schema validation")
+                    try:
+                        if (run / "result.json").is_file():
+                            result = strict_json.decode(read_bytes(run / "result.json").decode())
+                        validate(result, schema, deadline=deadline, cancelled=is_cancelled)
+                    except TimeoutError:
+                        raise
+                    except RuntimeError as exc:
+                        if is_cancelled():
+                            raise
+                        meta["verification"]["issues"].append(f"local schema validation: {exc}"[:200])
+                        meta["error"] = meta.get("error") or str(exc)
+                    except Exception as exc:
+                        meta["verification"]["issues"].append(f"local schema validation: {exc}"[:200])
+                        meta["error"] = meta.get("error") or str(exc)
+                else:
+                    if (run / "result.json").is_file():
+                        result = strict_json.decode(read_bytes(run / "result.json").decode())
+                    validate(result, schema)
             if terminal is None:
                 if meta["verification"]["issues"]:
                     terminal = "unverified"
@@ -4285,14 +4407,20 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         if read_token is not None:
             meta["worker_bytes_read"] = WORKER_READ_BYTES.get()
             WORKER_READ_BYTES.reset(read_token)
-        capture_worker_patch(meta, run)
+        final_mono = None
+        if omp:
+            now_mono = time.monotonic()
+            if now_mono >= deadline:
+                final_mono = now_mono
+        if final_mono is None:
+            capture_worker_patch(meta, run)
         if meta.get("patch_error"):
             issue = "patch capture failed: " + meta["patch_error"]
             if issue not in meta["verification"]["issues"]:
                 meta["verification"]["issues"].append(issue)
             if terminal not in {"timeout", "cancelled"}:
                 terminal = "unverified"
-        if omp and meta.get("profile_snapshot_before"):
+        if omp and final_mono is None and meta.get("profile_snapshot_before"):
             try:
                 meta["profile_snapshot_after"] = profile_snapshot()
                 if meta["profile_snapshot_after"] != meta["profile_snapshot_before"]:
@@ -4316,6 +4444,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             start_utc=start_utc,
             deadline=deadline,
             deadline_utc=deadline_utc,
+            now_mono=final_mono,
         )
         if omp and late and state == "unverified":
             meta["error"] = "run deadline exceeded; consistency not checked"

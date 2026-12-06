@@ -5155,12 +5155,16 @@ def test_local_ask_inlines_a_brief_anywhere_and_never_binds_its_directory(tmp_pa
     assert sandboxes and sandboxes[0][3] == []
 
 
-def test_local_worker_resolves_its_repo_spelling(repo, environment):
-    # The worker's checkout is never mounted, so a spelling through /proc/self/root or '..' resolves.
+def test_local_worker_refuses_unnormalized_and_private_repo_spellings(repo, environment):
+    # Audit-6 item 5: agent-run local no longer calls .resolve() before local_input, so
+    # spellings through /proc/self/root or '..' are refused like the consult path.
     via_proc = Path("/proc/self/root") / repo.relative_to("/")
-    for given in (via_proc, repo / "sub" / ".."):
-        p = invoke(environment, "local", "--repo", given, "--brief", environment[1])
-        assert "private /tmp" not in p.stderr and "contains '..'" not in p.stderr, p.stdout + p.stderr
+    p_proc = invoke(environment, "local", "--repo", via_proc, "--brief", environment[1])
+    assert p_proc.returncode != 0 and "private /tmp" in p_proc.stderr, p_proc.stdout + p_proc.stderr
+    p_dotdot = invoke(environment, "local", "--repo", repo / "sub" / "..", "--brief", environment[1])
+    assert p_dotdot.returncode != 0 and "contains '..'" in p_dotdot.stderr and f"pass {repo}" in p_dotdot.stderr, (
+        p_dotdot.stdout + p_dotdot.stderr
+    )
 
 
 def test_local_inputs_refuse_credential_stores(tmp_path, monkeypatch):
@@ -9317,7 +9321,7 @@ def test_local_timeout_during_result_publication_clears_result_file_and_return_v
 
     def validate_and_maybe_expire(*args, **kwargs):
         real_validate(*args, **kwargs)
-        if trigger == "final_deadline" and len(args) == 2 and not kwargs:
+        if trigger == "final_deadline" and len(args) == 2:
             # Deadline expires during result publication, after result.json was written & validated.
             clock[0] += 50.0
 
@@ -10093,7 +10097,391 @@ def test_local_rootfs_builder_stderr_replay_bounded_when_caller_stops_reading(tm
         proc.stderr.close()
 
 
+# --- Release-audit round-6 repair tests ---
+
+@pytest.mark.parametrize("lane,exit_code", [
+    ("ask", runner.LOCAL_OMP_TIMEOUT_EXIT),
+    ("ask", 0),
+    ("local", 0),
+])
+def test_local_schema_validation_failure_is_unverified_including_omp_max_time(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, capsys, lane, exit_code
+):
+    # Audit-6 item 1: schema validation failure of a Local answer is a verification issue (-> unverified),
+    # both on normal exit 0 and when OMP hit its own --max-time on time.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    if lane == "local":
+        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+
+    model = "test-local"
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": "{}"}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-schema-bad"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        if meta.get("local_shell"):
+            _tar(run_path / "child-export.tar", [
+                ("sessions/2026_s-schema-bad.jsonl", "file", transcript_bytes),
+                (".export-complete", "fifo", b""),
+            ])
+        else:
+            sess = run_path / "child/sessions"
+            sess.mkdir(parents=True, exist_ok=True)
+            (sess / "2026_s-schema-bad.jsonl").write_bytes(transcript_bytes)
+        return exit_code, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-schema-bad-{lane}-{exit_code}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    argv = (
+        ["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "30", "--json"]
+        if lane == "ask"
+        else ["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "30", "--json"]
+    )
+    code = runner.main(argv)
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["state"] == "unverified", meta
+    assert out["meta"]["state"] == "unverified" and out["result"] is None
+    assert not (run_dir / "result.json").exists()
+    assert any("local schema validation:" in i and "missing" in i for i in meta["verification"]["issues"]), meta
+
+
+@pytest.mark.parametrize("lane", ["ask", "local"])
+def test_late_local_finalization_skips_post_run_profile_snapshot(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, capsys, lane
+):
+    # Audit-6 item 2: once at/after the run deadline, Local finalization must not read evidence;
+    # profile_snapshot is called once (before the run) and never again after the deadline.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    if lane == "local":
+        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+
+    clock = [8000.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    snap_calls = [0]
+
+    def counting_snapshot():
+        snap_calls[0] += 1
+        return {"local_profile_inputs": {"config.yml": "clean"}}
+
+    monkeypatch.setattr(runner, "profile_snapshot", counting_snapshot)
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        clock[0] += 20.0  # cross the 10s deadline before finalization
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-late-noprofile-{lane}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    argv = (
+        ["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10", "--json"]
+        if lane == "ask"
+        else ["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10", "--json"]
+    )
+    code = runner.main(argv)
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert snap_calls[0] == 1, f"profile_snapshot called {snap_calls[0]} times (expected 1)"
+    assert "profile_snapshot_after" not in meta
+    assert meta["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
+    assert out["result"] is None
+    assert not (run_dir / "result.json").exists()
+
+
+def test_validate_visit_budget_deadline_cancel_and_council_schemas(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys
+):
+    # Audit-6 item 3: branching shared $ref schemas fail fast with the visit-budget error
+    # (never swallowed by combinators), respect deadline and cancellation, and council schemas still validate.
+    names = [chr(ord("a") + i) for i in range(8)]
+    defs = {
+        names[i]: {"anyOf": [{"$ref": f"#/$defs/{names[i + 1]}"}] * 5}
+        for i in range(7)
+    }
+    defs[names[7]] = {"anyOf": [{"type": "null"}, {"type": "string"}]}
+    bomb = {"$defs": defs, "$ref": "#/$defs/a"}
+    assert len(json.dumps(bomb).encode()) <= 1024
+
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="schema validation limit exceeded"):
+        runner.validate({}, bomb)
+    assert time.monotonic() - started < 5.0
+
+    # Combinators (not/anyOf) must never swallow the budget error as a non-match.
+    with pytest.raises(ValueError, match="schema validation limit exceeded"):
+        runner.validate({}, {"$defs": defs, "not": {"$ref": "#/$defs/a"}})
+
+    # Deadline- and cancel-awareness for Local runs.
+    with pytest.raises(TimeoutError, match="timed out"):
+        runner.validate({}, bomb, deadline=time.monotonic() - 1.0)
+    checks = [0]
+    def cancel_after_two():
+        checks[0] += 1
+        return checks[0] >= 2
+    with pytest.raises(RuntimeError, match="cancelled"):
+        runner.validate({}, bomb, cancelled=cancel_after_two)
+    assert checks[0] == 2
+
+    # End-to-end Local consult with the branching schema becomes unverified with the limit issue.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    schema_file = tmp_path / "bomb.json"
+    schema_file.write_text(json.dumps(bomb))
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    model = "test-local"
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": "{}"}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-bomb"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-bomb.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / "runs-schema-bomb"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--schema", str(schema_file), "--timeout", "30", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["meta"]["state"] == "unverified" and out["result"] is None
+    assert any("schema validation limit exceeded" in i for i in out["meta"]["verification"]["issues"])
+
+    # Council schemas still validate normally.
+    text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
+    schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', text)]
+    assert len(schemas) == 3
+    runner.validate({"approach": "A", "objection": "none", "cut": "none"}, schemas[0])
+    runner.validate({"score": 9.2, "verdict": "APPROVE", "top_risk": "none", "raise": "",
+                     "basis": None, "findings": []}, schemas[1])
+    runner.validate({"ruling": "upheld", "reason": "verified"}, schemas[2])
+
+
+@pytest.mark.parametrize("event_record,expect_ok", [
+    ({"type": "model_change", "model": "vllm/other-model", "resolvedModelIsFallback": False}, False),
+    ({"type": "model_change", "provider": "openai", "modelId": "gpt-5"}, False),
+    ({"type": "model_change", "model": "vllm/test-local", "resolvedModelIsFallback": True}, False),
+    ({"type": "model_change", "model": "vllm/test-local", "resolvedModelIsFallback": False}, True),
+])
+def test_verify_local_events_model_change_mismatch_is_unverified(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys, event_record, expect_ok
+):
+    # Audit-6 item 4: explicit model_change records in events.jsonl are checked against provider/model.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    model = "test-local"
+    payload = {"paths": [], "checks_run": [], "summary": "ok", "blockers": []}
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-mc"}),
+        json.dumps(event_record),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-mc.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-mc-{abs(hash(json.dumps(event_record, sort_keys=True)))}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--timeout", "30", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    if expect_ok:
+        assert code == 0 and out["meta"]["state"] == "ok", out
+        assert (run_dir / "result.json").is_file()
+    else:
+        assert code == 1 and out["meta"]["state"] == "unverified", out
+        assert "local events model mismatch" in out["meta"]["verification"]["issues"]
+        assert out["meta"]["verification"]["model_ok"] is False
+        assert out["result"] is None and not (run_dir / "result.json").exists()
+
+
+def test_local_worker_repo_refuses_symlink_and_accepts_real_path(
+    tmp_path, environment, monkeypatch
+):
+    # Audit-6 item 5: agent-run local refuses --repo containing a symlink in any component and
+    # names the resolved path to pass; the real path is accepted.
+    env, brief = environment
+    home = tmp_path / "home"
+    home.mkdir()
+    real_parent = tmp_path / "real-repos"
+    real_parent.mkdir()
+    real_repo = real_parent / "proj"
+    real_repo.mkdir()
+    git(real_repo, "init", "-q")
+    git(real_repo, "config", "user.email", "test@example.invalid")
+    git(real_repo, "config", "user.name", "Test")
+    (real_repo / "keep.txt").write_text("hi\n")
+    git(real_repo, "add", ".")
+    git(real_repo, "commit", "-qm", "init")
+
+    link_parent = tmp_path / "link-repos"
+    link_parent.symlink_to(real_parent)
+    direct_link = tmp_path / "proj-link"
+    direct_link.symlink_to(real_repo)
+
+    runs_dir = tmp_path / "runs-worker-link"
+    wt_root = tmp_path / "wt-worker-link"
+    local_env = dict(env, AGENT_RUN_HOME=str(runs_dir), AGENT_RUN_WORKTREE_ROOT=str(wt_root), HOME=str(home))
+    for linked_repo in (link_parent / "proj", direct_link):
+        p = subprocess.run(
+            [sys.executable, str(RUN), "local", "--repo", str(linked_repo), "--brief", str(brief)],
+            env=local_env, capture_output=True, text=True, timeout=15,
+        )
+        assert p.returncode != 0, (linked_repo, p.stdout, p.stderr)
+        assert "symlink" in p.stderr.lower() and f"pass {real_repo}" in p.stderr, (linked_repo, p.stderr)
+    assert not runs_dir.exists() or not list(runs_dir.glob("*/meta.json"))
+    assert not wt_root.exists() or not list(wt_root.iterdir())
+
+    # Passing the real path is accepted by prepare().
+    for key, value in local_env.items():
+        monkeypatch.setenv(key, value)
+    args = type("Args", (), {
+        "lane": "local", "repo": str(real_repo), "run_id": "20261206T000000-local-ok", "add_dir": [],
+    })()
+    runs_dir.mkdir(exist_ok=True)
+    assert runner.prepare(args, runs_dir, "local") == real_repo
+
+
+def test_read_local_file_refuses_cancelled_symlink_component_accepts_plain_parent(tmp_path, monkeypatch):
+    # Audit-6 item 6: read_local_file walks unnormalized components with O_NOFOLLOW before normalizing,
+    # refusing alias/../x.md even when alias/.. cancels out lexically and realpath == abspath,
+    # while plain ../x.md with no links still works.
+    work = tmp_path / "work"
+    sub = work / "sub"
+    real_child = sub / "real_child"
+    sibling = work / "sib"
+    real_child.mkdir(parents=True)
+    sibling.mkdir(parents=True)
+    (work / "x.md").write_text("parent-ok\n")
+    (sub / "x.md").write_text("sub-ok\n")
+
+    (sub / "alias").symlink_to(real_child)
+    (sub / "dotlink").symlink_to(".")
+    (sub / "siblink").symlink_to(sibling)
+
+    monkeypatch.chdir(sub)
+    # alias/.. cancels back to sub, so os.path.realpath == os.path.abspath.
+    assert os.path.realpath("alias/../x.md") == os.path.abspath("alias/../x.md")
+
+    assert runner.read_local_file("Local brief", "../x.md", max_bytes=1024) == b"parent-ok\n"
+    assert runner.read_local_file("Local brief", "real_child/../x.md", max_bytes=1024) == b"sub-ok\n"
+
+    for bad in ("alias/../x.md", "dotlink/../x.md", "siblink/../x.md", str(sub / "alias" / ".." / "x.md")):
+        with pytest.raises(ValueError, match="symlink"):
+            runner.read_local_file("Local brief", bad, max_bytes=1024)
 
 
 
 
+
+
+
+
+
+def test_local_schema_with_pattern_is_refused_before_run(environment, tmp_path):
+    env, _ = environment
+    work = tmp_path / "work"
+    work.mkdir()
+    schema = work / "schema.json"
+    schema.write_text(json.dumps({"type": "object", "properties": {"x": {"type": "string", "pattern": "^(a+)+$"}}}))
+    brief = work / "brief.md"
+    brief.write_text("brief")
+    runs = tmp_path / "runs-pattern"
+    proc = subprocess.run([sys.executable, str(RUN), "ask", "--model", "local", "--repo", str(work),
+                           "--brief", str(brief), "--schema", str(schema), "--wait", "0"],
+                          env=dict(env, AGENT_RUN_HOME=str(runs)), capture_output=True, text=True, timeout=60)
+    assert proc.returncode != 0 and "may not use 'pattern'" in proc.stderr
+    assert not runs.exists() or not any(runs.glob("*/meta.json"))
+    assert runner.schema_uses_pattern({"anyOf": [{"items": [{"pattern": "x"}]}]})
+    assert not runner.schema_uses_pattern(runner.RESULT_SCHEMA)

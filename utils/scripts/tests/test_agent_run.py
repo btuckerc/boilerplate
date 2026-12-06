@@ -12348,5 +12348,121 @@ def test_settle_abandoned_bounds_patch_capture_and_ignored_files(tmp_path, repo,
     assert any("patch capture failed:" in i for i in saved["verification"]["issues"]), saved["verification"]["issues"]
 
 
+def test_verify_local_extracts_trailing_raw_json_after_fenced_draft_and_sets_blockers(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe
+):
+    # Audit-14 item 1: a trailing raw JSON value after an earlier fenced draft wins over the draft.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    model = "test-local"
+    monkeypatch.setattr(runner, "local_configuration", lambda: (model, None))
+
+    draft = {"paths": [], "checks_run": [], "summary": "draft ok", "blockers": []}
+    final = {"paths": [], "checks_run": [], "summary": "found blocker", "blockers": ["missing test"]}
+    reply_text = f"Draft:\n```json\n{json.dumps(draft)}\n```\nFinal:\n{json.dumps(final)}"
+    msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": reply_text}],
+    }
+    records = [
+        {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+        {"type": "thinking_level_change", "thinkingLevel": "medium"},
+        {"type": "message", "message": msg},
+    ]
+    transcript_bytes = ("\n".join(json.dumps(r) for r in records) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s1"}),
+        json.dumps({"type": "message_end", "message": msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s1.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / "runs"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    assert code == 1
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    extracted = json.loads((run_dir / "result.json").read_text())
+    assert extracted == final, extracted
+    assert meta["state"] == "blockers", meta
+
+    # Trailing raw array after fenced draft also wins; non-JSON trailing braces/brackets keep the fence.
+    arr_dir = tmp_path / "trailing-array"
+    _local_reply(arr_dir, 'Draft:\n```json\n{"score": 1}\n```\nFinal:\n[1, 2]')
+    assert json.loads((arr_dir / "result.json").read_text()) == [1, 2]
+
+    prose_dir = tmp_path / "prose-brace"
+    _local_reply(prose_dir, 'Result:\n```json\n{"score": 7}\n```\nNote: {not json}')
+    assert json.loads((prose_dir / "result.json").read_text()) == {"score": 7}
+
+
+@pytest.mark.parametrize("model,expected_state", [("luna", "timeout"), ("local", "unverified")])
+def test_subsecond_claude_budget_after_admission_clamps_deadline_to_start(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, model, expected_state
+):
+    # Audit-14 item 2: when Claude parent budget leaves 0.75 s after admission (allowance == 0),
+    # no worker executes and deadline_at == started_at <= decided_at.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    runs_dir = tmp_path / f"runs-{model}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    caller = tmp_path / f"caller-{model}"
+    caller.mkdir()
+    if model == "local":
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    clock = {"now": 1000.0}
+    real_acquire = runner.acquire_slot
+
+    def slow_acquire(root, pool):
+        slot = real_acquire(root, pool)
+        clock["now"] = 1000.0 + runner.CLAUDE_BUDGET - 0.75
+        return slot
+
+    def fake_monotonic():
+        val = clock["now"]
+        if val > 1000.0:
+            clock["now"] += 0.001
+        return val
+
+    monkeypatch.setattr(runner.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(runner, "acquire_slot", slow_acquire)
+    monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("execute must not be called"))
+
+    code = runner.main(["ask", "--model", model, "--repo", str(caller), "--brief", str(brief), "--ignore-quota"])
+    assert code == 1
+    meta = json.loads(next(runs_dir.glob("*/meta.json")).read_text())
+    assert meta["state"] == expected_state, meta
+    assert meta["pid"] is None, meta
+    assert not Path(env["FAKE_CALLED"]).exists()
+    started_dt = runner.dt.datetime.fromisoformat(meta["started_at"])
+    deadline_dt = runner.dt.datetime.fromisoformat(meta["deadline_at"])
+    decided_dt = runner.dt.datetime.fromisoformat(meta["decided_at"])
+    assert meta["deadline_at"] == meta["started_at"], meta
+    assert decided_dt >= deadline_dt == started_dt, meta
+
+
+
 
 

@@ -9262,6 +9262,8 @@ def test_decide_receipt_state_table():
                                     expected = "unverified"
                                 elif omp_timeout:
                                     expected = "timeout"
+                                elif base == "timeout":
+                                    expected = "unverified"
                                 else:
                                     expected = base
                             else:
@@ -12096,4 +12098,494 @@ def test_local_models_probe_timeout_is_failed_unless_deadline_passed(
         assert out["result"] is None and not (run_dir / "result.json").exists()
     finally:
         close_srv()
+
+
+# --- Release-audit round-10 repair tests ---
+
+def test_local_watchdog_armed_before_initial_receipt_and_index_writes(environment, tmp_path):
+    # Audit-10: watchdog is armed at run start before initial meta.json and index.jsonl writes;
+    # stalling the initial index append past deadline + grace causes the runner to exit and
+    # the receipt to recover as abandoned (or unverified), never running after recovery.
+    assert runner.LOCAL_FINALIZE_GRACE == 10
+    assert runner.LOCAL_FINALIZE_LOCK_TIMEOUT == 5
+
+    env, brief = environment
+    home = tmp_path / "home"
+    home.mkdir()
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    runs_dir = tmp_path / "runs-wd-init-index"
+    armed_log = tmp_path / "armed.json"
+    timeout = 0.5
+    grace = 0.5
+    lock_timeout = 0.5
+    script = (
+        "import importlib.machinery, importlib.util, json, pathlib, sys, threading\n"
+        f"path = {str(RUN)!r}\n"
+        "loader = importlib.machinery.SourceFileLoader('agent_run_wd_init', path)\n"
+        "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "loader.exec_module(mod)\n"
+        f"mod.LOCAL_FINALIZE_GRACE = {grace!r}\n"
+        f"mod.LOCAL_FINALIZE_LOCK_TIMEOUT = {lock_timeout!r}\n"
+        "seen = []\n"
+        "real_atomic_json = mod.atomic_json\n"
+        "def spy_atomic_json(p, val):\n"
+        "    if str(p).endswith('meta.json') and isinstance(val, dict) and val.get('state') == 'running':\n"
+        "        wd = mod._LOCAL_WATCHDOG.get()\n"
+        "        seen.append({'step': 'initial_meta', 'armed': wd is not None and wd._thread.is_alive()})\n"
+        "    return real_atomic_json(p, val)\n"
+        "mod.atomic_json = spy_atomic_json\n"
+        "real_append_index = mod.append_index\n"
+        "def stalled_initial_index(root, meta):\n"
+        "    if meta.get('state') == 'running':\n"
+        "        wd = mod._LOCAL_WATCHDOG.get()\n"
+        "        seen.append({'step': 'initial_index', 'armed': wd is not None and wd._thread.is_alive()})\n"
+        f"        pathlib.Path({str(armed_log)!r}).write_text(json.dumps(seen))\n"
+        "        threading.Event().wait()\n"
+        "    return real_append_index(root, meta)\n"
+        "mod.append_index = stalled_initial_index\n"
+        f"sys.exit(mod.main(['ask', '--model', 'local', '--repo', {str(caller)!r}, '--brief', {str(brief)!r},\n"
+        f"                   '--timeout', {str(timeout)!r}, '--json']))\n"
+    )
+    run_env = dict(env, HOME=str(home), AGENT_RUN_HOME=str(runs_dir))
+    started = time.monotonic()
+    proc = subprocess.run([sys.executable, "-c", script], env=run_env, capture_output=True, text=True, timeout=15)
+    elapsed = time.monotonic() - started
+    assert proc.returncode == 1
+    assert proc.stdout == "", proc.stdout
+    assert elapsed < timeout + grace + lock_timeout + 2.0, f"watchdog took too long: {elapsed:.2f}s"
+
+    armed = json.loads(armed_log.read_text())
+    assert armed == [
+        {"step": "initial_meta", "armed": True},
+        {"step": "initial_index", "armed": True},
+    ], armed
+
+    meta_path = next(runs_dir.glob("*/meta.json"))
+    run_id = meta_path.parent.name
+    raw_meta = json.loads(meta_path.read_text())
+    assert raw_meta["state"] in {"running", "unverified"}, raw_meta
+
+    with runner.get_run(runs_dir, run_id, persist=True) as (_, recovered):
+        assert recovered["state"] in {"abandoned", "unverified"}, recovered
+        assert recovered["state"] != "running"
+    persisted = json.loads(meta_path.read_text())
+    assert persisted["state"] in {"abandoned", "unverified"} and persisted["state"] != "running"
+
+
+def test_local_watchdog_stalled_result_write_holding_lock_kills_children_and_recovers_abandoned(
+    environment, tmp_path
+):
+    # Audit-10: a stalled intermediate result.json write holding finalize_lock -> watchdog kills
+    # registered child process groups without taking any lock, times out on finalize_lock after
+    # LOCAL_FINALIZE_LOCK_TIMEOUT, exits without writing, and _settle_abandoned recovers it as abandoned.
+    env, brief = environment
+    home = tmp_path / "home"
+    home.mkdir()
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    runs_dir = tmp_path / "runs-wd-locked-result"
+    child_pid_file = tmp_path / "locked-result-child.pid"
+    timeout = 0.5
+    grace = 0.5
+    lock_timeout = 0.5
+    script = (
+        "import importlib.machinery, importlib.util, io, json, pathlib, subprocess, sys, tarfile, threading\n"
+        f"path = {str(RUN)!r}\n"
+        "loader = importlib.machinery.SourceFileLoader('agent_run_wd_reslock', path)\n"
+        "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "loader.exec_module(mod)\n"
+        f"mod.LOCAL_FINALIZE_GRACE = {grace!r}\n"
+        f"mod.LOCAL_FINALIZE_LOCK_TIMEOUT = {lock_timeout!r}\n"
+        "mod.local_configuration = lambda: ('test-local', None)\n"
+        "mod.probe_scope = lambda **kw: None\n"
+        "mod.local_sandbox = lambda *a, **kw: ['bwrap', '--ro-bind', '/', '/', '--clearenv', '--disable-userns']\n"
+        "payload = {'paths': [], 'checks_run': [], 'summary': 'ok', 'blockers': []}\n"
+        "msg = {'role': 'assistant', 'provider': 'vllm', 'model': 'test-local', 'stopReason': 'stop',\n"
+        "       'content': [{'type': 'text', 'text': json.dumps(payload)}]}\n"
+        "tr = ('\\n'.join([\n"
+        "    json.dumps({'type': 'model_change', 'model': 'vllm/test-local', 'resolvedModelIsFallback': False}),\n"
+        "    json.dumps({'type': 'thinking_level_change', 'thinkingLevel': 'medium'}),\n"
+        "    json.dumps({'type': 'message', 'message': msg}),\n"
+        "]) + '\\n').encode()\n"
+        "ev = '\\n'.join([\n"
+        "    json.dumps({'type': 'session', 'id': 's-wd-reslock'}),\n"
+        "    json.dumps({'type': 'message_end', 'message': msg}),\n"
+        "]) + '\\n'\n"
+        "def _exec(command, cwd, run, meta, deadline, interrupted, **kw):\n"
+        "    meta['sandbox_argv'] = list(command)\n"
+        "    rp = pathlib.Path(str(run))\n"
+        "    (rp / 'events.jsonl').write_text(ev)\n"
+        "    (rp / 'stderr.log').write_text('')\n"
+        "    with tarfile.open(rp / 'child-export.tar', 'w') as t:\n"
+        "        ti = tarfile.TarInfo('sessions/2026_s-wd-reslock.jsonl'); ti.size = len(tr)\n"
+        "        t.addfile(ti, io.BytesIO(tr))\n"
+        "        done = tarfile.TarInfo('.export-complete'); done.type = tarfile.FIFOTYPE; done.size = 0\n"
+        "        t.addfile(done)\n"
+        "    # Spawn a live child process group registered with the watchdog.\n"
+        "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+        "    wd = mod._LOCAL_WATCHDOG.get()\n"
+        "    assert wd is not None and wd.register_child(child.pid, mod.process_start(child.pid))\n"
+        f"    pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid))\n"
+        "    return 0, None\n"
+        "mod.execute = _exec\n"
+        "real_atomic_bytes = mod.atomic_bytes\n"
+        "def stalled_result_write(p, data):\n"
+        "    if str(p).endswith('result.json'):\n"
+        "        threading.Event().wait()\n"
+        "    return real_atomic_bytes(p, data)\n"
+        "mod.atomic_bytes = stalled_result_write\n"
+        f"sys.exit(mod.main(['ask', '--model', 'local', '--repo', {str(caller)!r}, '--brief', {str(brief)!r},\n"
+        f"                   '--timeout', {str(timeout)!r}, '--json']))\n"
+    )
+    run_env = dict(env, HOME=str(home), AGENT_RUN_HOME=str(runs_dir))
+    started = time.monotonic()
+    proc = subprocess.run([sys.executable, "-c", script], env=run_env, capture_output=True, text=True, timeout=15)
+    elapsed = time.monotonic() - started
+    assert proc.returncode == 1
+    assert proc.stdout == "", proc.stdout
+    assert elapsed < timeout + grace + lock_timeout + 2.0, f"watchdog took too long: {elapsed:.2f}s"
+
+    assert child_pid_file.exists()
+    child_pid = int(child_pid_file.read_text().strip())
+    wait_dead = time.monotonic() + 2.0
+    while time.monotonic() < wait_dead and _pid_alive(child_pid):
+        time.sleep(0.02)
+    if _pid_alive(child_pid):
+        with contextlib.suppress(OSError):
+            os.kill(child_pid, 9)
+        pytest.fail(f"child pid {child_pid} survived watchdog while finalize_lock was held")
+
+    meta_path = next(runs_dir.glob("*/meta.json"))
+    run_dir = meta_path.parent
+    raw_meta = json.loads(meta_path.read_text())
+    assert raw_meta["state"] == "running", raw_meta
+
+    with runner.get_run(runs_dir, run_dir.name, persist=True) as (_, recovered):
+        assert recovered["state"] == "abandoned", recovered
+    persisted = json.loads(meta_path.read_text())
+    assert persisted["state"] == "abandoned", persisted
+
+    # Verify abandoned runs can never be accepted.
+    accept_proc = subprocess.run(
+        [sys.executable, str(RUN), "accept", run_dir.name],
+        env=run_env, capture_output=True, text=True, timeout=15,
+    )
+    assert accept_proc.returncode != 0
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_local_watchdog_forced_receipt_calls_decide_receipt_state_and_uses_run_deadline(
+    tmp_path, monkeypatch, cancelled
+):
+    # Audit-10: watchdog uses the run's own monotonic deadline (not construction time) and
+    # routes forced receipts (forced late, or cancelled) through decide_receipt_state.
+    import datetime as dt
+
+    root_dir = tmp_path / "runs-wd-decide"
+    run_id = f"20261206-wd-decide-{cancelled}"
+    (root_dir / run_id).mkdir(parents=True)
+    start_mono = runner._REAL_MONOTONIC() - 10.0
+    deadline = start_mono + 5.0  # already 5s past deadline at construction time
+    start_utc = dt.datetime(2026, 12, 6, 3, 0, 0, tzinfo=dt.timezone.utc)
+    deadline_utc = start_utc + dt.timedelta(seconds=5.0)
+    initial_meta = {
+        "schema_version": 1, "run": run_id, "lane": "ask", "model": "test-local", "effort": "medium",
+        "pool": "local", "state": "running", "host": "test",
+        "parent": {"session_id": None, "harness": None},
+        "child": {"harness": "omp", "session_id": None, "transcript_path": None},
+        "started_at": start_utc.isoformat(timespec="microseconds"),
+        "deadline_at": deadline_utc.isoformat(timespec="microseconds"),
+        "decided_at": None, "ended_at": None,
+    }
+    runner.atomic_json(root_dir / run_id / "meta.json", initial_meta)
+    runner.atomic_json(root_dir / run_id / "result.json", {"stale": True})
+
+    decide_calls = []
+    real_decide = runner.decide_receipt_state
+
+    def spy_decide(*args, **kwargs):
+        res = real_decide(*args, **kwargs)
+        decide_calls.append((args, kwargs, res))
+        return res
+
+    monkeypatch.setattr(runner, "decide_receipt_state", spy_decide)
+    exits = []
+    with runner.pin_directory(root_dir) as root, root.open_dir(run_id) as run:
+        wd = runner._LocalWatchdog(
+            root, run, initial_meta=initial_meta,
+            start_mono=start_mono, start_utc=start_utc,
+            deadline=deadline, deadline_utc=deadline_utc,
+            is_cancelled=lambda: cancelled, cancel_mono=[None],
+            initial_children=frozenset(), exit_fn=exits.append,
+        )
+        assert wd._real_deadline == deadline
+        wd._fire(cancelled=cancelled)
+
+    assert exits == [1]
+    assert len(decide_calls) == 1
+    _, kw, res = decide_calls[0]
+    assert kw["local"] is True
+    assert kw["cancelled"] is cancelled
+    meta = json.loads((root_dir / run_id / "meta.json").read_text())
+    assert not (root_dir / run_id / "result.json").exists()
+    entries = _index_entries_for(root_dir, run_id)
+    if cancelled:
+        assert res[0] == "cancelled" and meta["state"] == "cancelled"
+        assert [e["state"] for e in entries] == ["cancelled"]
+    else:
+        assert kw["now_mono"] >= deadline
+        assert res[0] == "unverified" and res[2] is True
+        assert meta["state"] == "unverified"
+        assert meta["error"] == "run deadline exceeded; consistency not checked"
+        assert dt.datetime.fromisoformat(meta["decided_at"]) >= deadline_utc
+        assert [e["state"] for e in entries] == ["unverified"]
+
+
+@pytest.mark.parametrize("omp_exit", [0, runner.LOCAL_OMP_TIMEOUT_EXIT])
+def test_local_ontime_verifier_timeout_error_is_unverified_never_timeout(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys, omp_exit
+):
+    # Audit-10: a TimeoutError raised by any host step before the deadline (e.g. a verifier read)
+    # is unverified with the error recorded, never timeout; timeout for Local requires clean OMP --max-time.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(json.dumps({"type": "session", "id": "s-ver-to"}) + "\n")
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            ("sessions/2026_s-ver-to.jsonl", "file", b"{}\n"),
+            (".export-complete", "fifo", b""),
+        ])
+        return omp_exit, None
+
+    def verifier_timeout(*args, **kwargs):
+        raise TimeoutError("verifier read stalled on host")
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    monkeypatch.setattr(runner, "jsonl", verifier_timeout)
+    runs_dir = tmp_path / f"runs-ver-to-{omp_exit}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--timeout", "30", "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["state"] == "unverified" and out["meta"]["state"] == "unverified", meta
+    assert meta["error"] == "verifier read stalled on host"
+    assert out["result"] is None
+    assert not (run_dir / "result.json").exists()
+
+
+def test_exact_decimal_validation_local_subset_and_cloud_multiple_of(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys
+):
+    # Audit-10: schema checks decode both answer and schema with parse_float=decimal.Decimal so
+    # 1.0000000000000001 is not an integer and is > 1, and 9007199254740993.0 is not a multiple of 2,
+    # while keeping original answer text in result.json and existing float-decoded result for printing.
+    import decimal as _dec
+
+    # Direct exact_json + validate checks (including enum/const/uniqueItems and huge exponent).
+    v_eps = runner.exact_json.decode('{"x": 1.0000000000000001}')
+    assert isinstance(v_eps["x"], _dec.Decimal)
+    with pytest.raises(runner.SchemaMismatch, match="expected integer"):
+        runner.validate(v_eps, {"type": "object", "properties": {"x": {"type": "integer"}}})
+    with pytest.raises(runner.SchemaMismatch, match="maximum"):
+        runner.validate(v_eps, {"type": "object", "properties": {"x": {"type": "number", "maximum": 1}}})
+    runner.validate(v_eps, {"type": "object", "properties": {"x": {"type": "number", "exclusiveMinimum": 1}}})
+    with pytest.raises(runner.SchemaMismatch, match="not in enum"):
+        runner.validate(v_eps["x"], {"enum": [1]})
+    runner.validate(runner.exact_json.decode("[1.0, 1.0000000000000001]"), {"uniqueItems": True})
+    with pytest.raises(runner.SchemaMismatch, match="nonunique"):
+        runner.validate(runner.exact_json.decode("[1, 1.00]"), {"uniqueItems": True})
+
+    v_big = runner.exact_json.decode('{"x": 9007199254740993.0}')
+    with pytest.raises(runner.SchemaMismatch, match="multipleOf"):
+        runner.validate(v_big, {"type": "object", "properties": {"x": {"type": "number", "multipleOf": 2}}})
+    runner.validate(
+        runner.exact_json.decode('{"x": 9007199254740992.0}'),
+        {"type": "object", "properties": {"x": {"type": "number", "multipleOf": 2}}},
+    )
+    # Huge negative exponent does not stall multipleOf.
+    with pytest.raises(runner.SchemaMismatch, match="multipleOf"):
+        runner.validate(runner.exact_json.decode("1e-10000000"), {"type": "number", "multipleOf": 1})
+
+    # End-to-end Local subset (ask --model local): 1.0000000000000001 fails integer & maximum: 1,
+    # passes minimum: 1.0000000000000001 while 1.0 fails minimum: 1.0000000000000001.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    def run_local_case(tag, schema_text, raw_answer):
+        schema_file = tmp_path / f"schema-local-{tag}.json"
+        schema_file.write_text(schema_text)
+        msg = {
+            "role": "assistant", "provider": "vllm", "model": "test-local", "stopReason": "stop",
+            "content": [{"type": "text", "text": raw_answer}],
+        }
+        tr = ("\n".join([
+            json.dumps({"type": "model_change", "model": "vllm/test-local", "resolvedModelIsFallback": False}),
+            json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+            json.dumps({"type": "message", "message": msg}),
+        ]) + "\n").encode()
+        ev = "\n".join([
+            json.dumps({"type": "session", "id": f"s-dec-{tag}"}),
+            json.dumps({"type": "message_end", "message": msg}),
+        ]) + "\n"
+
+        def _exec(command, cwd, run, meta, deadline, interrupted, **kw):
+            meta["sandbox_argv"] = list(command)
+            rp = Path(str(run))
+            (rp / "events.jsonl").write_text(ev)
+            (rp / "stderr.log").write_text("")
+            _tar(rp / "child-export.tar", [
+                (f"sessions/2026_s-dec-{tag}.jsonl", "file", tr),
+                (".export-complete", "fifo", b""),
+            ])
+            return 0, None
+
+        monkeypatch.setattr(runner, "execute", _exec)
+        runs_dir = tmp_path / f"runs-dec-local-{tag}"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+        capsys.readouterr()
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                            "--schema", str(schema_file), "--timeout", "30", "--json"])
+        out = json.loads(capsys.readouterr().out)
+        run_dir = next(runs_dir.glob("*/meta.json")).parent
+        return code, out, run_dir
+
+    code_int, out_int, _ = run_local_case(
+        "int", '{"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"integer"}}}',
+        '{"x": 1.0000000000000001}',
+    )
+    assert code_int == 1 and out_int["meta"]["state"] == "unverified", out_int
+
+    code_max, out_max, _ = run_local_case(
+        "max", '{"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"number","maximum":1}}}',
+        '{"x": 1.0000000000000001}',
+    )
+    assert code_max == 1 and out_max["meta"]["state"] == "unverified", out_max
+
+    schema_min_eps = '{"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"number","minimum":1.0000000000000001}}}'
+    code_min_fail, out_min_fail, _ = run_local_case("min-fail", schema_min_eps, '{"x": 1.0}')
+    assert code_min_fail == 1 and out_min_fail["meta"]["state"] == "unverified", out_min_fail
+
+    code_min_ok, out_min_ok, run_min_ok = run_local_case("min-ok", schema_min_eps, '{"x": 1.0000000000000001}')
+    assert code_min_ok == 0 and out_min_ok["meta"]["state"] == "ok", out_min_ok
+    assert "1.0000000000000001" in (run_min_ok / "result.json").read_text()
+    assert out_min_ok["result"] == {"x": 1.0}
+
+    # End-to-end Cloud multipleOf (ask --model sol / codex): 9007199254740993.0 is not a multiple of 2.
+    cloud_schema = tmp_path / "schema-cloud-mult.json"
+    cloud_schema.write_text(
+        '{"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"number","multipleOf":2}}}'
+    )
+
+    def run_cloud_case(tag, raw_answer):
+        def _exec(command, cwd, run, meta, deadline, interrupted, **kw):
+            rp = Path(str(run))
+            (rp / "child/result.json").write_text(raw_answer)
+            return 0, None
+
+        monkeypatch.setattr(runner, "execute", _exec)
+        monkeypatch.setattr(runner, "verify_codex", lambda run, meta: {
+            "model_ok": True, "effort_ok": True, "sandbox_ok": True,
+            "spawned_subagents": 0, "mcp_calls": 0, "issues": [],
+        })
+        runs_dir = tmp_path / f"runs-dec-cloud-{tag}"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+        capsys.readouterr()
+        code = runner.main(["ask", "--model", "sol", "--repo", str(caller), "--brief", str(brief),
+                            "--schema", str(cloud_schema), "--ignore-quota", "--timeout", "30", "--json"])
+        out = json.loads(capsys.readouterr().out)
+        run_dir = next(runs_dir.glob("*/meta.json")).parent
+        return code, out, run_dir
+
+    code_odd, out_odd, _ = run_cloud_case("odd", '{"x": 9007199254740993.0}')
+    assert code_odd == 1 and out_odd["meta"]["state"] == "failed", out_odd
+    assert "multipleOf" in out_odd["meta"]["error"]
+
+    code_even, out_even, run_even = run_cloud_case("even", '{"x": 9007199254740992.0}')
+    assert code_even == 0 and out_even["meta"]["state"] == "ok", out_even
+    assert "9007199254740992.0" in (run_even / "result.json").read_text()
+    assert out_even["result"] == {"x": 9007199254740992.0}
+
+    # Verify Claude and Agy verifiers also preserve exact decimal tokens in result.json.
+    for kind in ("claude", "agy"):
+        vdir = tmp_path / f"verify-exact-{kind}"
+        vdir.mkdir()
+        if kind == "claude":
+            (vdir / "events.jsonl").write_text(
+                '{"type":"result","is_error":false,"session_id":"abc","structured_output":{"x":9007199254740993.0,"y":1.0000000000000001}}'
+            )
+            with runner.pin_directory(vdir) as pinned:
+                runner.verify_claude(pinned, {"model": "claude-opus-5-5", "effort": "high", "child": {}}, caller)
+        else:
+            (vdir / "events.jsonl").write_text(
+                '{"status":"SUCCESS","conversation_id":"00000000-0000-0000-0000-000000000000","structured_output":{"x":9007199254740993.0,"y":1.0000000000000001}}'
+            )
+            with runner.pin_directory(vdir) as pinned:
+                runner.verify_agy(pinned, {"lane": "ask", "model": "gemini-4-neon-high", "child": {}})
+        raw_saved = (vdir / "result.json").read_text()
+        assert "9007199254740993.0" in raw_saved and "1.0000000000000001" in raw_saved, raw_saved
+
+
+def test_validate_lazy_diagnostic_paths_zero_constructions_on_valid_answer(monkeypatch):
+    # Audit-10: diagnostic paths are built lazily only when raising an error, not per element.
+    calls = []
+    real_fmt = runner._format_schema_path
+
+    def spy_fmt(root_path, parts):
+        res = real_fmt(root_path, parts)
+        calls.append(res)
+        return res
+
+    monkeypatch.setattr(runner, "_format_schema_path", spy_fmt)
+    long_key = "k" * 200
+    valid_answer = {long_key: list(range(1000))}
+    schema = {
+        "type": "object",
+        "required": [long_key],
+        "additionalProperties": False,
+        "properties": {long_key: {"type": "array", "items": {"type": "integer"}}},
+    }
+    runner.validate(valid_answer, schema)
+    assert calls == [], f"expected 0 path constructions on valid answer, got {len(calls)}"
+
+    # Even with a combinator whose first branch mismatches every element, no paths are built.
+    comb_schema = {
+        "type": "object",
+        "properties": {
+            long_key: {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
+        },
+    }
+    runner.validate(valid_answer, comb_schema)
+    assert calls == [], f"expected 0 path constructions with combinator on valid answer, got {len(calls)}"
+
+    # On an actual mismatch, exactly one diagnostic path is built with the full element path.
+    invalid_answer = {long_key: list(range(999)) + ["bad"]}
+    with pytest.raises(runner.SchemaMismatch, match=re.escape(f"$.{long_key}[999]: expected integer")):
+        runner.validate(invalid_answer, schema)
+    assert calls == [f"$.{long_key}[999]"], calls
+
 

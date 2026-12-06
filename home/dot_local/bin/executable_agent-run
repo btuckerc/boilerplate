@@ -6,9 +6,9 @@ import contextlib
 import collections
 import contextvars
 import datetime as dt
+import decimal
 import errno
 import fcntl
-from fractions import Fraction
 import functools
 import hashlib
 import ipaddress
@@ -165,6 +165,7 @@ LOCAL_MAX_JSONL_RECORDS = 500_000  # Local transcripts so far peak near 75,000 r
 LOCAL_BRIEF_MAX_BYTES = 1024 * 1024
 LOCAL_SCHEMA_MAX_BYTES = 256 * 1024
 LOCAL_FINALIZE_GRACE = 10
+LOCAL_FINALIZE_LOCK_TIMEOUT = 5
 LOCAL_MODELS_PROBE_TIMEOUT = 2.0
 MAX_JSONL_ISSUES = 20
 RELAY_MAX_CONNECTIONS = 4  # concurrent model connections per run; the server batches 4
@@ -2375,6 +2376,129 @@ class SchemaMismatch(ValueError):
     """Raised only for a genuine JSON Schema instance mismatch; combinators catch only this."""
 
 
+def _format_schema_path(root_path, parts):
+    if not parts:
+        return root_path
+    return root_path + "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in parts)
+
+
+def _to_exact_decimal(x):
+    if isinstance(x, decimal.Decimal):
+        return x
+    if isinstance(x, int):
+        return decimal.Decimal(x)
+    return decimal.Decimal(str(x))
+
+
+def _is_finite_number(x):
+    if isinstance(x, bool):
+        return False
+    if isinstance(x, int):
+        return True
+    if isinstance(x, float):
+        return math.isfinite(x)
+    if isinstance(x, decimal.Decimal):
+        return x.is_finite()
+    return False
+
+
+def _is_exact_integer(x):
+    if isinstance(x, bool):
+        return False
+    if isinstance(x, int):
+        return True
+    if isinstance(x, float):
+        return math.isfinite(x) and x.is_integer()
+    if isinstance(x, decimal.Decimal):
+        if not x.is_finite():
+            return False
+        if x.is_zero():
+            return True
+        t = x.as_tuple()
+        if t.exponent >= 0:
+            return True
+        frac_len = -t.exponent
+        if frac_len >= len(t.digits):
+            return False
+        return all(d == 0 for d in t.digits[-frac_len:])
+    return False
+
+
+def _digits_to_int(digits):
+    n = len(digits)
+    if n <= 4000:
+        return int("".join(map(str, digits)))
+    acc = 0
+    step = 1000
+    base = 10 ** step
+    i = 0
+    while i + step <= n:
+        acc = acc * base + int("".join(map(str, digits[i:i + step])))
+        i += step
+    rem = n - i
+    if rem:
+        acc = acc * (10 ** rem) + int("".join(map(str, digits[i:])))
+    return acc
+
+
+def _decimal_parts(x):
+    """Return (mantissa_int >= 0, exponent_int) for finite int, float, or Decimal."""
+    if isinstance(x, int):
+        return abs(x), 0
+    d = x if isinstance(x, decimal.Decimal) else decimal.Decimal(str(x))
+    if d.is_zero():
+        return 0, 0
+    _, digits, exp = d.as_tuple()
+    end = len(digits)
+    while end > 0 and digits[end - 1] == 0:
+        end -= 1
+        exp += 1
+    if end == 0:
+        return 0, 0
+    return _digits_to_int(digits[:end]), exp
+
+
+def _is_exact_multiple(val, mult):
+    """Return True iff exact decimal val is an integer multiple of positive exact decimal mult."""
+    if isinstance(val, int) and isinstance(mult, int):
+        return val % mult == 0
+    m_v, e_v = _decimal_parts(val)
+    if m_v == 0:
+        return True
+    m_m, e_m = _decimal_parts(mult)
+    diff = e_v - e_m
+    if diff >= 0:
+        return ((m_v % m_m) * pow(10, diff, m_m)) % m_m == 0
+    if m_v % m_m != 0:
+        return False
+    q = m_v // m_m
+    k = -diff
+    if q.bit_length() <= 3 * k:
+        return False
+    return q % (10 ** k) == 0
+
+
+def _canonical_decimal(x):
+    """Unique canonical string for any mathematically equal finite JSON number."""
+    if isinstance(x, int):
+        if x == 0:
+            return "0"
+        s = str(x)
+        neg = s.startswith("-")
+        digits = s[1:] if neg else s
+        stripped = digits.rstrip("0")
+        exp = len(digits) - len(stripped)
+        return ("-" if neg else "") + stripped + (f"e{exp}" if exp else "")
+    d = x if isinstance(x, decimal.Decimal) else decimal.Decimal(str(x))
+    if d.is_zero():
+        return "0"
+    sign, digits, exp = d.as_tuple()
+    dig_str = "".join(map(str, digits)).lstrip("0")
+    stripped = dig_str.rstrip("0")
+    exp += len(dig_str) - len(stripped)
+    return ("-" if sign else "") + stripped + (f"e{exp}" if exp else "")
+
+
 def validate(value, schema, root=None, path="$", depth=0, *,
              max_visits=SCHEMA_VALIDATE_MAX_VISITS, deadline=None, cancelled=None, allow_pattern=True):
     """Validate the JSON Schema subset used by worker schemas; fail closed otherwise."""
@@ -2388,6 +2512,16 @@ def validate(value, schema, root=None, path="$", depth=0, *,
     enum_cache = {}
     const_cache = {}
     digest_cache = {}
+    path_parts = []
+    in_combinator = 0
+
+    def _fmt():
+        return _format_schema_path(path, path_parts)
+
+    def _mismatch(detail):
+        if in_combinator:
+            raise SchemaMismatch()
+        raise SchemaMismatch(f"{_fmt()}: {detail}")
 
     def _charge(n=1):
         nonlocal visits, next_abort_check
@@ -2406,70 +2540,73 @@ def validate(value, schema, root=None, path="$", depth=0, *,
             return cached
         before = visits
 
-        def _normalize(x):
+        def _serialize(x):
             _charge()
-            if x is None or isinstance(x, bool):
-                return x
+            if x is None:
+                return "null"
+            if isinstance(x, bool):
+                return "true" if x else "false"
             if isinstance(x, int):
                 bits = x.bit_length()
                 if bits >= 64:
                     _charge(bits // 3)
-                return x
+                return _canonical_decimal(x)
             if isinstance(x, float):
                 if not math.isfinite(x):
                     raise ValueError("non-finite number")
-                return int(x) if x.is_integer() else x
+                return _canonical_decimal(x)
+            if isinstance(x, decimal.Decimal):
+                if not x.is_finite():
+                    raise ValueError("non-finite number")
+                t = x.as_tuple()
+                if len(t.digits) >= 20:
+                    _charge(len(t.digits))
+                return _canonical_decimal(x)
             if isinstance(x, str):
                 if x:
                     _charge(len(x))
-                return x
+                return json.dumps(x, ensure_ascii=False)
             if isinstance(x, list):
-                return [_normalize(item) for item in x]
+                return "[" + ",".join(_serialize(item) for item in x) + "]"
             if isinstance(x, dict):
-                out = {}
-                for k, item in x.items():
+                for k in x:
                     if not isinstance(k, str):
                         raise ValueError("JSON object keys must be strings")
+                parts = []
+                for k in sorted(x):
                     _charge(len(k) + 1)
-                    out[k] = _normalize(item)
-                return out
+                    parts.append(json.dumps(k, ensure_ascii=False) + ":" + _serialize(x[k]))
+                return "{" + ",".join(parts) + "}"
             raise ValueError(f"unsupported JSON value type: {type(x).__name__}")
 
-        normalized = _normalize(v)
-        canon = json.dumps(normalized, sort_keys=True, separators=(",", ":"),
-                           ensure_ascii=False, allow_nan=False)
+        canon = _serialize(v)
         already = visits - before
         if len(canon) > already:
             _charge(len(canon) - already)
         canon_cache[vid] = canon
         return canon
 
-    def _is_number(x):
-        return isinstance(x, (int, float)) and not isinstance(x, bool)
-
     def _is_nonneg_int(x):
         return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
-    def _exact_number(x):
-        return Fraction(x) if isinstance(x, int) else Fraction(str(x))
-
-    def _validate(val, sch, cur_path, cur_depth):
+    def _validate(val, sch, cur_depth):
+        nonlocal in_combinator
         _charge()
         if cur_depth > 100:
-            raise SchemaValidationLimitError(f"{cur_path}: schema recursion limit")
+            raise SchemaValidationLimitError(f"{_fmt()}: schema recursion limit")
         if sch is True:
             return
         if sch is False:
-            raise SchemaMismatch(f"{cur_path}: forbidden by schema")
+            _mismatch("forbidden by schema")
         if not isinstance(sch, dict):
             raise ValueError("schema must be an object or boolean")
         if len(sch) > 1:
             _charge(len(sch) - 1)
         unknown = set(sch) - _SCHEMA_ANNOTATIONS - _SCHEMA_SUPPORTED
         if unknown:
-            raise ValueError(f"{cur_path}: unsupported schema keywords: {', '.join(sorted(unknown))}")
+            raise ValueError(f"{_fmt()}: unsupported schema keywords: {', '.join(sorted(unknown))}")
         if "pattern" in sch and not allow_pattern:
-            raise ValueError(f"{cur_path}: 'pattern' is not allowed")
+            raise ValueError(f"{_fmt()}: 'pattern' is not allowed")
         if "$ref" in sch:
             ref = sch["$ref"]
             if not isinstance(ref, str) or not ref.startswith("#/"):
@@ -2485,8 +2622,8 @@ def validate(value, schema, root=None, path="$", depth=0, *,
                       and (key == "0" or not key.startswith("0")) and int(key) < len(target)):
                     target = target[int(key)]
                 else:
-                    raise ValueError(f"{cur_path}: invalid $ref {ref!r}")
-            _validate(val, target, cur_path, cur_depth + 1)
+                    raise ValueError(f"{_fmt()}: invalid $ref {ref!r}")
+            _validate(val, target, cur_depth + 1)
         for keyword in ("allOf", "anyOf", "oneOf", "not"):
             if keyword not in sch:
                 continue
@@ -2495,24 +2632,30 @@ def validate(value, schema, root=None, path="$", depth=0, *,
             else:
                 variants = sch[keyword]
                 if not isinstance(variants, list) or not variants:
-                    raise ValueError(f"{cur_path}: invalid {keyword}")
+                    raise ValueError(f"{_fmt()}: invalid {keyword}")
             matches = 0
-            for sub in variants:
-                try:
-                    _validate(val, sub, cur_path, cur_depth + 1)
-                    matches += 1
-                except SchemaMismatch:
-                    pass
+            in_combinator += 1
+            try:
+                for sub in variants:
+                    try:
+                        _validate(val, sub, cur_depth + 1)
+                        matches += 1
+                    except SchemaMismatch:
+                        pass
+            finally:
+                in_combinator -= 1
             if not {"allOf": matches == len(variants), "anyOf": matches > 0,
                     "oneOf": matches == 1, "not": matches == 0}[keyword]:
-                raise SchemaMismatch(f"{cur_path}: {keyword} failed")
-        if isinstance(val, float) and not math.isfinite(val):
-            raise ValueError(f"{cur_path}: non-finite number")
+                _mismatch(f"{keyword} failed")
+        if (isinstance(val, float) and not math.isfinite(val)) or (
+            isinstance(val, decimal.Decimal) and not val.is_finite()
+        ):
+            raise ValueError(f"{_fmt()}: non-finite number")
+        is_num = isinstance(val, (int, float, decimal.Decimal)) and not isinstance(val, bool)
         types = {"object": isinstance(val, dict), "array": isinstance(val, list),
                  "string": isinstance(val, str), "boolean": isinstance(val, bool), "null": val is None,
-                 "integer": (isinstance(val, int) and not isinstance(val, bool)) or (
-                     isinstance(val, float) and val.is_integer()),
-                 "number": isinstance(val, (int, float)) and not isinstance(val, bool)}
+                 "integer": _is_exact_integer(val),
+                 "number": is_num}
         wanted = sch.get("type")
         if wanted is not None:
             if isinstance(wanted, str):
@@ -2520,18 +2663,18 @@ def validate(value, schema, root=None, path="$", depth=0, *,
             elif isinstance(wanted, list) and all(isinstance(t, str) for t in wanted):
                 wanted_list = wanted
             else:
-                raise ValueError(f"{cur_path}: invalid type {wanted!r}")
+                raise ValueError(f"{_fmt()}: invalid type {wanted!r}")
             if len(wanted_list) > 1:
                 _charge(len(wanted_list))
             if any(t not in types for t in wanted_list):
-                raise ValueError(f"{cur_path}: unsupported type {wanted!r}")
+                raise ValueError(f"{_fmt()}: unsupported type {wanted!r}")
             if not any(types[t] for t in wanted_list):
-                raise SchemaMismatch(f"{cur_path}: expected {wanted}")
+                _mismatch(f"expected {wanted}")
         val_canon = None
         if "enum" in sch:
             enum_values = sch["enum"]
             if not isinstance(enum_values, list):
-                raise ValueError(f"{cur_path}: invalid enum")
+                raise ValueError(f"{_fmt()}: invalid enum")
             sch_id = id(sch)
             enum_canons = enum_cache.get(sch_id)
             if enum_canons is None:
@@ -2545,7 +2688,7 @@ def validate(value, schema, root=None, path="$", depth=0, *,
                     matched = True
                     break
             if not matched:
-                raise SchemaMismatch(f"{cur_path}: not in enum")
+                _mismatch("not in enum")
         if "const" in sch:
             sch_id = id(sch)
             const_canon = const_cache.get(sch_id)
@@ -2556,58 +2699,68 @@ def validate(value, schema, root=None, path="$", depth=0, *,
                 val_canon = _canonical(val)
             _charge(len(val_canon))
             if val_canon != const_canon:
-                raise SchemaMismatch(f"{cur_path}: const mismatch")
+                _mismatch("const mismatch")
         if isinstance(val, dict):
             req = sch.get("required")
             if req is not None:
                 if not isinstance(req, list) or not all(isinstance(k, str) for k in req):
-                    raise ValueError(f"{cur_path}: invalid required")
+                    raise ValueError(f"{_fmt()}: invalid required")
                 if req:
                     _charge(len(req))
                 missing = [k for k in req if k not in val]
                 if missing:
-                    raise SchemaMismatch(f"{cur_path}: missing {', '.join(sorted(set(missing)))}")
+                    _mismatch(f"missing {', '.join(sorted(set(missing)))}")
             props = sch.get("properties", {})
             if not isinstance(props, dict):
-                raise ValueError(f"{cur_path}: invalid properties")
+                raise ValueError(f"{_fmt()}: invalid properties")
             additional = sch.get("additionalProperties", True)
             for key, item in val.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"{_fmt()}: JSON object keys must be strings")
                 subschema = props.get(key, additional)
-                _validate(item, subschema, f"{cur_path}.{key}", cur_depth + 1)
+                path_parts.append(key)
+                try:
+                    _validate(item, subschema, cur_depth + 1)
+                finally:
+                    path_parts.pop()
             if "minProperties" in sch:
                 bound = sch["minProperties"]
                 if not _is_nonneg_int(bound):
-                    raise ValueError(f"{cur_path}: invalid minProperties")
+                    raise ValueError(f"{_fmt()}: invalid minProperties")
                 if len(val) < bound:
-                    raise SchemaMismatch(f"{cur_path}: minProperties failed")
+                    _mismatch("minProperties failed")
             if "maxProperties" in sch:
                 bound = sch["maxProperties"]
                 if not _is_nonneg_int(bound):
-                    raise ValueError(f"{cur_path}: invalid maxProperties")
+                    raise ValueError(f"{_fmt()}: invalid maxProperties")
                 if len(val) > bound:
-                    raise SchemaMismatch(f"{cur_path}: maxProperties failed")
+                    _mismatch("maxProperties failed")
         if isinstance(val, list):
             if "items" in sch and not isinstance(sch["items"], (dict, bool)):
-                raise ValueError(f"{cur_path}: invalid items")
+                raise ValueError(f"{_fmt()}: invalid items")
             items_schema = sch.get("items", True)
             for i, item in enumerate(val):
-                _validate(item, items_schema, f"{cur_path}[{i}]", cur_depth + 1)
+                path_parts.append(i)
+                try:
+                    _validate(item, items_schema, cur_depth + 1)
+                finally:
+                    path_parts.pop()
             if "minItems" in sch:
                 bound = sch["minItems"]
                 if not _is_nonneg_int(bound):
-                    raise ValueError(f"{cur_path}: invalid minItems")
+                    raise ValueError(f"{_fmt()}: invalid minItems")
                 if len(val) < bound:
-                    raise SchemaMismatch(f"{cur_path}: array length")
+                    _mismatch("array length")
             if "maxItems" in sch:
                 bound = sch["maxItems"]
                 if not _is_nonneg_int(bound):
-                    raise ValueError(f"{cur_path}: invalid maxItems")
+                    raise ValueError(f"{_fmt()}: invalid maxItems")
                 if len(val) > bound:
-                    raise SchemaMismatch(f"{cur_path}: array length")
+                    _mismatch("array length")
             if "uniqueItems" in sch:
                 unique = sch["uniqueItems"]
                 if not isinstance(unique, bool):
-                    raise ValueError(f"{cur_path}: invalid uniqueItems")
+                    raise ValueError(f"{_fmt()}: invalid uniqueItems")
                 if unique:
                     seen_items = set()
                     for x in val:
@@ -2623,55 +2776,51 @@ def validate(value, schema, root=None, path="$", depth=0, *,
                         else:
                             _charge()
                         if digest in seen_items:
-                            raise SchemaMismatch(f"{cur_path}: nonunique items")
+                            _mismatch("nonunique items")
                         seen_items.add(digest)
         if isinstance(val, str):
             if "minLength" in sch:
                 bound = sch["minLength"]
                 if not _is_nonneg_int(bound):
-                    raise ValueError(f"{cur_path}: invalid minLength")
+                    raise ValueError(f"{_fmt()}: invalid minLength")
                 if len(val) < bound:
-                    raise SchemaMismatch(f"{cur_path}: string length")
+                    _mismatch("string length")
             if "maxLength" in sch:
                 bound = sch["maxLength"]
                 if not _is_nonneg_int(bound):
-                    raise ValueError(f"{cur_path}: invalid maxLength")
+                    raise ValueError(f"{_fmt()}: invalid maxLength")
                 if len(val) > bound:
-                    raise SchemaMismatch(f"{cur_path}: string length")
+                    _mismatch("string length")
             if "pattern" in sch:
                 pat = sch["pattern"]
                 if not isinstance(pat, str):
-                    raise ValueError(f"{cur_path}: invalid pattern")
+                    raise ValueError(f"{_fmt()}: invalid pattern")
                 if not re.search(pat, val):
-                    raise SchemaMismatch(f"{cur_path}: pattern mismatch")
+                    _mismatch("pattern mismatch")
         if types["number"]:
             for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
                 if k in sch:
                     bound = sch[k]
-                    if not _is_number(bound) or (isinstance(bound, float) and not math.isfinite(bound)):
-                        raise ValueError(f"{cur_path}: invalid {k}")
-                    if type(val) is type(bound):
+                    if not _is_finite_number(bound):
+                        raise ValueError(f"{_fmt()}: invalid {k}")
+                    if isinstance(val, (int, decimal.Decimal)) and isinstance(bound, (int, decimal.Decimal)):
                         lhs, rhs = val, bound
                     else:
-                        lhs, rhs = _exact_number(val), _exact_number(bound)
+                        lhs, rhs = _to_exact_decimal(val), _to_exact_decimal(bound)
                     bad = (lhs < rhs if k == "minimum" else
                            lhs > rhs if k == "maximum" else
                            lhs <= rhs if k == "exclusiveMinimum" else
                            lhs >= rhs)
                     if bad:
-                        raise SchemaMismatch(f"{cur_path}: {k} failed")
+                        _mismatch(f"{k} failed")
             if "multipleOf" in sch:
                 mult = sch["multipleOf"]
-                if not _is_number(mult) or (isinstance(mult, float) and not math.isfinite(mult)) or mult <= 0:
-                    raise ValueError(f"{cur_path}: invalid multipleOf")
-                if isinstance(val, int) and isinstance(mult, int):
-                    ok = val % mult == 0
-                else:
-                    ok = (_exact_number(val) / _exact_number(mult)).denominator == 1
-                if not ok:
-                    raise SchemaMismatch(f"{cur_path}: multipleOf failed")
+                if not _is_finite_number(mult) or mult <= 0:
+                    raise ValueError(f"{_fmt()}: invalid multipleOf")
+                if not _is_exact_multiple(val, mult):
+                    _mismatch("multipleOf failed")
 
-    _validate(value, schema, path, depth)
+    _validate(value, schema, depth)
 
 
 def _check_local_abort(deadline, cancelled, phase):
@@ -2893,16 +3042,19 @@ def verify_messages(path, model, tools, issues, *, local=False, root=None, max_r
 def verify_claude(run, meta, cwd):
     verification = blank_verification()
     verification.update(tools_ok=False, sandbox_evidence="transcript-tools", attestation_evidence="transcript")
-    data = json.loads(read_bytes(run / "events.jsonl"))
+    raw_events = read_bytes(run / "events.jsonl").decode()
+    data = json.loads(raw_events)
+    exact_data = json.loads(raw_events, parse_float=_finite_decimal)
     if isinstance(data, list):  # `verbose: true` makes --output-format json print every event
         data = next((e for e in reversed(data) if isinstance(e, dict) and e.get("type") == "result"), {})
+        exact_data = next((e for e in reversed(exact_data) if isinstance(e, dict) and e.get("type") == "result"), {})
     transcript = None
     if data.get("is_error") is not False:
         verification["issues"].append("Claude is_error is not false")
     if "structured_output" not in data:
         verification["issues"].append("Claude structured_output absent")
     else:
-        atomic_json(run / "result.json", data["structured_output"])
+        atomic_bytes(run / "result.json", (_dumps_exact_json(exact_data["structured_output"]) + "\n").encode())
     session = data.get("session_id")
     meta["child"]["session_id"] = session
     meta["tokens"] = data.get("usage", data.get("modelUsage"))
@@ -3033,6 +3185,7 @@ def validate_local_schema(schema, path="$", depth=0):
                 item is None
                 or isinstance(item, (str, bool, int))
                 or (isinstance(item, float) and math.isfinite(item))
+                or (isinstance(item, decimal.Decimal) and item.is_finite())
             )
             if not is_scalar:
                 raise ValueError(
@@ -3041,8 +3194,7 @@ def validate_local_schema(schema, path="$", depth=0):
     for kw in ("minimum", "maximum"):
         if kw in schema:
             bound = schema[kw]
-            if not (isinstance(bound, (int, float)) and not isinstance(bound, bool)
-                    and (not isinstance(bound, float) or math.isfinite(bound))):
+            if not _is_finite_number(bound):
                 raise ValueError(f"Local schema {path}.{kw}: expected a finite number")
     for kw in ("minLength", "maxLength", "minItems", "maxItems"):
         if kw in schema:
@@ -3191,7 +3343,9 @@ def verify_agy(run, meta):
                         attestation_evidence="transcript", effort_evidence="model-slug")
     issues = verification["issues"]
     try:
-        data = json.loads(read_bytes(run / "events.jsonl"))
+        raw_events = read_bytes(run / "events.jsonl").decode()
+        data = json.loads(raw_events)
+        exact_data = json.loads(raw_events, parse_float=_finite_decimal)
     except (OSError, ValueError, RecursionError) as exc:
         issues.append("agy printed no JSON result: " + str(exc))
         return verification
@@ -3204,7 +3358,7 @@ def verify_agy(run, meta):
     if "structured_output" not in data:
         issues.append("agy structured_output absent")
     else:
-        atomic_json(run / "result.json", data["structured_output"])
+        atomic_bytes(run / "result.json", (_dumps_exact_json(exact_data["structured_output"]) + "\n").encode())
     meta["tokens"] = data.get("usage")
     conversation = data.get("conversation_id")
     meta["child"]["session_id"] = conversation
@@ -3261,8 +3415,54 @@ def _finite_float(text):
     return value
 
 
+def _finite_decimal(text):
+    try:
+        value = decimal.Decimal(text)
+    except decimal.InvalidOperation as exc:
+        raise ValueError(f"number {text} out of decimal range") from exc
+    if not value.is_finite():
+        raise ValueError(f"number {text} is not finite")
+    return value
+
+
+def _dumps_exact_json(value, indent=2):
+    """Serialize JSON preserving exact Decimal literals without float rounding."""
+    def _emit(v, level):
+        if v is None:
+            return "null"
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, int):
+            return str(v)
+        if isinstance(v, decimal.Decimal):
+            if not v.is_finite():
+                raise ValueError("Out of range float values are not JSON compliant")
+            return str(v)
+        if isinstance(v, float):
+            return json.dumps(v, allow_nan=False)
+        if isinstance(v, str):
+            return json.dumps(v)
+        if isinstance(v, list):
+            if not v:
+                return "[]"
+            pad = " " * (indent * (level + 1))
+            end_pad = " " * (indent * level)
+            return "[\n" + ",\n".join(pad + _emit(item, level + 1) for item in v) + "\n" + end_pad + "]"
+        if isinstance(v, dict):
+            if not v:
+                return "{}"
+            pad = " " * (indent * (level + 1))
+            end_pad = " " * (indent * level)
+            return "{\n" + ",\n".join(
+                f"{pad}{json.dumps(k)}: {_emit(item, level + 1)}" for k, item in v.items()
+            ) + "\n" + end_pad + "}"
+        raise TypeError(f"Object of type {type(v).__name__} is not JSON serializable")
+    return _emit(value, 0)
+
+
 # NaN/Infinity are not JSON, and an overflowing exponent must not become infinity.
 strict_json = json.JSONDecoder(parse_constant=_no_constant, parse_float=_finite_float)
+exact_json = json.JSONDecoder(parse_constant=_no_constant, parse_float=_finite_decimal)
 
 
 def event_parts(value, depth=0):
@@ -3564,11 +3764,12 @@ def verify_local(run, meta, *, deadline=None, cancelled=None):
         if json_depth(result) > LOCAL_RESULT_DEPTH:
             raise ValueError("Local result nesting limit exceeded")
         _check_local_abort(deadline, cancelled, "Local verification")
+        raw_bytes = (text if text.endswith("\n") else text + "\n").encode()
         wd = _LOCAL_WATCHDOG.get()
         if wd is not None:
-            wd.write_if_open(run / "result.json", result)
+            wd.write_if_open(run / "result.json", raw_bytes)
         else:
-            atomic_json(run / "result.json", result)
+            atomic_bytes(run / "result.json", raw_bytes)
     except TimeoutError:
         raise
     except RuntimeError as exc:
@@ -3588,7 +3789,7 @@ def decide_receipt_state(candidate, *, local=False, has_issue=False, omp_timeout
     1. cancelled wins over everything.
     2. Local pool: a decision at or after the run deadline yields unverified (fail closed);
        otherwise any recorded verification issue yields unverified, else OMP --max-time yields
-       timeout, else candidate stands.
+       timeout, else candidate "timeout" without OMP --max-time yields unverified, else candidate stands.
     3. Cloud pools: a late ok/blockers becomes timeout; unverified/failed/timeout stay untouched.
 
     For on-time decisions (decision_mono < deadline), decided_at never exceeds deadline_at.
@@ -3611,6 +3812,8 @@ def decide_receipt_state(candidate, *, local=False, has_issue=False, omp_timeout
             state = "unverified"
         elif omp_timeout:
             state = "timeout"
+        elif base == "timeout":
+            state = "unverified"
         else:
             state = base
     elif late and base in {"ok", "blockers"}:
@@ -3748,7 +3951,9 @@ def audit_receipt(result, candidate, digest, run, verification, packet, child_ok
     try:
         validate(result, AUDIT_SCHEMA)
     except (ValueError, TypeError, KeyError) as exc:
-        issues.append(f"audit schema: {exc}")
+        issue = f"audit schema: {exc}"
+        if issue not in issues:
+            issues.append(issue)
     result = result if isinstance(result, dict) else {}
     if result.get("candidate") != candidate:
         issues.append("auditor candidate mismatch")
@@ -4013,36 +4218,42 @@ def reap_strays(before):
 class _LocalWatchdog:
     """Finalization backstop for Local runs.
 
-    Serializes terminal receipt publication (and intermediate meta/result writes)
-    between the main thread and a daemon watchdog thread via finalize_lock. If the
-    receipt has not been written by deadline + LOCAL_FINALIZE_GRACE or by
-    cancel_time + LOCAL_FINALIZE_GRACE after a cancel request, the watchdog kills
-    active child process groups (bounded), discards result.json, writes the terminal
-    receipt, appends the index entry, prints nothing further, and ends the runner
-    with os._exit(1).
+    Armed at run start (before initial receipt and index writes) with the run's
+    own monotonic deadline. At deadline + LOCAL_FINALIZE_GRACE (or
+    LOCAL_FINALIZE_GRACE after a cancel request), it first kills all active child
+    process groups without taking any lock, then tries finalize_lock for at most
+    LOCAL_FINALIZE_LOCK_TIMEOUT (5 s). If it gets the lock and the receipt is not
+    final, it decides the state through decide_receipt_state (forced late, or
+    cancelled), discards result.json, writes the terminal receipt, appends the
+    index entry, and exits with os._exit(1). If it cannot get the lock in time,
+    it exits without writing so _settle_abandoned reports the run as abandoned.
     """
 
-    def __init__(self, root, run, *, initial_meta, timeout, deadline_utc,
-                 is_cancelled, cancel_mono, initial_children,
-                 grace=None, exit_fn=None):
+    def __init__(self, root, run, *, initial_meta, start_mono, start_utc,
+                 deadline, deadline_utc, is_cancelled, cancel_mono, initial_children,
+                 real_start=None, real_deadline=None,
+                 grace=None, lock_timeout=None, exit_fn=None):
         self.root = root
         self.run = run
         self._initial_meta_json = json.dumps(initial_meta)
-        self._timeout = timeout
+        self._start_mono = start_mono
+        self._start_utc = start_utc
+        self._deadline = deadline
         self._deadline_utc = deadline_utc
+        self._real_start = start_mono if real_start is None else real_start
+        self._real_deadline = deadline if real_deadline is None else real_deadline
         self._is_cancelled = is_cancelled
         self._cancel_mono = cancel_mono
         self._initial_children = frozenset(initial_children)
         self._grace = LOCAL_FINALIZE_GRACE if grace is None else grace
+        self._lock_timeout = LOCAL_FINALIZE_LOCK_TIMEOUT if lock_timeout is None else lock_timeout
         self._exit_fn = os._exit if exit_fn is None else exit_fn
         self.finalize_lock = threading.Lock()
         self.finalized = False
         self.fired = False
-        self._children_lock = threading.Lock()
         self._closing = False
         self._children = {}  # pgid -> expected_start
         self._stop = threading.Event()
-        self._real_start = _REAL_MONOTONIC()
         self._thread = threading.Thread(target=self._run, name="local-watchdog", daemon=True)
 
     def start(self):
@@ -4054,31 +4265,31 @@ class _LocalWatchdog:
             self._thread.join(timeout=2.0)
 
     def is_closing(self):
-        with self._children_lock:
-            return self._closing
+        return self._closing
 
     def register_child(self, pgid, expected):
-        with self._children_lock:
-            if self._closing:
-                kill_group(pgid, signal.SIGKILL, expected)
-                return False
-            self._children[pgid] = expected
-            return True
+        self._children[pgid] = expected
+        if self._closing:
+            self._children.pop(pgid, None)
+            kill_group(pgid, signal.SIGKILL, expected)
+            return False
+        return True
 
     def unregister_child(self, pgid):
-        with self._children_lock:
-            self._children.pop(pgid, None)
+        self._children.pop(pgid, None)
 
     def write_if_open(self, path, value):
         with self.finalize_lock:
             if self.finalized:
                 raise TimeoutError("Local run already finalized by watchdog")
-            atomic_json(path, value)
+            if isinstance(value, (bytes, bytearray)):
+                atomic_bytes(path, value)
+            else:
+                atomic_json(path, value)
 
     def _kill_children(self, fallback_pgid=None, fallback_start=None):
-        with self._children_lock:
-            self._closing = True
-            groups = dict(self._children)
+        self._closing = True
+        groups = self._children.copy()
         if fallback_pgid and fallback_start and fallback_pgid not in groups:
             groups[fallback_pgid] = fallback_start
         live = []
@@ -4112,7 +4323,16 @@ class _LocalWatchdog:
                     os.waitpid(pid, os.WNOHANG)
 
     def _fire(self, *, cancelled):
-        with self.finalize_lock:
+        if self.finalized:
+            return
+        with contextlib.suppress(Exception):
+            self._kill_children()
+        acquired = self.finalize_lock.acquire(timeout=self._lock_timeout)
+        if not acquired:
+            self.fired = True
+            self._exit_fn(1)
+            return
+        try:
             if self.finalized:
                 return
             self.finalized = True
@@ -4125,29 +4345,46 @@ class _LocalWatchdog:
                 except Exception:
                     wd_meta = json.loads(self._initial_meta_json)
                 with contextlib.suppress(Exception):
-                    self._kill_children(wd_meta.get("pgid"), wd_meta.get("child_start"))
+                    fallback_pgid = wd_meta.get("pgid")
+                    fallback_start = wd_meta.get("child_start")
+                    if fallback_pgid and fallback_start:
+                        self._kill_children(fallback_pgid, fallback_start)
                 with contextlib.suppress(OSError):
                     (self.run / "result.json").unlink()
                 cancelled_now = cancelled
                 if not cancelled_now:
                     with contextlib.suppress(OSError):
                         cancelled_now = bool(self._is_cancelled())
-                now_utc = dt.datetime.now(dt.timezone.utc)
-                if not cancelled_now and now_utc < self._deadline_utc:
-                    now_utc = self._deadline_utc
-                ts = now_utc.isoformat(timespec="microseconds")
-                wd_meta["state"] = "cancelled" if cancelled_now else "unverified"
+                elapsed_real = max(0.0, _REAL_MONOTONIC() - self._real_start)
+                now_mono = self._start_mono + elapsed_real
                 if not cancelled_now:
+                    now_mono = max(now_mono, self._deadline)
+                state, decided_at, late = decide_receipt_state(
+                    None,
+                    local=True,
+                    has_issue=False,
+                    omp_timeout=False,
+                    cancelled=cancelled_now,
+                    start_mono=self._start_mono,
+                    start_utc=self._start_utc,
+                    deadline=self._deadline,
+                    deadline_utc=self._deadline_utc,
+                    now_mono=now_mono,
+                )
+                wd_meta["state"] = state
+                if state == "unverified" and late:
                     wd_meta["error"] = "run deadline exceeded; consistency not checked"
-                wd_meta["decided_at"] = ts
-                wd_meta["ended_at"] = ts
+                wd_meta["decided_at"] = decided_at
+                wd_meta["ended_at"] = decided_at
                 atomic_json(self.run / "meta.json", wd_meta)
                 append_index(self.root, wd_meta)
             finally:
                 self._exit_fn(1)
+        finally:
+            self.finalize_lock.release()
 
     def _run(self):
-        real_deadline = self._real_start + self._timeout
+        real_deadline = self._real_deadline
         cancel_at = None
         while not self._stop.is_set():
             now_real = _REAL_MONOTONIC()
@@ -4714,15 +4951,18 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         brief = (read_local_file("Local brief", args.brief, max_bytes=LOCAL_BRIEF_MAX_BYTES)
                  if omp else Path(args.brief).expanduser().read_bytes())
     schema = AUDIT_SCHEMA if lane == "audit" else RESULT_SCHEMA
+    exact_schema = schema
     if lane == "ask" and args.schema:
         refuse_agy_private(args.schema)
         schema_text = (read_local_file("Local schema", args.schema, max_bytes=LOCAL_SCHEMA_MAX_BYTES).decode()
                        if omp else Path(args.schema).read_text())  # cloud: /dev/stdin and <(...) stay readable
         schema = strict_json.decode(schema_text) if omp else json.loads(schema_text)
+        exact_schema = (exact_json.decode(schema_text)
+                        if omp else json.loads(schema_text, parse_float=_finite_decimal))
         if not isinstance(schema, (dict, bool)):
             raise ValueError("schema must be a JSON object or boolean")
     if omp:
-        validate_local_schema(schema)
+        validate_local_schema(exact_schema)
     if lane == "audit":
         model, effort = CODEX_MODELS[args.model]
     elif lane == "sol":
@@ -4765,7 +5005,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     network = bool(getattr(args, "net", False)) or harness == "agy"  # search_web; the model is remote
     start_utc = dt.datetime.now(dt.timezone.utc)
     start_mono = time.monotonic()
+    real_start_mono = start_mono if time.monotonic is _REAL_MONOTONIC else _REAL_MONOTONIC()
     deadline = start_mono + args.timeout
+    real_deadline = real_start_mono + args.timeout
     deadline_utc = start_utc + dt.timedelta(seconds=args.timeout)
     deadline_at = deadline_utc.isoformat(timespec="microseconds")
     meta = {"schema_version": 1, "run": run_id, "lane": lane, "model": model, "effort": effort,
@@ -4788,8 +5030,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     meta["worker_bytes_read"] = 0
     meta["verification"]["attestation_evidence"] = (
         "omp-session-worker-writable" if omp else "transcript" if harness in {"claude", "agy"} else "rollout")
-    atomic_json(run / "meta.json", meta)
-    append_index(root, meta)
     interrupted = [False]
     cancel_mono = [None]
     def interrupted_handler(signum, frame):
@@ -4802,7 +5042,10 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     wd_token = None
     if omp:
         watchdog = _LocalWatchdog(
-            root, run, initial_meta=meta, timeout=args.timeout, deadline_utc=deadline_utc,
+            root, run, initial_meta=meta,
+            start_mono=start_mono, start_utc=start_utc,
+            deadline=deadline, deadline_utc=deadline_utc,
+            real_start=real_start_mono, real_deadline=real_deadline,
             is_cancelled=is_cancelled, cancel_mono=cancel_mono, initial_children=initial_children,
         )
         wd_token = _LOCAL_WATCHDOG.set(watchdog)
@@ -4822,6 +5065,15 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     omp_max_time_reached = False
     initial_verification = meta["verification"]
     try:
+        if watchdog is not None:
+            with watchdog.finalize_lock:
+                if watchdog.finalized:
+                    raise TimeoutError("Local run already finalized by watchdog")
+                atomic_json(run / "meta.json", meta)
+                append_index(root, meta)
+        else:
+            atomic_json(run / "meta.json", meta)
+            append_index(root, meta)
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
                         "search_web granted; commands run without network; MCP refused" if harness == "agy" else
                         "granted to local vLLM" if omp else
@@ -5063,16 +5315,27 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         meta["verification"]["issues"].append(issue)
             if lane == "audit":
                 if raw_result is not None:
-                    result = strict_json.decode(raw_result.decode())
+                    raw_text = raw_result.decode()
+                    result = strict_json.decode(raw_text)
+                    exact_result = exact_json.decode(raw_text)
+                    try:
+                        validate(exact_result, AUDIT_SCHEMA)
+                    except (ValueError, TypeError, KeyError) as exc:
+                        issue = f"audit schema: {exc}"
+                        if issue not in meta["verification"]["issues"]:
+                            meta["verification"]["issues"].append(issue)
                 result = audit_receipt(result, args.candidate, meta["packet_sha256"], run_id,
                                        meta["verification"], packet, child_code == 0 and terminal is None)
             elif not (omp and meta["verification"]["issues"]):
                 if omp:
                     _check_local_abort(deadline, is_cancelled, "Local schema validation")
                     try:
+                        exact_result = result
                         if (run / "result.json").is_file():
-                            result = strict_json.decode(read_bytes(run / "result.json").decode())
-                        validate(result, schema, deadline=deadline, cancelled=is_cancelled, allow_pattern=False)
+                            raw_text = read_bytes(run / "result.json").decode()
+                            result = strict_json.decode(raw_text)
+                            exact_result = exact_json.decode(raw_text)
+                        validate(exact_result, exact_schema, deadline=deadline, cancelled=is_cancelled, allow_pattern=False)
                     except TimeoutError:
                         raise
                     except RuntimeError as exc:
@@ -5084,9 +5347,12 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         meta["verification"]["issues"].append(f"local schema validation: {exc}"[:200])
                         meta["error"] = meta.get("error") or str(exc)
                 else:
+                    exact_result = result
                     if (run / "result.json").is_file():
-                        result = strict_json.decode(read_bytes(run / "result.json").decode())
-                    validate(result, schema)
+                        raw_text = read_bytes(run / "result.json").decode()
+                        result = strict_json.decode(raw_text)
+                        exact_result = exact_json.decode(raw_text)
+                    validate(exact_result, exact_schema)
             if terminal is None:
                 if meta["verification"]["issues"]:
                     terminal = "unverified"
@@ -5102,9 +5368,13 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 else:
                     terminal = "blockers" if isinstance(result, dict) and result.get("blockers") else "ok"
     except Exception as exc:
-        meta["error"] = meta.get("error") or str(exc)
+        meta["error"] = meta.get("error") or str(exc) or type(exc).__name__
         if isinstance(exc, TimeoutError):
-            terminal = terminal or "timeout"
+            if omp:
+                meta["verification"]["issues"].append(f"local timeout error: {exc or type(exc).__name__}"[:200])
+                terminal = terminal or "unverified"
+            else:
+                terminal = terminal or "timeout"
         elif meta["verification"]["issues"]:
             terminal = terminal or "unverified"
         elif omp_max_time_reached and terminal is None:

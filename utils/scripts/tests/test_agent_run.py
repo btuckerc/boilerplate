@@ -5890,7 +5890,7 @@ def test_json_depth_bounds_local_results():
     assert runner.json_depth(nested) > runner.LOCAL_RESULT_DEPTH
 
 
-def test_input_scan_masks_fifos_and_refuses_unlistable(tmp_path):
+def test_input_scan_masks_fifos_and_refuses_unlistable(tmp_path, monkeypatch):
     root = tmp_path / "in"
     (root / "sub").mkdir(parents=True)
     os.mkfifo(root / "sub/pipe")
@@ -5898,9 +5898,11 @@ def test_input_scan_masks_fifos_and_refuses_unlistable(tmp_path):
     assert runner.visible_channels([root], strict=[root]) == [root / "sub/pipe"]
     hidden = root / "hidden"
     hidden.mkdir()
-    hidden.chmod(0o000)  # not searchable: nothing inside is reachable, so it is skipped
+    hidden.chmod(0o000)  # not searchable: refused under strict roots, skipped elsewhere
     try:
-        assert runner.visible_channels([root], strict=[root]) == [root / "sub/pipe"]
+        with pytest.raises(ValueError, match="cannot be listed"):
+            runner.visible_channels([root], strict=[root])
+        assert runner.visible_channels([root]) == [root / "sub/pipe"]
     finally:
         hidden.chmod(0o700)
     locked = root / "locked"
@@ -5911,6 +5913,19 @@ def test_input_scan_masks_fifos_and_refuses_unlistable(tmp_path):
             runner.visible_channels([root], strict=[root])
         with pytest.raises(ValueError, match="cannot be listed"):  # ours, not root's: refused anywhere
             runner.visible_channels([root])
+        real_stat = os.stat
+        def fake_stat(p, *a, **kw):
+            st = real_stat(p, *a, **kw)
+            if isinstance(p, (str, os.PathLike)) and Path(p) == locked:
+                vals = list(st)
+                vals[4] = 0  # root-owned, not writable by us
+                return os.stat_result(vals)
+            return st
+        with monkeypatch.context() as m:
+            m.setattr(os, "stat", fake_stat)
+            assert runner.visible_channels([root]) == [root / "sub/pipe"]
+            with pytest.raises(ValueError, match="cannot be listed"):
+                runner.visible_channels([root], strict=[root])
     finally:
         locked.chmod(0o700)
 

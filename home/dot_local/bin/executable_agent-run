@@ -756,11 +756,10 @@ LOCAL_INPUT_SCAN_LIMIT = 2_000_000
 def visible_channels(roots, strict=(), *, deadline=None, cancelled=None):
     """Socket and FIFO files in the host trees and files still directly shown to a Local shell
     sandbox (the rootfs directories, OMP/omp-local executables, and ~/.omp/natives; a socket bound
-    by relative path is not in /proc/net/unix). A directory it can search but not list is refused
-    under strict roots, and elsewhere unless root owns it and we cannot write it (then only root
-    placed anything inside); one it cannot search hides nothing reachable. Enumerates
-    incrementally with os.scandir, charging each entry as it arrives and honouring setup
-    deadline/cancellation."""
+    by relative path is not in /proc/net/unix). Under strict roots, any directory that cannot be
+    listed is refused regardless of permissions; elsewhere, a directory it cannot search, or one
+    owned by root and not writable by us, is skipped. Enumerates incrementally with os.scandir,
+    charging each entry as it arrives and honouring setup deadline/cancellation."""
     found, seen = [], 0
     strict = [Path(p) for p in strict]
 
@@ -774,12 +773,11 @@ def visible_channels(roots, strict=(), *, deadline=None, cancelled=None):
         return any(path.is_relative_to(p) for p in strict)
 
     def unlistable(path, error):
-        if isinstance(error, PermissionError):
+        if not is_strict(path) and isinstance(error, PermissionError):
             with contextlib.suppress(OSError):
                 if not os.access(path, os.X_OK):
                     return  # not searchable either: nothing inside is reachable from the sandbox
-                if (not is_strict(path)
-                        and os.stat(path).st_uid == 0 and not os.access(path, os.W_OK)):
+                if os.stat(path).st_uid == 0 and not os.access(path, os.W_OK):
                     return
         raise ValueError(f"Local sandbox path {path} cannot be listed; refusing to start") from error
 

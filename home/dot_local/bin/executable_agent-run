@@ -1415,12 +1415,14 @@ def local_shell_sandbox(run, consult, readable=(), endpoint=None, *, deadline=No
 
 
 def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
-                     cancel_msg, deadline_msg, cap_msg_fmt, fail_prefix):
+                     cancel_msg, deadline_msg, cap_msg_fmt, fail_prefix,
+                     capture_stdout=False, max_stdout=4096):
     """Run a host setup probe bounded by min(cap, remaining run deadline).
 
     Cancel-aware while running; kills the probe's process group on cancel or expiry.
     Raises TimeoutError only when the run deadline expires; hitting only the probe's
-    shorter cap or failing to read stderr is a setup failure (RuntimeError).
+    shorter cap or failing to read stderr (or captured stdout) is a setup failure
+    (RuntimeError). Returns captured stdout text when capture_stdout is True, else None.
     """
     if cancelled is not None and cancelled():
         raise RuntimeError(cancel_msg)
@@ -1436,26 +1438,41 @@ def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
     probe_deadline = start + probe_timeout
     proc = subprocess.Popen(
         command, env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd="/", start_new_session=True,
+        stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+        stderr=subprocess.PIPE, cwd="/", start_new_session=True,
     )
     expected = process_start(proc.pid)
     stderr_buf = bytearray()
+    stdout_buf = bytearray()
+    stdout_truncated = False
     max_err_keep = 8192
 
-    def drain_stderr(fd, *, all_data=False):
+    def drain_stream(fd, name, *, all_data=False):
+        nonlocal stdout_truncated
+        reads = 0
         while True:
             try:
                 chunk = os.read(fd, 4096)
             except BlockingIOError:
                 return True
             except OSError as exc:
-                raise RuntimeError(f"{fail_prefix}stderr read failed: {exc}") from exc
+                raise RuntimeError(f"{fail_prefix}{name} read failed: {exc}") from exc
             if not chunk:
                 return False
-            stderr_buf.extend(chunk)
-            if len(stderr_buf) > max_err_keep:
-                del stderr_buf[:-max_err_keep]
+            if name == "stderr":
+                stderr_buf.extend(chunk)
+                if len(stderr_buf) > max_err_keep:
+                    del stderr_buf[:-max_err_keep]
+            else:
+                room = max_stdout - len(stdout_buf)
+                if room > 0:
+                    stdout_buf.extend(chunk[:room])
+                if len(chunk) > room:
+                    stdout_truncated = True
             if not all_data:
+                return True
+            reads += 1
+            if reads >= 256:
                 return True
 
     def terminate_probe():
@@ -1473,20 +1490,26 @@ def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=1)
 
+    err_stream = getattr(proc, "stderr", None)
+    out_stream = getattr(proc, "stdout", None) if capture_stdout else None
+    open_streams = [(name, stream) for name, stream in (("stderr", err_stream), ("stdout", out_stream))
+                    if stream is not None]
     try:
-        err_stream = proc.stderr
-        use_selector = False
-        if err_stream is not None:
+        selector_streams = []
+        fallback_streams = []
+        for name, stream in open_streams:
             try:
-                os.set_blocking(err_stream.fileno(), False)
-                use_selector = True
+                os.set_blocking(stream.fileno(), False)
             except (OSError, AttributeError, ValueError):
-                use_selector = False
+                fallback_streams.append((name, stream))
+            else:
+                selector_streams.append((name, stream))
         with contextlib.ExitStack() as stack:
             sel = None
-            if use_selector:
+            if selector_streams:
                 sel = stack.enter_context(selectors.DefaultSelector())
-                sel.register(err_stream, selectors.EVENT_READ)
+                for name, stream in selector_streams:
+                    sel.register(stream, selectors.EVENT_READ, data=name)
             while True:
                 if cancelled is not None and cancelled():
                     terminate_probe()
@@ -1499,36 +1522,49 @@ def _run_setup_probe(command, *, env, cap, deadline=None, cancelled=None,
                     raise RuntimeError(cap_msg_fmt.format(probe_timeout))
                 if proc.poll() is not None:
                     if sel is not None and sel.get_map():
-                        drain_stderr(err_stream.fileno(), all_data=True)
+                        for key in list(sel.get_map().values()):
+                            drain_stream(key.fd, key.data, all_data=True)
                     break
                 wait = min(0.05, max(0.005, probe_deadline - now_mono))
                 if sel is not None and sel.get_map():
                     for key, _ in sel.select(timeout=wait):
-                        if not drain_stderr(key.fd):
+                        if not drain_stream(key.fd, key.data):
                             sel.unregister(key.fileobj)
                 else:
                     time.sleep(wait)
-        if err_stream is not None:
-            if not use_selector:
-                try:
-                    data = err_stream.read()
-                except OSError as exc:
-                    raise RuntimeError(f"{fail_prefix}stderr read failed: {exc}") from exc
-                if isinstance(data, str):
-                    data = data.encode(errors="replace")
-                if data:
+        for name, stream in fallback_streams:
+            try:
+                data = stream.read()
+            except OSError as exc:
+                raise RuntimeError(f"{fail_prefix}{name} read failed: {exc}") from exc
+            if isinstance(data, str):
+                data = data.encode(errors="replace")
+            if data:
+                if name == "stderr":
                     stderr_buf.extend(data[-max_err_keep:])
+                else:
+                    room = max_stdout - len(stdout_buf)
+                    if room > 0:
+                        stdout_buf.extend(data[:room])
+                    if len(data) > room:
+                        stdout_truncated = True
+        for _, stream in open_streams:
             with contextlib.suppress(OSError):
-                err_stream.close()
+                stream.close()
     except BaseException:
         terminate_probe()
-        if proc.stderr is not None:
+        for _, stream in open_streams:
             with contextlib.suppress(OSError):
-                proc.stderr.close()
+                stream.close()
         raise
     if proc.returncode:
         err_text = stderr_buf.decode(errors="replace")[-2000:].strip()
         raise RuntimeError(fail_prefix + err_text)
+    if capture_stdout:
+        if stdout_truncated:
+            raise RuntimeError(f"{fail_prefix}stdout exceeded {max_stdout} bytes")
+        return stdout_buf.decode(errors="replace")
+    return None
 
 
 def _run_bwrap_probe(command, *, cap=60, deadline=None, cancelled=None):
@@ -3870,22 +3906,118 @@ def scope_prefix():
             *(arg for limit in LOCAL_SCOPE_LIMITS for arg in ("-p", limit)), "--"], env
 
 
+_SCOPE_LIMIT_FILES = {
+    "MemoryMax": ("memory.max", True),
+    "MemorySwapMax": ("memory.swap.max", True),
+    "TasksMax": ("pids.max", False),
+}
+_SCOPE_SIZE_UNITS = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+_SCOPE_PROBE_MAX_STDOUT = 4096
+# Pure POSIX /bin/sh builtins: no PATH lookup, reads the probe's own cgroup v2 files.
+_SCOPE_PROBE_SCRIPT = (
+    "if [ ! -r /proc/self/cgroup ]; then exit 0; fi\n"
+    "cg=\n"
+    "while IFS= read -r line || [ -n \"$line\" ]; do\n"
+    "  case \"$line\" in\n"
+    "    0::/*) cg=${line#0::}; break ;;\n"
+    "  esac\n"
+    "done < /proc/self/cgroup\n"
+    "if [ -z \"$cg\" ]; then\n"
+    "  printf 'cgroup=non-v2\\n'\n"
+    "  exit 0\n"
+    "fi\n"
+    "case \"$cg\" in *../*|*/..|..) printf 'cgroup=%s\\n' \"$cg\"; exit 0 ;; esac\n"
+    "printf 'cgroup=%s\\n' \"$cg\"\n"
+    "for f in \"$@\"; do\n"
+    "  p=\"/sys/fs/cgroup$cg/$f\"\n"
+    "  if [ -f \"$p\" ] && [ -r \"$p\" ]; then\n"
+    "    v=\n"
+    "    { IFS= read -r v || [ -n \"$v\" ]; } < \"$p\" 2>/dev/null || v=\n"
+    "    printf '%s=%s\\n' \"$f\" \"$v\"\n"
+    "  else\n"
+    "    printf '%s=<missing>\\n' \"$f\"\n"
+    "  fi\n"
+    "done\n"
+)
+
+
+def _expected_scope_limits(limits=LOCAL_SCOPE_LIMITS):
+    """Derive expected cgroup v2 file values from LOCAL_SCOPE_LIMITS."""
+    expected = {}
+    for entry in limits:
+        key, value = entry.split("=", 1)
+        cgroup_file, is_bytes = _SCOPE_LIMIT_FILES[key]
+        if is_bytes and value and value[-1] in _SCOPE_SIZE_UNITS:
+            amount = int(value[:-1]) * _SCOPE_SIZE_UNITS[value[-1]]
+        else:
+            amount = int(value)
+        if amount < 0:
+            raise ValueError(f"negative scope limit: {entry}")
+        expected[cgroup_file] = str(amount)
+    return expected
+
+
+def _verify_scope_probe_output(output, expected):
+    """Refuse to start unless the scope probe proved every expected cgroup v2 limit."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError(
+            "Local resource scope does not enforce limits (empty probe output); refusing to start"
+        )
+    reported = {}
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if not sep or not key or key in reported:
+            raise RuntimeError(
+                f"Local resource scope does not enforce limits (unexpected probe output {line[:80]!r}); refusing to start"
+            )
+        reported[key] = value
+    cgroup = reported.get("cgroup")
+    if cgroup == "non-v2" or not cgroup or not cgroup.startswith("/") or ".." in Path(cgroup).parts:
+        detail = "non-v2 cgroup hierarchy" if cgroup in (None, "", "non-v2") else f"invalid cgroup {cgroup[:80]!r}"
+        raise RuntimeError(
+            f"Local resource scope does not enforce limits ({detail}); refusing to start"
+        )
+    extra = sorted(set(reported) - {"cgroup", *expected})
+    if extra:
+        raise RuntimeError(
+            f"Local resource scope does not enforce limits (unexpected probe keys {', '.join(extra)}); refusing to start"
+        )
+    mismatches = []
+    for key, want in expected.items():
+        got = reported.get(key)
+        if got is None or got == "" or got == "<missing>":
+            mismatches.append(f"{key}={want} (missing)")
+        elif got != want:
+            mismatches.append(f"{key}={want} (got {got!r})")
+    if mismatches:
+        raise RuntimeError(
+            f"Local resource scope does not enforce {', '.join(mismatches)}; refusing to start"
+        )
+
+
 def probe_scope(timeout=30, *, deadline=None, cancelled=None):
-    """Fail fast (and within a bound) when the Local resource scope cannot be created.
+    """Fail fast (and within a bound) when the Local resource scope cannot be created
+    or does not enforce the configured cgroup v2 resource limits.
 
     Cancel-aware while running; kills the probe's process group on cancel or expiry.
     Raises TimeoutError only when the run deadline expires; hitting only the probe's
-    shorter cap is a setup failure (RuntimeError).
+    shorter cap, failing to read probe output, or observing unenforced limits is a
+    setup failure (RuntimeError).
     """
     _check_local_abort(deadline, cancelled, "Local resource scope probe")
     prefix, env = scope_prefix()
-    _run_setup_probe(
-        prefix + ["/bin/true"], env=env, cap=timeout, deadline=deadline, cancelled=cancelled,
+    expected = _expected_scope_limits(LOCAL_SCOPE_LIMITS)
+    output = _run_setup_probe(
+        prefix + ["/bin/sh", "-c", _SCOPE_PROBE_SCRIPT, "scope-probe", *expected],
+        env=env, cap=timeout, deadline=deadline, cancelled=cancelled,
         cancel_msg="Local resource scope probe cancelled",
         deadline_msg="Local resource scope probe timed out",
         cap_msg_fmt="Local resource scope (systemd-run --user) did not start within {:g} s",
         fail_prefix="Local resource scope (systemd-run --user) failed: ",
+        capture_stdout=True, max_stdout=_SCOPE_PROBE_MAX_STDOUT,
     )
+    _verify_scope_probe_output(output, expected)
 
 
 def extract_child_export(archive, target, *, deadline=None, cancelled=None):

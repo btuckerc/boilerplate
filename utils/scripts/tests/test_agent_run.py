@@ -13388,3 +13388,188 @@ def test_duplicate_object_keys_rejected_in_local_answer_and_result(
     captured = capsys.readouterr()
     assert "not strict JSON" in captured.err
     assert json.loads(captured.out)["result"] is None
+
+
+def test_scope_probe_verifies_effective_limits_and_launch_gating(tmp_path, environment, monkeypatch):
+    # Expected limits are derived directly from LOCAL_SCOPE_LIMITS.
+    assert runner._expected_scope_limits() == {
+        "memory.max": str(8 * 1024 ** 3),
+        "memory.swap.max": "0",
+        "pids.max": "512",
+    }
+    assert runner._expected_scope_limits(("MemoryMax=4G", "MemorySwapMax=512M", "TasksMax=128")) == {
+        "memory.max": str(4 * 1024 ** 3),
+        "memory.swap.max": str(512 * 1024 ** 2),
+        "pids.max": "128",
+    }
+
+    # Verify probe_scope invokes /bin/sh -c inside scope_prefix and captures stdout.
+    seen_commands = []
+    real_popen = runner.subprocess.Popen
+
+    def _recording_popen(command, *args, **kwargs):
+        seen_commands.append((list(command), kwargs.get("stdout")))
+        return real_popen(command, *args, **kwargs)
+
+    valid_output = (
+        "cgroup=/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1234.scope\n"
+        f"memory.max={8 * 1024 ** 3}\n"
+        "memory.swap.max=0\n"
+        "pids.max=512\n"
+    )
+
+    def _emit_prefix(text):
+        script = f"import sys; sys.stdout.write({text!r})"
+        return [sys.executable, "-c", script], dict(os.environ)
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _recording_popen)
+    monkeypatch.setattr(runner, "scope_prefix", lambda: _emit_prefix(valid_output))
+    runner.probe_scope(timeout=10, deadline=time.monotonic() + 10)
+    assert len(seen_commands) == 1
+    cmd, stdout_arg = seen_commands[0]
+    assert cmd[3:5] == ["/bin/sh", "-c"]
+    assert cmd[6:10] == ["scope-probe", "memory.max", "memory.swap.max", "pids.max"]
+    assert stdout_arg == subprocess.PIPE
+
+    # End-to-end launch setup: valid probe output proceeds to execute().
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    monkeypatch.setattr(runner, "local_sandbox", lambda *a, **kw: ["/usr/bin/bwrap"])
+
+    executed = []
+
+    def _record_execute(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        executed.append(meta.get("sandbox_probe_ok"))
+        return 1, "mocked-stop"
+
+    monkeypatch.setattr(runner, "execute", _record_execute)
+    runs_ok = tmp_path / "runs-scope-ok"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_ok))
+    runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+    assert executed == [True]
+
+    # Refusal cases: memory.max "max", swap missing (<missing> or absent line), pids.max other,
+    # empty output, non-v2 hierarchy, and oversized stdout (> 4 KiB).
+    bad_cases = [
+        (
+            "memory-max",
+            "cgroup=/user.slice/run-1.scope\nmemory.max=max\nmemory.swap.max=0\npids.max=512\n",
+            "Local resource scope does not enforce memory.max=8589934592 (got 'max'); refusing to start",
+        ),
+        (
+            "swap-missing-marker",
+            f"cgroup=/user.slice/run-1.scope\nmemory.max={8 * 1024 ** 3}\nmemory.swap.max=<missing>\npids.max=512\n",
+            "Local resource scope does not enforce memory.swap.max=0 (missing); refusing to start",
+        ),
+        (
+            "swap-missing-line",
+            f"cgroup=/user.slice/run-1.scope\nmemory.max={8 * 1024 ** 3}\npids.max=512\n",
+            "Local resource scope does not enforce memory.swap.max=0 (missing); refusing to start",
+        ),
+        (
+            "pids-other",
+            f"cgroup=/user.slice/run-1.scope\nmemory.max={8 * 1024 ** 3}\nmemory.swap.max=0\npids.max=1024\n",
+            "Local resource scope does not enforce pids.max=512 (got '1024'); refusing to start",
+        ),
+        (
+            "empty-output",
+            "",
+            "Local resource scope does not enforce limits (empty probe output); refusing to start",
+        ),
+        (
+            "non-v2",
+            "cgroup=non-v2\n",
+            "Local resource scope does not enforce limits (non-v2 cgroup hierarchy); refusing to start",
+        ),
+        (
+            "stdout-too-large",
+            "x" * (runner._SCOPE_PROBE_MAX_STDOUT + 128),
+            f"stdout exceeded {runner._SCOPE_PROBE_MAX_STDOUT} bytes",
+        ),
+    ]
+
+    monkeypatch.setattr(runner, "execute", lambda *a, **kw: pytest.fail("execute must not be called"))
+    for label, output, expected_msg in bad_cases:
+        monkeypatch.setattr(runner, "scope_prefix", lambda out=output: _emit_prefix(out))
+        with pytest.raises(RuntimeError) as exc_info:
+            runner.probe_scope(timeout=10, deadline=time.monotonic() + 10)
+        assert expected_msg in str(exc_info.value), (label, str(exc_info.value))
+
+        runs_bad = tmp_path / f"runs-{label}"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_bad))
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10"])
+        assert code == 1, label
+        meta = json.loads(next(runs_bad.glob("*/meta.json")).read_text())
+        assert meta["state"] == "failed", (label, meta)
+        assert meta.get("sandbox_probe_ok") is not True, (label, meta)
+        assert expected_msg in (meta.get("error") or ""), (label, meta)
+
+
+def test_scope_probe_stdout_eio_refuses_launch(monkeypatch):
+    # A stdout read error in both selector and non-selector fallback paths is a setup failure.
+    import errno as _errno
+
+    real_popen = runner.subprocess.Popen
+    real_read = runner.os.read
+    target_fds = set()
+
+    def _popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if proc.stdout is not None:
+            target_fds.add(proc.stdout.fileno())
+        return proc
+
+    def _eio_read(fd, n):
+        if fd in target_fds:
+            target_fds.discard(fd)
+            raise OSError(_errno.EIO, os.strerror(_errno.EIO))
+        return real_read(fd, n)
+
+    zero_exit_cmd = [sys.executable, "-c", "import sys; sys.exit(0)"]
+    monkeypatch.setattr(runner.subprocess, "Popen", _popen)
+    monkeypatch.setattr(runner.os, "read", _eio_read)
+    monkeypatch.setattr(runner, "scope_prefix", lambda: (zero_exit_cmd, dict(os.environ)))
+    with pytest.raises(RuntimeError, match="stdout read failed"):
+        runner.probe_scope(timeout=10, deadline=time.monotonic() + 10)
+
+    # Non-selector fallback path for stdout read failure.
+    class _FakeOut:
+        def fileno(self):
+            raise OSError(_errno.ENOTTY, "not a fd")
+
+        def read(self):
+            raise OSError(_errno.EIO, os.strerror(_errno.EIO))
+
+        def close(self):
+            pass
+
+    class _FakeProc:
+        pid = os.getpid()
+        returncode = 0
+        stderr = None
+        stdout = _FakeOut()
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    with pytest.raises(RuntimeError, match="stdout read failed"):
+        runner.probe_scope(timeout=10, deadline=time.monotonic() + 10)
+
+
+def test_real_scope_probe_enforces_limits():
+    try:
+        prefix, env = runner.scope_prefix()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    check = subprocess.run(prefix + ["/bin/true"], env=env, capture_output=True, text=True, timeout=30)
+    if check.returncode != 0:
+        pytest.skip(f"systemd user scope unavailable: {check.stderr.strip()}")
+    runner.probe_scope()

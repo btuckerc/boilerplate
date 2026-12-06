@@ -10324,7 +10324,7 @@ def test_validate_visit_budget_deadline_cancel_and_council_schemas(
         runner.validate({}, bomb, cancelled=cancel_after_two)
     assert checks[0] == 2
 
-    # End-to-end Local consult with the branching schema becomes unverified with the limit issue.
+    # End-to-end Local consult refuses the branching schema ($defs/$ref) before creating a run.
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -10335,48 +10335,22 @@ def test_validate_visit_budget_deadline_cancel_and_council_schemas(
     caller.mkdir()
     schema_file = tmp_path / "bomb.json"
     schema_file.write_text(json.dumps(bomb))
-    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-    model = "test-local"
-    final_msg = {
-        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
-        "content": [{"type": "text", "text": "{}"}],
-    }
-    transcript_bytes = ("\n".join([
-        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
-        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
-        json.dumps({"type": "message", "message": final_msg}),
-    ]) + "\n").encode()
-    events_text = "\n".join([
-        json.dumps({"type": "session", "id": "s-bomb"}),
-        json.dumps({"type": "message_end", "message": final_msg}),
-    ]) + "\n"
-
-    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
-        meta["sandbox_argv"] = list(command)
-        run_path = Path(str(run))
-        (run_path / "events.jsonl").write_text(events_text)
-        (run_path / "stderr.log").write_text("")
-        _tar(run_path / "child-export.tar", [
-            ("sessions/2026_s-bomb.jsonl", "file", transcript_bytes),
-            (".export-complete", "fifo", b""),
-        ])
-        return 0, None
-
-    monkeypatch.setattr(runner, "execute", _exec)
     runs_dir = tmp_path / "runs-schema-bomb"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
     capsys.readouterr()
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
                         "--schema", str(schema_file), "--timeout", "30", "--json"])
     assert code == 1
-    out = json.loads(capsys.readouterr().out)
-    assert out["meta"]["state"] == "unverified" and out["result"] is None
-    assert any("schema validation limit exceeded" in i for i in out["meta"]["verification"]["issues"])
+    err = capsys.readouterr().err
+    assert "may not use" in err and ("'$defs'" in err or "'$ref'" in err), err
+    assert not runs_dir.exists() or not any(runs_dir.glob("*/meta.json"))
 
-    # Council schemas still validate normally.
+    # Council schemas and RESULT_SCHEMA pass the Local subset check and validate normally.
     text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
     schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', text)]
     assert len(schemas) == 3
+    for s in (*schemas, runner.RESULT_SCHEMA):
+        runner.validate_local_schema(s)
     runner.validate({"approach": "A", "objection": "none", "cut": "none"}, schemas[0])
     runner.validate({"score": 9.2, "verdict": "APPROVE", "top_risk": "none", "raise": "",
                      "basis": None, "findings": []}, schemas[1])
@@ -10533,6 +10507,7 @@ def test_read_local_file_refuses_cancelled_symlink_component_accepts_plain_paren
 
 
 def test_local_schema_with_pattern_is_refused_before_run(environment, tmp_path):
+    assert not hasattr(runner, "schema_uses_pattern")
     env, _ = environment
     work = tmp_path / "work"
     work.mkdir()
@@ -10546,32 +10521,26 @@ def test_local_schema_with_pattern_is_refused_before_run(environment, tmp_path):
                           env=dict(env, AGENT_RUN_HOME=str(runs)), capture_output=True, text=True, timeout=60)
     assert proc.returncode != 0 and "may not use 'pattern'" in proc.stderr
     assert not runs.exists() or not any(runs.glob("*/meta.json"))
-    # Data-valued keywords and property/def names named 'pattern' are accepted.
-    assert not runner.schema_uses_pattern({"type": "object", "examples": [{"pattern": "x"}]})
-    assert not runner.schema_uses_pattern({"properties": {"pattern": {"type": "string"}}})
-    assert not runner.schema_uses_pattern({
-        "type": "object",
-        "default": {"pattern": "x"},
-        "const": {"pattern": "x"},
-        "enum": [{"pattern": "x"}],
-        "$defs": {"pattern": {"type": "string"}},
-        "$ref": "#/$defs/pattern",
-    })
-    assert not runner.schema_uses_pattern(runner.RESULT_SCHEMA)
-    # Real 'pattern' keywords in subschema positions (including via $ref) are refused.
-    assert runner.schema_uses_pattern({"anyOf": [{"items": [{"pattern": "x"}]}]})
-    assert runner.schema_uses_pattern({"type": "array", "items": {"type": "string", "pattern": "^a+$"}})
-    assert runner.schema_uses_pattern({"anyOf": [{"type": "string", "pattern": "^a+$"}]})
-    assert runner.schema_uses_pattern({"$defs": {"s": {"type": "string", "pattern": "^a+$"}}})
-    assert runner.schema_uses_pattern({"properties": {"pattern": {"type": "string", "pattern": "^a+$"}}})
-    assert runner.schema_uses_pattern({"examples": [{"type": "string", "pattern": "^(a+)+$"}], "$ref": "#/examples/0"})
+    # Property names named 'pattern' and RESULT_SCHEMA are accepted under the Local subset.
+    runner.validate_local_schema({"type": "object", "properties": {"pattern": {"type": "string"}}})
+    runner.validate_local_schema(runner.RESULT_SCHEMA)
+    # Disallowed keywords in subschema positions are refused naming the keyword.
+    for bad_schema, want in [
+        ({"type": "array", "items": {"type": "string", "pattern": "^a+$"}}, "'pattern'"),
+        ({"properties": {"pattern": {"type": "string", "pattern": "^a+$"}}}, "'pattern'"),
+        ({"anyOf": [{"type": "string"}]}, "'anyOf'"),
+        ({"$defs": {"s": {"type": "string"}}, "$ref": "#/$defs/s"}, "'$defs'"),
+        ({"type": "object", "examples": [{"pattern": "x"}]}, "'examples'"),
+    ]:
+        with pytest.raises(ValueError, match=re.escape(want)):
+            runner.validate_local_schema(bad_schema)
 
-    # CLI accepts schemas with 'pattern' only in examples or as a property name (does not fail on 'pattern').
+    # CLI accepts schemas with 'pattern' only as a property name (does not fail on 'pattern').
     ok_schema = work / "ok-schema.json"
     ok_schema.write_text(json.dumps({
         "type": "object",
         "properties": {"pattern": {"type": "string"}},
-        "examples": [{"pattern": "x"}],
+        "description": "schema with a property named pattern",
     }))
     runs_ok = tmp_path / "runs-pattern-ok"
     proc_ok = subprocess.run([sys.executable, str(RUN), "ask", "--model", "local", "--repo", str(work),
@@ -10775,7 +10744,7 @@ def test_validate_depth_limit_and_recursion_error_propagate_out_of_combinators(
     with pytest.raises(RecursionError):
         runner.validate(deep_a, {"not": {"const": deep_a}})
 
-    # End-to-end Local consult with the nested 'not' schema -> unverified, never ok.
+    # End-to-end Local consult refuses the nested 'not' schema before creating a run.
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -10786,43 +10755,15 @@ def test_validate_depth_limit_and_recursion_error_propagate_out_of_combinators(
     caller.mkdir()
     schema_file = tmp_path / "nested-not.json"
     schema_file.write_text(json.dumps(not_schema))
-    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-    model = "test-local"
-    final_msg = {
-        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
-        "content": [{"type": "text", "text": '"review"'}],
-    }
-    transcript_bytes = ("\n".join([
-        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
-        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
-        json.dumps({"type": "message", "message": final_msg}),
-    ]) + "\n").encode()
-    events_text = "\n".join([
-        json.dumps({"type": "session", "id": "s-depth"}),
-        json.dumps({"type": "message_end", "message": final_msg}),
-    ]) + "\n"
-
-    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
-        meta["sandbox_argv"] = list(command)
-        run_path = Path(str(run))
-        (run_path / "events.jsonl").write_text(events_text)
-        (run_path / "stderr.log").write_text("")
-        _tar(run_path / "child-export.tar", [
-            ("sessions/2026_s-depth.jsonl", "file", transcript_bytes),
-            (".export-complete", "fifo", b""),
-        ])
-        return 0, None
-
-    monkeypatch.setattr(runner, "execute", _exec)
     runs_dir = tmp_path / "runs-depth-not"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
     capsys.readouterr()
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
                         "--schema", str(schema_file), "--timeout", "30", "--json"])
     assert code == 1
-    out = json.loads(capsys.readouterr().out)
-    assert out["meta"]["state"] == "unverified" and out["result"] is None
-    assert any("schema recursion limit" in i for i in out["meta"]["verification"]["issues"])
+    err = capsys.readouterr().err
+    assert "may not use 'not'" in err, err
+    assert not runs_dir.exists() or not any(runs_dir.glob("*/meta.json"))
 
 
 def test_scope_probe_returns_promptly_on_cancel_and_kills_process_group(tmp_path, monkeypatch):
@@ -10986,7 +10927,7 @@ def test_validate_not_unsupported_keyword_is_error_not_success(
     with pytest.raises(runner.SchemaMismatch):
         runner.validate([1], {"type": "string"})
 
-    # End-to-end Local consult with {"not": {"contains": {"type": "integer"}}} -> unverified.
+    # End-to-end Local consult refuses {"not": {"contains": {"type": "integer"}}} before creating a run.
     env, brief = environment
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -10997,45 +10938,15 @@ def test_validate_not_unsupported_keyword_is_error_not_success(
     caller.mkdir()
     schema_file = tmp_path / "not-contains.json"
     schema_file.write_text(json.dumps(schema))
-    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-    model = "test-local"
-    final_msg = {
-        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
-        "content": [{"type": "text", "text": "[1]"}],
-    }
-    transcript_bytes = ("\n".join([
-        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
-        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
-        json.dumps({"type": "message", "message": final_msg}),
-    ]) + "\n").encode()
-    events_text = "\n".join([
-        json.dumps({"type": "session", "id": "s-not-contains"}),
-        json.dumps({"type": "message_end", "message": final_msg}),
-    ]) + "\n"
-
-    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
-        meta["sandbox_argv"] = list(command)
-        run_path = Path(str(run))
-        (run_path / "events.jsonl").write_text(events_text)
-        (run_path / "stderr.log").write_text("")
-        _tar(run_path / "child-export.tar", [
-            ("sessions/2026_s-not-contains.jsonl", "file", transcript_bytes),
-            (".export-complete", "fifo", b""),
-        ])
-        return 0, None
-
-    monkeypatch.setattr(runner, "execute", _exec)
     runs_dir = tmp_path / "runs-not-contains"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
     capsys.readouterr()
     code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
                         "--schema", str(schema_file), "--timeout", "30", "--json"])
     assert code == 1
-    out = json.loads(capsys.readouterr().out)
-    run_dir = next(runs_dir.glob("*/meta.json")).parent
-    assert out["meta"]["state"] == "unverified" and out["result"] is None
-    assert not (run_dir / "result.json").exists()
-    assert any("unsupported schema keywords: contains" in i for i in out["meta"]["verification"]["issues"])
+    err = capsys.readouterr().err
+    assert "may not use 'not'" in err, err
+    assert not runs_dir.exists() or not any(runs_dir.glob("*/meta.json"))
 
 
 def _deep_list():
@@ -11355,3 +11266,834 @@ def test_local_result_cleanup_crossing_deadline_redecides_unverified_after_clean
     term_idx = next(i for i, (ev, _) in enumerate(trace) if ev == "atomic_terminal_meta")
     assert unlink_idx < term_idx
     assert trace[term_idx - 1] == ("monotonic", 11015.0), trace[unlink_idx:term_idx + 1]
+
+
+# --- Release-audit round-9 repair tests ---
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    if sys.platform.startswith("linux"):
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text()
+            if stat_text[stat_text.rfind(")") + 2:].split()[0] == "Z":
+                return False
+        except (OSError, IndexError):
+            return False
+    return True
+
+
+def _start_tcp_server(handler):
+    """Start a localhost TCP server on an ephemeral port in a daemon thread; return (port, close_fn)."""
+    import socket as _socket
+    import threading as _threading
+
+    srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    stop_ev = _threading.Event()
+    conns = []
+
+    def serve():
+        srv.settimeout(0.2)
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            conns.append(conn)
+            _threading.Thread(target=handler, args=(conn, stop_ev), daemon=True).start()
+
+    thread = _threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def close():
+        stop_ev.set()
+        with contextlib.suppress(OSError):
+            srv.close()
+        for c in list(conns):
+            with contextlib.suppress(OSError):
+                c.close()
+        thread.join(timeout=2.0)
+
+    return port, close
+
+
+def _write_local_profile(home, endpoint, model="test-local"):
+    agent_dir = home / ".omp/profiles/local/agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    (agent_dir / "models.yml").write_text(
+        "providers:\n"
+        "  vllm:\n"
+        f"    baseUrl: {endpoint}\n"
+        "    models:\n"
+        f"      - id: {model}\n"
+    )
+    (agent_dir / "config.yml").write_text(f"modelRoles:\n  default: vllm/{model}:medium\n")
+
+
+def _index_entries_for(runs_dir, run_id):
+    idx = runs_dir / "index.jsonl"
+    assert idx.is_file()
+    return [json.loads(line) for line in idx.read_text().splitlines()
+            if line.strip() and json.loads(line).get("run") == run_id]
+
+
+def test_local_watchdog_blocks_is_file_and_writes_unverified_without_result(environment, tmp_path):
+    # Audit-9 A: a host step (DirPath.is_file) blocking forever after the deadline triggers the
+    # watchdog backstop -> receipt unverified within deadline + grace + 2s, runner exits, no result.json.
+    import datetime as dt
+
+    env, brief = environment
+    home = tmp_path / "home"
+    home.mkdir()
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    runs_dir = tmp_path / "runs-wd-isfile"
+    grace = 0.5
+    timeout = 1.0
+    script = (
+        "import importlib.machinery, importlib.util, json, pathlib, sys, tarfile, io, threading\n"
+        f"path = {str(RUN)!r}\n"
+        "loader = importlib.machinery.SourceFileLoader('agent_run_wd', path)\n"
+        "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "loader.exec_module(mod)\n"
+        f"mod.LOCAL_FINALIZE_GRACE = {grace!r}\n"
+        "mod.local_configuration = lambda: ('test-local', None)\n"
+        "mod.probe_scope = lambda **kw: None\n"
+        "mod.local_sandbox = lambda *a, **kw: ['bwrap', '--ro-bind', '/', '/', '--clearenv', '--disable-userns']\n"
+        "payload = {'paths': [], 'checks_run': [], 'summary': 'ok', 'blockers': []}\n"
+        "msg = {'role': 'assistant', 'provider': 'vllm', 'model': 'test-local', 'stopReason': 'stop',\n"
+        "       'content': [{'type': 'text', 'text': json.dumps(payload)}]}\n"
+        "tr = ('\\n'.join([\n"
+        "    json.dumps({'type': 'model_change', 'model': 'vllm/test-local', 'resolvedModelIsFallback': False}),\n"
+        "    json.dumps({'type': 'thinking_level_change', 'thinkingLevel': 'medium'}),\n"
+        "    json.dumps({'type': 'message', 'message': msg}),\n"
+        "]) + '\\n').encode()\n"
+        "ev = '\\n'.join([\n"
+        "    json.dumps({'type': 'session', 'id': 's-wd-isfile'}),\n"
+        "    json.dumps({'type': 'message_end', 'message': msg}),\n"
+        "]) + '\\n'\n"
+        "def _exec(command, cwd, run, meta, deadline, interrupted, **kw):\n"
+        "    meta['sandbox_argv'] = list(command)\n"
+        "    rp = pathlib.Path(str(run))\n"
+        "    (rp / 'events.jsonl').write_text(ev)\n"
+        "    (rp / 'stderr.log').write_text('')\n"
+        "    with tarfile.open(rp / 'child-export.tar', 'w') as t:\n"
+        "        ti = tarfile.TarInfo('sessions/2026_s-wd-isfile.jsonl'); ti.size = len(tr)\n"
+        "        t.addfile(ti, io.BytesIO(tr))\n"
+        "        done = tarfile.TarInfo('.export-complete'); done.type = tarfile.FIFOTYPE; done.size = 0\n"
+        "        t.addfile(done)\n"
+        "    return 0, None\n"
+        "mod.execute = _exec\n"
+        "real_is_file = mod.DirPath.is_file\n"
+        "def blocking_is_file(self):\n"
+        "    if self.name == 'result.json':\n"
+        "        threading.Event().wait()\n"
+        "    return real_is_file(self)\n"
+        "mod.DirPath.is_file = blocking_is_file\n"
+        f"sys.exit(mod.main(['ask', '--model', 'local', '--repo', {str(caller)!r}, '--brief', {str(brief)!r},\n"
+        f"                   '--timeout', {str(timeout)!r}, '--json']))\n"
+    )
+    run_env = dict(env, HOME=str(home), AGENT_RUN_HOME=str(runs_dir))
+    started = time.monotonic()
+    proc = subprocess.run([sys.executable, "-c", script], env=run_env, capture_output=True, text=True, timeout=15)
+    elapsed = time.monotonic() - started
+    assert proc.returncode == 1
+    assert elapsed < timeout + grace + 2.0, f"watchdog took too long: {elapsed:.2f}s"
+    assert proc.stdout == "", f"watchdog should print nothing further, got: {proc.stdout!r}"
+    meta_path = next(runs_dir.glob("*/meta.json"))
+    run_dir = meta_path.parent
+    meta = json.loads(meta_path.read_text())
+    assert meta["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
+    assert dt.datetime.fromisoformat(meta["decided_at"]) >= dt.datetime.fromisoformat(meta["deadline_at"])
+    assert meta["ended_at"] == meta["decided_at"]
+    assert not (run_dir / "result.json").exists()
+    entries = _index_entries_for(runs_dir, meta["run"])
+    assert [e["state"] for e in entries] == ["running", "unverified"], entries
+
+
+@pytest.mark.parametrize("mode", ["pipe_drain_after_exit", "git_never_exits"])
+def test_local_watchdog_git_child_holding_stderr_is_killed_and_writes_unverified(repo, environment, tmp_path, mode):
+    # Audit-9 A: a git step stalling past the deadline with a child holding stderr (both a pipe
+    # drain after git exits and a git that never exits) -> watchdog kills the child process group,
+    # writes unverified within deadline + grace + 2s, exits, leaves no result.json.
+    env, brief = environment
+    home = tmp_path / "home"
+    home.mkdir()
+    runs_dir = tmp_path / f"runs-wd-git-{mode}"
+    trigger = tmp_path / f"git-trigger-{mode}"
+    child_pid_file = tmp_path / f"git-child-{mode}.pid"
+    real_git = shutil.which("git")
+    assert real_git
+
+    stub_dir = tmp_path / f"stub-bin-{mode}"
+    stub_dir.mkdir()
+    stub_git = stub_dir / "git"
+    if mode == "pipe_drain_after_exit":
+        # git spawns two children holding stderr open and saturating stderr faster than Python can drain,
+        # then exits 0 -> _run_bounded_command's drain(all_data=True) spins forever past the deadline
+        # until the watchdog fires and kills the stderr-holding children.
+        yes_bin = shutil.which("yes")
+        assert yes_bin
+        stub_git.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, subprocess, sys, time\n"
+            f"trigger = pathlib.Path({str(trigger)!r})\n"
+            f"pid_file = pathlib.Path({str(child_pid_file)!r})\n"
+            "if trigger.exists() and any(a in ('diff', 'add', 'ls-files', 'read-tree') for a in sys.argv[1:]):\n"
+            f"    p1 = subprocess.Popen([{yes_bin!r}, 'x' * 32], stdout=2)\n"
+            f"    p2 = subprocess.Popen([{yes_bin!r}, 'y' * 32], stdout=2)\n"
+            "    pid_file.write_text(f'{p1.pid} {p2.pid}')\n"
+            "    time.sleep(0.05)\n"
+            "    sys.exit(0)\n"
+            f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n"
+        )
+    else:
+        # git spawns a child holding stderr open and neither git nor the child ever exits.
+        stub_git.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, subprocess, sys, time\n"
+            f"trigger = pathlib.Path({str(trigger)!r})\n"
+            f"pid_file = pathlib.Path({str(child_pid_file)!r})\n"
+            "if trigger.exists() and any(a in ('diff', 'add', 'ls-files', 'read-tree') for a in sys.argv[1:]):\n"
+            "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "    pid_file.write_text(str(p.pid))\n"
+            "    time.sleep(60)\n"
+            f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n"
+        )
+    stub_git.chmod(0o755)
+
+    grace = 0.5
+    timeout = 1.0
+    bypass_bounded = (
+        "real_rbc = mod._run_bounded_command\n"
+        "def _no_deadline_rbc(command, **kw):\n"
+        "    if kw.get('label') in ('git', 'git config') and pathlib.Path(" + repr(str(trigger)) + ").exists():\n"
+        "        kw['deadline'] = None\n"
+        "    return real_rbc(command, **kw)\n"
+        "mod._run_bounded_command = _no_deadline_rbc\n"
+    ) if mode == "git_never_exits" else ""
+    script = (
+        "import importlib.machinery, importlib.util, pathlib, sys\n"
+        f"path = {str(RUN)!r}\n"
+        "loader = importlib.machinery.SourceFileLoader('agent_run_wd_git', path)\n"
+        "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "loader.exec_module(mod)\n"
+        f"mod.LOCAL_FINALIZE_GRACE = {grace!r}\n"
+        "mod.local_configuration = lambda: ('test-local', None)\n"
+        "mod.local_sandbox = lambda *a, **kw: ['bwrap', '--ro-bind', '/', '/']\n"
+        + bypass_bounded +
+        "def _exec(command, cwd, run, meta, deadline, interrupted, **kw):\n"
+        "    meta['sandbox_argv'] = list(command)\n"
+        "    (pathlib.Path(cwd) / 'keep.txt').write_text('edit\\n')\n"
+        "    (pathlib.Path(str(run)) / 'result.json').write_text('{\"stale\": true}')\n"
+        f"    pathlib.Path({str(trigger)!r}).write_text('go\\n')\n"
+        "    return 0, None\n"
+        "mod.execute = _exec\n"
+        f"sys.exit(mod.main(['local', '--repo', {str(repo)!r}, '--brief', {str(brief)!r},\n"
+        f"                   '--timeout', {str(timeout)!r}, '--json']))\n"
+    )
+    run_env = dict(env, HOME=str(home), AGENT_RUN_HOME=str(runs_dir),
+                   PATH=f"{stub_dir}{os.pathsep}{env.get('PATH', os.environ.get('PATH', ''))}")
+    started = time.monotonic()
+    proc = subprocess.run([sys.executable, "-c", script], env=run_env, capture_output=True, text=True, timeout=15)
+    elapsed = time.monotonic() - started
+    assert proc.returncode == 1
+    assert elapsed < timeout + grace + 2.0, f"watchdog took too long ({mode}): {elapsed:.2f}s"
+    # Either the watchdog wrote the receipt (prints nothing) or the main thread finished first; both discard the answer.
+    assert proc.stdout == "" or json.loads(proc.stdout)["result"] is None, proc.stdout
+    meta_path = next(runs_dir.glob("*/meta.json"))
+    run_dir = meta_path.parent
+    meta = json.loads(meta_path.read_text())
+    assert meta["state"] == "unverified", meta
+    assert meta["error"] == "run deadline exceeded; consistency not checked"
+    assert not (run_dir / "result.json").exists()
+    entries = _index_entries_for(runs_dir, meta["run"])
+    assert [e["state"] for e in entries] == ["running", "unverified"], entries
+
+    assert child_pid_file.exists()
+    child_pids_list = [int(tok) for tok in child_pid_file.read_text().split()]
+    assert child_pids_list
+    wait_dead = time.monotonic() + 2.0
+    while time.monotonic() < wait_dead and any(_pid_alive(pid) for pid in child_pids_list):
+        time.sleep(0.02)
+    survivors = [pid for pid in child_pids_list if _pid_alive(pid)]
+    for pid in survivors:
+        with contextlib.suppress(OSError):
+            os.kill(pid, 9)
+    assert not survivors, f"stderr-holding child pids {survivors} survived watchdog ({mode})"
+
+
+def test_local_watchdog_trickling_models_server_writes_unverified(environment, tmp_path):
+    # Audit-9 A: a /models server that trickles bytes (preventing per-recv socket timeout) stalls
+    # past the deadline -> watchdog writes unverified within deadline + grace + 2s, exits, no result.json.
+    env, brief = environment
+    home = tmp_path / "home"
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    runs_dir = tmp_path / "runs-wd-trickle"
+
+    def trickle_handler(conn, stop_ev):
+        try:
+            conn.settimeout(2.0)
+            with contextlib.suppress(OSError):
+                conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n")
+            while not stop_ev.is_set():
+                conn.sendall(b" ")
+                stop_ev.wait(0.15)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    port, close_srv = _start_tcp_server(trickle_handler)
+    try:
+        _write_local_profile(home, f"http://127.0.0.1:{port}/v1")
+        grace = 0.5
+        timeout = 0.5
+        script = (
+            "import importlib.machinery, importlib.util, sys\n"
+            f"path = {str(RUN)!r}\n"
+            "loader = importlib.machinery.SourceFileLoader('agent_run_wd_trickle', path)\n"
+            "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(mod)\n"
+            f"mod.LOCAL_FINALIZE_GRACE = {grace!r}\n"
+            f"sys.exit(mod.main(['ask', '--model', 'local', '--repo', {str(caller)!r}, '--brief', {str(brief)!r},\n"
+            f"                   '--timeout', {str(timeout)!r}, '--json']))\n"
+        )
+        run_env = dict(env, HOME=str(home), AGENT_RUN_HOME=str(runs_dir))
+        started = time.monotonic()
+        proc = subprocess.run([sys.executable, "-c", script], env=run_env, capture_output=True, text=True, timeout=15)
+        elapsed = time.monotonic() - started
+        assert proc.returncode == 1
+        assert elapsed < timeout + grace + 2.0, f"watchdog took too long on trickling /models: {elapsed:.2f}s"
+        assert proc.stdout == "", proc.stdout
+        meta_path = next(runs_dir.glob("*/meta.json"))
+        run_dir = meta_path.parent
+        meta = json.loads(meta_path.read_text())
+        assert meta["state"] == "unverified", meta
+        assert meta["error"] == "run deadline exceeded; consistency not checked"
+        assert not (run_dir / "result.json").exists()
+        entries = _index_entries_for(runs_dir, meta["run"])
+        assert [e["state"] for e in entries] == ["running", "unverified"], entries
+    finally:
+        close_srv()
+
+
+@pytest.mark.parametrize("cancel_via", ["sigterm", "cancel_file"])
+def test_local_watchdog_cancel_during_blocked_step_writes_cancelled_within_grace(environment, tmp_path, cancel_via):
+    # Audit-9 A: cancel request during a blocked host step triggers the watchdog within
+    # cancel_time + LOCAL_FINALIZE_GRACE -> state cancelled, no result.json, runner exits.
+    env, brief = environment
+    home = tmp_path / "home"
+    home.mkdir()
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    runs_dir = tmp_path / f"runs-wd-cancel-{cancel_via}"
+    ready_file = tmp_path / f"blocked-ready-{cancel_via}"
+    grace = 0.5
+    script = (
+        "import importlib.machinery, importlib.util, pathlib, sys, threading\n"
+        f"path = {str(RUN)!r}\n"
+        "loader = importlib.machinery.SourceFileLoader('agent_run_wd_cancel', path)\n"
+        "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "loader.exec_module(mod)\n"
+        f"mod.LOCAL_FINALIZE_GRACE = {grace!r}\n"
+        "def blocked_config():\n"
+        f"    pathlib.Path({str(ready_file)!r}).write_text('ready\\n')\n"
+        "    threading.Event().wait()\n"
+        "mod.local_configuration = blocked_config\n"
+        f"sys.exit(mod.main(['ask', '--model', 'local', '--repo', {str(caller)!r}, '--brief', {str(brief)!r},\n"
+        "                   '--timeout', '60', '--json']))\n"
+    )
+    run_env = dict(env, HOME=str(home), AGENT_RUN_HOME=str(runs_dir))
+    proc = subprocess.Popen([sys.executable, "-c", script], env=run_env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_ready = time.monotonic() + 5.0
+        while not ready_file.exists() and time.monotonic() < wait_ready:
+            time.sleep(0.02)
+        assert ready_file.exists(), "runner never reached blocked step"
+        meta_path = next(runs_dir.glob("*/meta.json"))
+        run_dir = meta_path.parent
+        (run_dir / "result.json").write_text('{"stale": true}')
+        cancel_sent = time.monotonic()
+        if cancel_via == "sigterm":
+            proc.send_signal(signal.SIGTERM)
+        else:
+            (run_dir / "cancel.requested").write_text("")
+        stdout, stderr = proc.communicate(timeout=10)
+        elapsed = time.monotonic() - cancel_sent
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 1
+    assert elapsed < grace + 2.0, f"watchdog cancel took too long ({cancel_via}): {elapsed:.2f}s"
+    assert stdout == "", stdout
+    meta = json.loads(meta_path.read_text())
+    assert meta["state"] == "cancelled", meta
+    assert meta.get("error") != "run deadline exceeded; consistency not checked"
+    assert not (run_dir / "result.json").exists()
+    entries = _index_entries_for(runs_dir, meta["run"])
+    assert [e["state"] for e in entries] == ["running", "cancelled"], entries
+
+
+@pytest.mark.parametrize("lane", ["ask", "local"])
+def test_local_watchdog_normal_ontime_run_never_writes_and_default_grace(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, capsys, lane
+):
+    # Audit-9 A: default LOCAL_FINALIZE_GRACE is 10s; normal on-time Local run never fires watchdog.
+    assert runner.LOCAL_FINALIZE_GRACE == 10
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+    if lane == "local":
+        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+
+    fire_calls = []
+    real_fire = runner._LocalWatchdog._fire
+    def spy_fire(self, *a, **kw):
+        fire_calls.append((a, kw))
+        return real_fire(self, *a, **kw)
+    monkeypatch.setattr(runner._LocalWatchdog, "_fire", spy_fire)
+
+    model = "test-local"
+    payload = {"paths": [], "checks_run": [], "summary": "on time", "blockers": []}
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": f"s-ontime-{lane}"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        if meta.get("local_shell"):
+            _tar(run_path / "child-export.tar", [
+                (f"sessions/2026_s-ontime-{lane}.jsonl", "file", transcript_bytes),
+                (".export-complete", "fifo", b""),
+            ])
+        else:
+            sess = run_path / "child/sessions"
+            sess.mkdir(parents=True, exist_ok=True)
+            (sess / f"2026_s-ontime-{lane}.jsonl").write_bytes(transcript_bytes)
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-wd-ontime-{lane}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    argv = (
+        ["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief), "--timeout", "10", "--json"]
+        if lane == "ask"
+        else ["local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10", "--json"]
+    )
+    code = runner.main(argv)
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert fire_calls == []
+    assert meta["state"] == "ok" and out["meta"]["state"] == "ok"
+    assert (run_dir / "result.json").is_file()
+    entries = _index_entries_for(runs_dir, meta["run"])
+    assert [e["state"] for e in entries] == ["running", "ok"], entries
+
+
+@pytest.mark.parametrize("winner", ["watchdog", "main"])
+def test_local_watchdog_lock_prevents_double_writes_race(
+    tmp_path, environment, monkeypatch, mocked_bwrap_probe, capsys, winner
+):
+    # Audit-9 A: finalize_lock serializes terminal decide+write between main thread and watchdog;
+    # whichever takes the lock first writes once, and the other writes nothing.
+    import threading as _threading
+
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
+
+    exit_codes = []
+    created_watchdogs = []
+    real_wd_cls = runner._LocalWatchdog
+
+    class TestWatchdog(real_wd_cls):
+        def __init__(self, *a, **kw):
+            kw["exit_fn"] = lambda code: exit_codes.append(code)
+            super().__init__(*a, **kw)
+            created_watchdogs.append(self)
+
+    monkeypatch.setattr(runner, "_LocalWatchdog", TestWatchdog)
+
+    terminal_meta_writes = []
+    real_atomic_json = runner.atomic_json
+    race_threads = []
+
+    if winner == "watchdog":
+        wd_acquired = _threading.Event()
+        release_wd = _threading.Event()
+
+        def traced_atomic_json(path, value):
+            is_term = str(path).endswith("meta.json") and isinstance(value, dict) and value.get("state") != "running"
+            if is_term:
+                terminal_meta_writes.append((_threading.current_thread().name, value["state"]))
+                if _threading.current_thread().name == "race-wd":
+                    wd_acquired.set()
+                    release_wd.wait(timeout=5.0)
+            return real_atomic_json(path, value)
+    else:
+        main_writing = _threading.Event()
+        wd_done = _threading.Event()
+
+        def traced_atomic_json(path, value):
+            is_term = str(path).endswith("meta.json") and isinstance(value, dict) and value.get("state") != "running"
+            if is_term:
+                terminal_meta_writes.append((_threading.current_thread().name, value["state"]))
+                if _threading.current_thread().name != "race-wd" and not main_writing.is_set():
+                    main_writing.set()
+                    wd = created_watchdogs[-1]
+                    t = _threading.Thread(
+                        target=lambda: (wd._fire(cancelled=False), wd_done.set()),
+                        name="race-wd", daemon=True,
+                    )
+                    race_threads.append(t)
+                    t.start()
+                    time.sleep(0.1)  # let watchdog block on finalize_lock while main holds it
+            return real_atomic_json(path, value)
+
+    monkeypatch.setattr(runner, "atomic_json", traced_atomic_json)
+
+    model = "test-local"
+    payload = {"paths": [], "checks_run": [], "summary": "race", "blockers": []}
+    final_msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+    }
+    transcript_bytes = ("\n".join([
+        json.dumps({"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False}),
+        json.dumps({"type": "thinking_level_change", "thinkingLevel": "medium"}),
+        json.dumps({"type": "message", "message": final_msg}),
+    ]) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": f"s-race-{winner}"}),
+        json.dumps({"type": "message_end", "message": final_msg}),
+    ]) + "\n"
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        _tar(run_path / "child-export.tar", [
+            (f"sessions/2026_s-race-{winner}.jsonl", "file", transcript_bytes),
+            (".export-complete", "fifo", b""),
+        ])
+        if winner == "watchdog":
+            wd = created_watchdogs[-1]
+            t = _threading.Thread(target=lambda: wd._fire(cancelled=False), name="race-wd", daemon=True)
+            race_threads.append(t)
+            t.start()
+            assert wd_acquired.wait(timeout=5.0)
+            # Release watchdog slightly after main continues toward finalize_lock.
+            _threading.Timer(0.1, release_wd.set).start()
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    runs_dir = tmp_path / f"runs-wd-race-{winner}"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    capsys.readouterr()
+    code = runner.main(["ask", "--model", "local", "--repo", str(caller), "--brief", str(brief),
+                        "--timeout", "30", "--json"])
+    for t in race_threads:
+        t.join(timeout=5.0)
+    stdout = capsys.readouterr().out
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    entries = _index_entries_for(runs_dir, meta["run"])
+
+    assert len(terminal_meta_writes) == 1, terminal_meta_writes
+    if winner == "watchdog":
+        assert code == 1
+        assert stdout == "", stdout
+        assert meta["state"] == "unverified"
+        assert meta["error"] == "run deadline exceeded; consistency not checked"
+        assert not (run_dir / "result.json").exists()
+        assert [e["state"] for e in entries] == ["running", "unverified"], entries
+        assert exit_codes == [1]
+    else:
+        assert wd_done.wait(timeout=5.0)
+        assert code == 0
+        assert json.loads(stdout)["meta"]["state"] == "ok"
+        assert meta["state"] == "ok"
+        assert (run_dir / "result.json").is_file()
+        assert [e["state"] for e in entries] == ["running", "ok"], entries
+        assert exit_codes == []
+
+
+def test_local_schema_subset_accepts_council_and_refuses_disallowed_keywords_and_forms(environment, tmp_path):
+    # Audit-9 B: Local pool refuses any --schema outside the subset before run creation naming the keyword,
+    # accepts all council schemas and RESULT_SCHEMA, and leaves cloud lanes unchanged.
+    assert not hasattr(runner, "schema_uses_pattern")
+
+    # All council schemas in procedure.md and RESULT_SCHEMA pass validate_local_schema.
+    proc_text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
+    council_schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', proc_text)]
+    assert len(council_schemas) == 3
+    for s in (*council_schemas, runner.RESULT_SCHEMA):
+        runner.validate_local_schema(s)
+
+    # Full allowed subset passes validate_local_schema and validate.
+    full_subset = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "All subset keywords",
+        "description": "Covers every allowed keyword for Local",
+        "type": "object",
+        "required": ["n", "s", "tags", "tag"],
+        "additionalProperties": {"type": ["string", "null"]},
+        "properties": {
+            "n": {"type": "number", "minimum": 0, "maximum": 10},
+            "s": {"type": "string", "minLength": 1, "maxLength": 20},
+            "tags": {"type": "array", "minItems": 0, "maxItems": 5, "items": {"type": "string"}},
+            "tag": {"type": ["string", "number", "boolean", "null"], "enum": ["a", 1, 2.5, True, False, None]},
+        },
+    }
+    runner.validate_local_schema(full_subset)
+    runner.validate({"n": 5, "s": "ok", "tags": ["x"], "tag": None, "extra": "y"}, full_subset)
+
+    # Disallowed keywords are refused naming the keyword.
+    disallowed_cases = [
+        ({"type": "string", "pattern": "^a+$"}, "pattern"),
+        ({"$ref": "#/$defs/x"}, "$ref"),
+        ({"$defs": {"x": {"type": "string"}}}, "$defs"),
+        ({"definitions": {"x": {"type": "string"}}}, "definitions"),
+        ({"anyOf": [{"type": "string"}]}, "anyOf"),
+        ({"oneOf": [{"type": "string"}]}, "oneOf"),
+        ({"allOf": [{"type": "string"}]}, "allOf"),
+        ({"not": {"type": "string"}}, "not"),
+        ({"const": "x"}, "const"),
+        ({"type": "array", "uniqueItems": True}, "uniqueItems"),
+        ({"type": "number", "multipleOf": 0.5}, "multipleOf"),
+        ({"type": "number", "exclusiveMinimum": 0}, "exclusiveMinimum"),
+        ({"type": "number", "exclusiveMaximum": 10}, "exclusiveMaximum"),
+        ({"type": "object", "minProperties": 1}, "minProperties"),
+        ({"type": "object", "maxProperties": 2}, "maxProperties"),
+        ({"type": "string", "examples": ["a"]}, "examples"),
+        ({"type": "string", "default": "a"}, "default"),
+        ({"type": "string", "$id": "https://example.invalid/s"}, "$id"),
+        ({"type": "string", "$comment": "note"}, "$comment"),
+        ({"type": "array", "contains": {"type": "string"}}, "contains"),
+        ({"type": "object", "additionalProperties": {"type": "string", "pattern": "^x$"}}, "pattern"),
+    ]
+    for bad, kw in disallowed_cases:
+        with pytest.raises(ValueError, match=re.escape(repr(kw))):
+            runner.validate_local_schema(bad)
+
+    # Disallowed shapes of allowed keywords are refused too.
+    for bad, match in [
+        ({"enum": [{"a": 1}]}, "enum"),
+        ({"enum": [[1, 2]]}, "enum"),
+        ({"type": "array", "items": [{"type": "string"}]}, "items"),
+        ({"type": []}, "type"),
+        ({"type": "date"}, "type"),
+        ({"additionalProperties": 123}, "additionalProperties"),
+        ({"minimum": True}, "minimum"),
+        ({"minLength": -1}, "minLength"),
+        ({"maxItems": True}, "maxItems"),
+        ({"description": 42}, "description"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            runner.validate_local_schema(bad)
+
+    # CLI refuses disallowed keyword before creating any run directory.
+    env, _ = environment
+    work = tmp_path / "work"
+    work.mkdir()
+    brief = work / "brief.md"
+    brief.write_text("brief")
+    bad_file = work / "bad.json"
+    bad_file.write_text(json.dumps({"type": "object", "properties": {"a": {"anyOf": [{"type": "string"}]}}}))
+    runs = tmp_path / "runs-subset-refuse"
+    proc = subprocess.run([sys.executable, str(RUN), "ask", "--model", "local", "--repo", str(work),
+                           "--brief", str(brief), "--schema", str(bad_file), "--wait", "0"],
+                          env=dict(env, AGENT_RUN_HOME=str(runs)), capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 1 and "'anyOf'" in proc.stderr, proc.stderr
+    assert not runs.exists() or not any(runs.glob("*/meta.json"))
+
+    # Cloud lanes keep the full validator unchanged (e.g., ask --model opus accepts pattern/anyOf/multipleOf).
+    cloud_schema = work / "cloud.json"
+    cloud_schema.write_text(json.dumps({
+        "type": "object", "additionalProperties": False, "required": ["x"],
+        "properties": {"x": {"anyOf": [{"type": "string", "pattern": "^ok$"}, {"type": "number", "multipleOf": 0.1}]}},
+    }))
+    p_cloud = invoke(environment, "ask", "--model", "opus", "--brief", brief, "--schema", cloud_schema, "--ignore-quota")
+    assert "may not use" not in p_cloud.stderr, p_cloud.stderr
+
+
+def test_validator_subset_and_cloud_correctness():
+    # Audit-9 C: type: integer accepts finite zero-fraction floats and rejects booleans;
+    # exact numeric bounds; empty combinators are schema errors; $ref leading-zero array tokens
+    # are schema errors; multipleOf exact via Fraction of decimal values.
+
+    # 1. type: integer
+    for ok_int in (0, 1, -5, 1.0, 0.0, -0.0, 1e20):
+        runner.validate(ok_int, {"type": "integer"})
+    for bad_int in (True, False, 1.5, -0.1, "1", None):
+        with pytest.raises(runner.SchemaMismatch):
+            runner.validate(bad_int, {"type": "integer"})
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="non-finite") as ei:
+            runner.validate(non_finite, {"not": {"type": "integer"}})
+        assert not isinstance(ei.value, runner.SchemaMismatch)
+
+    # 2. Exact numeric comparisons (int vs float where float precision loses bits)
+    runner.validate(10**23, {"minimum": 1e23, "maximum": 1e23})
+    with pytest.raises(runner.SchemaMismatch):
+        runner.validate(10**23 + 1, {"maximum": 1e23})
+    with pytest.raises(runner.SchemaMismatch):
+        runner.validate(10**23 - 1, {"minimum": 1e23})
+    with pytest.raises(runner.SchemaMismatch):
+        runner.validate(10**23, {"exclusiveMaximum": 1e23})
+    with pytest.raises(runner.SchemaMismatch):
+        runner.validate(10**23, {"exclusiveMinimum": 1e23})
+    runner.validate(2**53 + 1, {"exclusiveMinimum": float(2**53)})
+    with pytest.raises(runner.SchemaMismatch):
+        runner.validate(2**53 + 1, {"maximum": float(2**53)})
+    runner.validate(10**500, {"minimum": 1.0})
+    runner.validate(1.0, {"minimum": 1, "maximum": 1})
+
+    # 3. Empty anyOf / oneOf / allOf is a schema error (not SchemaMismatch), propagates out of not.
+    for kw in ("anyOf", "oneOf", "allOf"):
+        with pytest.raises(ValueError, match=f"invalid {kw}") as ei:
+            runner.validate(1, {kw: []})
+        assert not isinstance(ei.value, runner.SchemaMismatch)
+        with pytest.raises(ValueError, match=f"invalid {kw}") as ei2:
+            runner.validate(1, {"not": {kw: []}})
+        assert not isinstance(ei2.value, runner.SchemaMismatch)
+
+    # 4. $ref array tokens with leading zeros are schema errors; valid indices & dict keys work.
+    ref_schema = {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+    runner.validate(1, {"$ref": "#/anyOf/0", **ref_schema})
+    runner.validate("hi", {"$ref": "#/anyOf/1", **ref_schema})
+    runner.validate(1, {"$defs": {"00": {"type": "integer"}}, "$ref": "#/$defs/00"})
+    for bad_ref in ("#/anyOf/00", "#/anyOf/01"):
+        with pytest.raises(ValueError, match=r"invalid \$ref") as ei:
+            runner.validate(1, {"$ref": bad_ref, **ref_schema})
+        assert not isinstance(ei.value, runner.SchemaMismatch)
+        with pytest.raises(ValueError, match=r"invalid \$ref") as ei2:
+            runner.validate(1, {"not": {"$ref": bad_ref}, **ref_schema})
+        assert not isinstance(ei2.value, runner.SchemaMismatch)
+
+    # 5. multipleOf exact via Fraction of decimal values
+    for val, mult in [(0.3, 0.1), (0.15, 0.05), (0.0, 0.1), (-0.3, 0.1), (1.0, 1),
+                      (10**20, 2), (1e20, 10), (1e308, 1e-308)]:
+        runner.validate(val, {"type": "number", "multipleOf": mult})
+    for val, mult in [(0.30000000005, 0.1), (10**20 + 1, 2), (1.5, 1), (0.1 + 0.1 + 0.1000000001, 0.1)]:
+        with pytest.raises(runner.SchemaMismatch, match="multipleOf"):
+            runner.validate(val, {"type": "number", "multipleOf": mult})
+
+
+def test_local_models_probe_timeout_is_failed_unless_deadline_passed(
+    tmp_path, repo, environment, monkeypatch, capsys
+):
+    # Audit-9 D: /models probe timing out before OMP starts is state 'failed' with error
+    # "Local model endpoint did not answer", not 'timeout', unless the run deadline has passed.
+    def stall_handler(conn, stop_ev):
+        try:
+            conn.settimeout(2.0)
+            with contextlib.suppress(OSError):
+                conn.recv(4096)
+            stop_ev.wait(10.0)
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    port, close_srv = _start_tcp_server(stall_handler)
+    try:
+        env, brief = environment
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        home = tmp_path / "home"
+        _write_local_profile(home, f"http://127.0.0.1:{port}/v1")
+        monkeypatch.setenv("HOME", str(home))
+        caller = tmp_path / "caller"
+        caller.mkdir()
+
+        # Case 1: probe hits its own cap while run deadline is far away -> failed (not timeout).
+        monkeypatch.setattr(runner, "LOCAL_MODELS_PROBE_TIMEOUT", 0.25)
+        token = runner._LOCAL_DEADLINE.set(time.monotonic() + 30.0)
+        try:
+            with pytest.raises(RuntimeError, match="^Local model endpoint did not answer$") as ei:
+                runner.local_configuration()
+            assert not isinstance(ei.value, TimeoutError)
+        finally:
+            runner._LOCAL_DEADLINE.reset(token)
+
+        for lane, argv_extra in [
+            ("ask", ["ask", "--model", "local", "--repo", str(caller)]),
+            ("local", ["local", "--repo", str(repo)]),
+        ]:
+            runs_dir = tmp_path / f"runs-models-fail-{lane}"
+            monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+            capsys.readouterr()
+            code = runner.main([*argv_extra, "--brief", str(brief), "--timeout", "30", "--json"])
+            assert code == 1
+            out = json.loads(capsys.readouterr().out)
+            run_dir = next(runs_dir.glob("*/meta.json")).parent
+            meta = json.loads((run_dir / "meta.json").read_text())
+            assert meta["state"] == "failed" and out["meta"]["state"] == "failed", meta
+            assert meta["error"] == "Local model endpoint did not answer"
+            assert out["result"] is None and not (run_dir / "result.json").exists()
+
+        # Case 2: run deadline itself passes during the /models probe -> unverified (late).
+        monkeypatch.setattr(runner, "LOCAL_MODELS_PROBE_TIMEOUT", 2.0)
+        runs_late = tmp_path / "runs-models-late"
+        monkeypatch.setenv("AGENT_RUN_HOME", str(runs_late))
+        capsys.readouterr()
+        code = runner.main(["ask", "--model", "local", "--repo", str(caller),
+                            "--brief", str(brief), "--timeout", "0.25", "--json"])
+        assert code == 1
+        out = json.loads(capsys.readouterr().out)
+        run_dir = next(runs_late.glob("*/meta.json")).parent
+        meta = json.loads((run_dir / "meta.json").read_text())
+        assert meta["state"] == "unverified" and out["meta"]["state"] == "unverified", meta
+        assert meta["error"] == "run deadline exceeded; consistency not checked"
+        assert out["result"] is None and not (run_dir / "result.json").exists()
+    finally:
+        close_srv()
+

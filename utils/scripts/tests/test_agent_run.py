@@ -12587,6 +12587,14 @@ def test_verify_local_rejects_python_block_with_fake_json_fence_comment_as_unver
             '\u2028{"score": 1}',
             id="whole_leading_line_separator",
         ),
+        pytest.param(
+            '    ```json\n{"score": 1}\n```',
+            id="fenced_opener_indented_spaces",
+        ),
+        pytest.param(
+            '\t```json\n{"score": 1}\n```',
+            id="fenced_opener_indented_tab",
+        ),
     ],
 )
 def test_extract_local_answer_errors(text):
@@ -12651,6 +12659,16 @@ def test_extract_local_answer_errors(text):
             '```json\r\n{"score": 6}\r\n```\r\n',
             {"score": 6},
             id="fenced_opener_crlf",
+        ),
+        pytest.param(
+            '\n\n```json\n{"score": 6}\n```',
+            {"score": 6},
+            id="fenced_leading_blank_lines",
+        ),
+        pytest.param(
+            ' \n\t\n```json\n{"score": 6}\n```',
+            {"score": 6},
+            id="fenced_leading_whitespace_blank_lines",
         ),
     ],
 )
@@ -12863,6 +12881,250 @@ def test_verify_local_missing_result_file_with_null_schema_is_unverified(
     assert "Local result file missing" in out
     assert "result:" not in out
     assert "secret-answer" not in out
+
+
+def test_verify_local_indented_fence_errors_and_leading_blank_lines_extract(tmp_path):
+    # Audit-18 item 1: verify_local preserves leading indentation so indented first-line
+    # fences fail closed, while unindented fences after leading blank lines extract cleanly.
+    answer = {"paths": [], "checks_run": [], "summary": "ok", "blockers": []}
+    model = "test-local"
+
+    def run_verify(case_name, reply_text):
+        run = tmp_path / case_name
+        (run / "child/sessions").mkdir(parents=True)
+        msg = {
+            "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+            "content": [{"type": "text", "text": reply_text}],
+        }
+        records = [
+            {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+            {"type": "thinking_level_change", "thinkingLevel": "medium"},
+            {"type": "message", "message": dict(msg)},
+        ]
+        write_records(run / "child/sessions/time_session.jsonl", records)
+        write_records(run / "events.jsonl", [
+            {"type": "session", "id": "session"},
+            {"type": "message_end", "message": msg},
+        ])
+        meta = {
+            "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
+            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
+            "child": {"transcript_path": None},
+        }
+        return run, runner.verify_local(run, meta)
+
+    bad_run, bad_verif = run_verify("indented", f"    ```json\n{json.dumps(answer)}\n```")
+    assert any("Local answer could not be extracted:" in issue for issue in bad_verif["issues"]), bad_verif
+    assert not (bad_run / "result.json").exists()
+
+    ok_run, ok_verif = run_verify("leading_blank", f"\n\n```json\n{json.dumps(answer)}\n```")
+    assert ok_verif["issues"] == [], ok_verif
+    assert json.loads((ok_run / "result.json").read_text()) == answer
+
+
+def test_claude_ask_missing_result_file_with_null_schema_is_unverified(
+    tmp_path, environment, monkeypatch, capsys
+):
+    # Audit-18 item 2: non-Local finalizer must record "result file missing" and yield
+    # unverified when result.json lookup raises FileNotFoundError, never validating None.
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    schema_path = tmp_path / "null-schema.json"
+    schema_path.write_text('{"type": "null"}\n')
+    claude_dir = tmp_path / "claude"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    model = "claude-opus-5-5"
+    transcript = claude_dir / "projects/test/session-null.jsonl"
+    write_records(transcript, [
+        {"type": "api-request", "params": {"model": model, "output_config": {"effort": "high"}}},
+        {"type": "attachment", "attachment": {"type": "prompt_snapshot", "tools": [{"name": "Read"}]}},
+        {"type": "assistant", "message": {"model": model, "content": [
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "brief.md"}}]}},
+    ])
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(json.dumps({
+            "is_error": False, "session_id": "session-null", "modelUsage": {model: {}},
+            "structured_output": {"leaked": "secret-answer"},
+        }))
+        (run_path / "stderr.log").write_text("")
+        return 0, None
+
+    orig_stat = runner.DirPath.stat
+    orig_open_fd = runner.DirPath.open_fd
+
+    def _missing_stat(self):
+        if self.parts == ("result.json",):
+            raise FileNotFoundError(str(self))
+        return orig_stat(self)
+
+    def _missing_open_fd(self, flags, mode=0o600):
+        if self.parts == ("result.json",):
+            raise FileNotFoundError(str(self))
+        return orig_open_fd(self, flags, mode)
+
+    validate_calls = []
+    orig_validate = runner.validate
+
+    def _spy_validate(*args, **kwargs):
+        validate_calls.append(args[0])
+        return orig_validate(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    monkeypatch.setattr(runner.DirPath, "stat", _missing_stat)
+    monkeypatch.setattr(runner.DirPath, "open_fd", _missing_open_fd)
+    monkeypatch.setattr(runner, "validate", _spy_validate)
+
+    runs_dir = tmp_path / "runs-claude-missing-result"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    code = runner.main([
+        "ask", "--model", "opus", "--repo", str(caller), "--brief", str(brief),
+        "--schema", str(schema_path), "--ignore-quota",
+    ])
+    assert code == 1
+    assert validate_calls == [], f"validate must not run on placeholder None: {validate_calls}"
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["state"] == "unverified", meta
+    assert "result file missing" in meta["verification"]["issues"], meta
+    out = capsys.readouterr().out
+    assert "unverified" in out
+    assert "result file missing" in out
+    assert "result:" not in out
+    assert "secret-answer" not in out
+
+    # show --json must also expose no answer for the unverified run.
+    assert runner.main(["show", meta["run"], "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["meta"]["state"] == "unverified"
+    assert shown["result"] is None
+
+
+@pytest.mark.parametrize("stream_name", ["stdout", "stderr"])
+def test_run_bounded_command_stream_eio_raises(monkeypatch, stream_name):
+    # Audit-18 item 3: an OSError (e.g. EIO) while reading stdout or stderr of a successful child
+    # must propagate as an error, never be treated as normal EOF.
+    import errno as _errno
+
+    real_popen = runner.subprocess.Popen
+    real_read = runner.os.read
+    target_fds = set()
+
+    def _popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        stream = getattr(proc, stream_name)
+        if stream is not None:
+            target_fds.add(stream.fileno())
+        return proc
+
+    def _eio_read(fd, n):
+        if fd in target_fds:
+            target_fds.discard(fd)
+            raise OSError(_errno.EIO, os.strerror(_errno.EIO))
+        return real_read(fd, n)
+
+    monkeypatch.setattr(runner.subprocess, "Popen", _popen)
+    monkeypatch.setattr(runner.os, "read", _eio_read)
+
+    script = (
+        "import sys; sys.stdout.write('hello\\n')"
+        if stream_name == "stdout"
+        else "import sys; sys.stderr.write('err\\n')"
+    )
+    with pytest.raises(OSError) as exc_info:
+        runner._run_bounded_command(
+            [sys.executable, "-c", script],
+            deadline=time.monotonic() + 10, label="git",
+        )
+    assert exc_info.value.errno == _errno.EIO
+
+
+def test_local_worker_patch_capture_bounded_stdout_eio_is_unverified(
+    tmp_path, repo, environment, monkeypatch, mocked_bwrap_probe, capsys
+):
+    # Audit-18 item 3: when _run_bounded_command hits EIO on stdout during Local worker patch
+    # capture, the run records patch capture failure and yields unverified (never an ok receipt).
+    import errno as _errno
+
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    model = "test-local"
+    monkeypatch.setattr(runner, "local_configuration", lambda: (model, None))
+
+    answer = {"paths": ["keep.txt"], "checks_run": [], "summary": "secret-ok-answer", "blockers": []}
+    msg = {
+        "role": "assistant", "provider": "vllm", "model": model, "stopReason": "stop",
+        "content": [{"type": "text", "text": json.dumps(answer)}],
+    }
+    records = [
+        {"type": "model_change", "model": "vllm/" + model, "resolvedModelIsFallback": False},
+        {"type": "thinking_level_change", "thinkingLevel": "medium"},
+        {"type": "message", "message": msg},
+    ]
+    transcript_bytes = ("\n".join(json.dumps(r) for r in records) + "\n").encode()
+    events_text = "\n".join([
+        json.dumps({"type": "session", "id": "s-eio"}),
+        json.dumps({"type": "message_end", "message": msg}),
+    ]) + "\n"
+
+    inject_eio = [False]
+    target_fds = set()
+    real_popen = runner.subprocess.Popen
+    real_read = runner.os.read
+
+    def _popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if inject_eio[0] and proc.stdout is not None:
+            target_fds.add(proc.stdout.fileno())
+        return proc
+
+    def _eio_read(fd, n):
+        if fd in target_fds:
+            target_fds.discard(fd)
+            raise OSError(_errno.EIO, os.strerror(_errno.EIO))
+        return real_read(fd, n)
+
+    def _exec(command, cwd, run, meta, deadline, interrupted, **kwargs):
+        meta["sandbox_argv"] = list(command)
+        (Path(str(cwd)) / "keep.txt").write_text("worker edit\n")
+        run_path = Path(str(run))
+        (run_path / "events.jsonl").write_text(events_text)
+        (run_path / "stderr.log").write_text("")
+        sessions = run_path / "child/sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        (sessions / "2026_s-eio.jsonl").write_bytes(transcript_bytes)
+        inject_eio[0] = True
+        return 0, None
+
+    monkeypatch.setattr(runner, "execute", _exec)
+    monkeypatch.setattr(runner.subprocess, "Popen", _popen)
+    monkeypatch.setattr(runner.os, "read", _eio_read)
+
+    runs_dir = tmp_path / "runs-local-patch-eio"
+    monkeypatch.setenv("AGENT_RUN_HOME", str(runs_dir))
+    code = runner.main([
+        "local", "--repo", str(repo), "--brief", str(brief), "--timeout", "10", "--json",
+    ])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    run_dir = next(runs_dir.glob("*/meta.json")).parent
+    meta = json.loads((run_dir / "meta.json").read_text())
+    assert meta["state"] == "unverified", meta
+    assert out["meta"]["state"] == "unverified", out
+    assert out["result"] is None
+    assert not meta.get("patch_captured"), meta
+    assert os.strerror(_errno.EIO) in (meta.get("patch_error") or ""), meta
+    assert any("patch capture failed:" in issue for issue in meta["verification"]["issues"]), meta
+    assert not (run_dir / "result.json").exists()
+
 
 
 

@@ -2019,7 +2019,8 @@ def _run_bounded_command(command, *, env=None, cwd=None, pass_fds=(), deadline=N
     """Run a host subprocess bounded by remaining deadline, cancellation, and captured output size.
 
     Kills the subprocess's process group on expiry, cancellation, or output overflow.
-    Raises TimeoutError on deadline expiry, RuntimeError on cancellation, ValueError on stdout overflow.
+    Raises TimeoutError on deadline expiry, RuntimeError on cancellation, ValueError on stdout overflow,
+    or OSError on stream read failure.
     """
     if cancelled is not None and cancelled():
         raise RuntimeError(f"{label} cancelled")
@@ -2053,8 +2054,6 @@ def _run_bounded_command(command, *, env=None, cwd=None, pass_fds=(), deadline=N
                 chunk = os.read(fd, 65536)
             except BlockingIOError:
                 return True
-            except OSError:
-                return False
             if not chunk:
                 return False
             if kind == "stdout":
@@ -2108,18 +2107,17 @@ def _run_bounded_command(command, *, env=None, cwd=None, pass_fds=(), deadline=N
         for stream, kind in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
             if stream is not None:
                 if not use_selector:
-                    with contextlib.suppress(OSError):
-                        limit = (max_stdout + 1) if (kind == "stdout" and max_stdout is not None) else -1
-                        data = stream.read(limit)
-                        if isinstance(data, str):
-                            data = data.encode(errors="replace")
-                        if data:
-                            if kind == "stdout":
-                                stdout_buf.extend(data)
-                                if max_stdout is not None and len(stdout_buf) > max_stdout:
-                                    raise ValueError(f"{label} output exceeded {max_stdout} bytes")
-                            else:
-                                stderr_buf.extend(data[-max_stderr:] if max_stderr is not None else data)
+                    limit = (max_stdout + 1) if (kind == "stdout" and max_stdout is not None) else -1
+                    data = stream.read(limit)
+                    if isinstance(data, str):
+                        data = data.encode(errors="replace")
+                    if data:
+                        if kind == "stdout":
+                            stdout_buf.extend(data)
+                            if max_stdout is not None and len(stdout_buf) > max_stdout:
+                                raise ValueError(f"{label} output exceeded {max_stdout} bytes")
+                        else:
+                            stderr_buf.extend(data[-max_stderr:] if max_stderr is not None else data)
                 with contextlib.suppress(OSError):
                     stream.close()
     except BaseException:
@@ -3575,7 +3573,7 @@ def verify_local(run, meta, *, deadline=None, cancelled=None):
         text = "\n".join(
             p.get("text", "") for p in content
             if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text", ""), str)
-        ).strip(JSON_WHITESPACE)
+        ).rstrip(JSON_WHITESPACE)
         if len(text.encode()) > 4 * LOCAL_RESULT_BYTES:
             raise ValueError("Local reply size limit exceeded")
         # The answer is worker-written: extraction bounds its size, syntax, and nesting.
@@ -3644,14 +3642,15 @@ JSON_WHITESPACE = " \t\n\r"
 
 def extract_local_answer(reply):
     """Extract and decode the JSON value ending a Local reply without regex backtracking."""
-    s = reply.strip(JSON_WHITESPACE)
-    if not s:
+    s = reply.rstrip(JSON_WHITESPACE)
+    whole = s.lstrip(JSON_WHITESPACE)
+    if not whole:
         raise ValueError("Local answer could not be extracted: empty reply")
 
     # 1. Whole reply is a single JSON value within the size and depth limits.
-    if len(s) <= LOCAL_RESULT_BYTES and len(s.encode()) <= LOCAL_RESULT_BYTES:
+    if len(whole) <= LOCAL_RESULT_BYTES and len(whole.encode()) <= LOCAL_RESULT_BYTES:
         try:
-            value = strict_json.decode(s)
+            value = strict_json.decode(whole)
         except (ValueError, RecursionError):
             pass
         else:
@@ -4942,9 +4941,14 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                 else:
                     if raw_result is not None:
                         atomic_json(run / "result.json", strict_json.decode(raw_result.decode()))
-                    if (run / "result.json").is_file():
-                        result = strict_json.decode(read_bytes(run / "result.json").decode())
-                    validate(result, schema)
+                    try:
+                        raw = read_bytes(run / "result.json")
+                    except OSError:
+                        meta["verification"]["issues"].append("result file missing")
+                        meta["error"] = meta.get("error") or "result file missing"
+                    else:
+                        result = strict_json.decode(raw.decode())
+                        validate(result, schema)
             if terminal is None:
                 if meta["verification"]["issues"]:
                     terminal = "unverified"

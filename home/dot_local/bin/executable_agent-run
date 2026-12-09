@@ -3055,6 +3055,28 @@ def _verify_harness_transcript_file(harness, session_id, transcript_path):
         return False
 
 
+def _transcript_verification_passes(harness, verification, child, *, state=None):
+    """Shared predicate for run-owned transcript verification (used by verify_* and legacy GC)."""
+    if state is not None and state not in {"ok", "blockers"}:
+        return False
+    if harness not in {"codex", "claude", "agy"}:
+        return False
+    if not isinstance(verification, dict) or not isinstance(child, dict):
+        return False
+    issues = verification.get("issues")
+    if not isinstance(issues, list) or issues:
+        return False
+    if not (verification.get("model_ok") is True
+            and verification.get("effort_ok") is True
+            and verification.get("sandbox_ok") is True):
+        return False
+    if harness in {"claude", "agy"} and verification.get("tools_ok") is not True:
+        return False
+    if verification.get("spawned_subagents") or verification.get("mcp_calls"):
+        return False
+    return _verify_harness_transcript_file(harness, child.get("session_id"), child.get("transcript_path"))
+
+
 def verify_codex(run, meta):
     meta["child"]["transcript_verified"] = False
     issues = []
@@ -3086,13 +3108,7 @@ def verify_codex(run, meta):
         [p for p in (meta.get("worktree"), str(run / "child/tmp")) if p])
     meta["sandbox_policies"] = verification.pop("sandbox_policies", [])
     verification["issues"].extend(issues)
-    if (not verification["issues"]
-            and verification.get("model_ok") is True
-            and verification.get("effort_ok") is True
-            and verification.get("sandbox_ok") is True
-            and _verify_harness_transcript_file("codex", meta["child"].get("session_id"),
-                                                meta["child"].get("transcript_path"))):
-        meta["child"]["transcript_verified"] = True
+    meta["child"]["transcript_verified"] = _transcript_verification_passes("codex", verification, meta["child"])
     return verification
 
 
@@ -3199,14 +3215,7 @@ def verify_claude(run, meta, cwd):
     for field in ("model_ok", "effort_ok", "sandbox_ok"):
         if verification[field] is not True:
             verification["issues"].append(f"Claude {field}: missing or mismatched transcript attestation")
-    if (not verification["issues"]
-            and verification.get("model_ok") is True
-            and verification.get("effort_ok") is True
-            and verification.get("sandbox_ok") is True
-            and verification.get("tools_ok") is True
-            and _verify_harness_transcript_file("claude", meta["child"].get("session_id"),
-                                                meta["child"].get("transcript_path"))):
-        meta["child"]["transcript_verified"] = True
+    meta["child"]["transcript_verified"] = _transcript_verification_passes("claude", verification, meta["child"])
     return verification
 
 
@@ -3507,14 +3516,7 @@ def verify_agy(run, meta):
         issues.append("worker spawned subagents")
     if verification["mcp_calls"]:
         issues.append("worker called MCP tools")
-    if (not verification["issues"]
-            and verification.get("model_ok") is True
-            and verification.get("effort_ok") is True
-            and verification.get("sandbox_ok") is True
-            and verification.get("tools_ok") is True
-            and _verify_harness_transcript_file("agy", meta["child"].get("session_id"),
-                                                meta["child"].get("transcript_path"))):
-        meta["child"]["transcript_verified"] = True
+    meta["child"]["transcript_verified"] = _transcript_verification_passes("agy", verification, meta["child"])
     return verification
 
 
@@ -5652,6 +5654,28 @@ def _has_unconfirmed_stop(meta):
     return bool(meta.get("cancel_note") or meta.get("child_unstopped"))
 
 
+PROC_ROOT = "/proc"
+
+
+def _current_boot_id():
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        boot = (Path(PROC_ROOT) / "sys/kernel/random/boot_id").read_text().strip()
+        return boot or None
+    except OSError:
+        return None
+
+
+def _child_start_boot_id(child_start):
+    if not isinstance(child_start, str):
+        return None
+    boot_id, sep, ticks = child_start.partition(":")
+    if not sep or not boot_id or not (ticks.isascii() and ticks.isdigit()):
+        return None
+    return boot_id
+
+
 def _run_has_live_child(meta):
     child_start = meta.get("child_start")
     if _pid_alive(meta.get("pid"), child_start):
@@ -5664,6 +5688,12 @@ def _run_has_live_child(meta):
                 return True
             if cur is not None:
                 return False
+            if sys.platform.startswith("linux"):
+                recorded_boot = _child_start_boot_id(child_start)
+                if recorded_boot is not None:
+                    current_boot = _current_boot_id()
+                    if current_boot is not None and recorded_boot != current_boot:
+                        return False
         try:
             os.killpg(pgid, 0)
             return True
@@ -5681,9 +5711,6 @@ def _run_has_live_pid(meta):
         _pid_alive(meta.get("runner_pid"), meta.get("runner_start"))
         or _run_has_live_child(meta)
     )
-
-
-PROC_ROOT = "/proc"
 
 
 def _normalize_proc_targets(paths):
@@ -6001,18 +6028,24 @@ def _has_scratch_candidates(run, meta):
 
 def _transcript_pruning_eligible(meta, *, now_ts, older_than=None):
     """True when a finished run has a verified harness transcript older than 7d not yet pruned."""
-    if meta.get("state") not in {"ok", "blockers"}:
+    state = meta.get("state")
+    if state not in {"ok", "blockers"}:
         return False
     if meta.get("transcripts_pruned_at"):
         return False
     child = meta.get("child")
-    if not isinstance(child, dict) or child.get("transcript_verified") is not True:
+    if not isinstance(child, dict):
         return False
-    if child.get("harness") not in {"codex", "claude", "agy"}:
+    harness = child.get("harness")
+    if harness not in {"codex", "claude", "agy"}:
         return False
     ended_ts = _parse_iso_timestamp(meta.get("ended_at"))
     min_days = max(float(older_than) if older_than is not None else 0.0, float(TRANSCRIPT_RETENTION_DAYS))
-    return ended_ts is not None and ended_ts < now_ts - min_days * 86400
+    if ended_ts is None or ended_ts >= now_ts - min_days * 86400:
+        return False
+    if "transcript_verified" in child:
+        return child.get("transcript_verified") is True
+    return _transcript_verification_passes(harness, meta.get("verification"), child, state=state)
 
 
 def _gc_run_transcripts(meta, *, dry_run=False, proc_root=None):

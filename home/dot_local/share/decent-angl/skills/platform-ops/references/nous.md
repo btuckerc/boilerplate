@@ -208,8 +208,10 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     (for verified finished runs ended >7 d ago) that run's own child harness
     artifacts (Codex rollout, Claude `<uuid>.jsonl` + `<uuid>/`, Antigravity
     `conversations/<uuid>.db*` + `brain/<uuid>`), recording
-    `transcripts_pruned_at` in `meta.json` and skipping pre-upgrade runs lacking
-    the verified field. Every `gc` mode checks liveness (any run's recorded child
+    `transcripts_pruned_at` in `meta.json` (legacy receipts lacking
+    `child.transcript_verified` are evaluated with the same verification
+    predicate from their stored receipt fields and skipped unless they pass).
+    Every `gc` mode checks liveness (any run's recorded child
     pid/pgid) and `/proc` references (`cwd`/`root`/`exe`/`fd`/`maps`; unavailable
     `/proc` reports unknown and skips/refuses) before settling or rewriting any
     receipt. `accept` checks `runner.lock` and all `gc` preconditions up front
@@ -233,8 +235,8 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
 - **Never auto-removed (and remaining manual items)**: interactive harness
   sessions (`~/.omp`, `~/.codex/sessions`, `~/.claude/projects`,
   `~/.gemini/antigravity-cli`, `cleanupPeriodDays` 3650 stays) and top-level
-  harness files (tokens, settings, non-conversation DBs, history); pre-upgrade
-  `agent-run` transcript backlog without `transcript_verified`; `agent-run`
+  harness files (tokens, settings, non-conversation DBs, history); unverified or
+  failed `agent-run` transcripts; `agent-run`
   receipts (`meta.json`, `result.json`, `result.patch`, `brief.md`, `packet.md`,
   `prompt.md`, `schema.json`, `events.jsonl`); agent worktrees (`agent-run gc ID`
   / `agent-run gc --older-than DAYS` stays a manual director action); credentials

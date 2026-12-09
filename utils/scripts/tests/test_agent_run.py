@@ -14758,7 +14758,7 @@ def test_gc_scratch_only_prunes_verified_run_owned_transcripts_after_7d(environm
                         "transcript_path": str(codex_young.resolve()), "transcript_verified": True}
     (r_young / "meta.json").write_text(json.dumps(m_young))
 
-    # --- 5. Pre-upgrade backlog run (>7d, state=ok, lacks transcript_verified field) -> skipped ---
+    # --- 5. Unverified legacy run (>7d, state=ok, lacks transcript_verified and fails verification fields) -> skipped ---
     cid_backlog = "55555555-5555-4555-8555-555555555555"
     codex_backlog = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T05-00-00-{cid_backlog}.jsonl"
     codex_backlog.write_bytes(b"b" * 8192)
@@ -15137,3 +15137,324 @@ def test_accept_checks_gc_preconditions_before_staging(repo, environment, tmp_pa
     finally:
         holder.terminate()
         holder.wait(timeout=10)
+
+
+def test_gc_scratch_only_legacy_verified_receipts_pruned_and_invalid_skipped(environment, tmp_path, monkeypatch):
+    env, _ = environment
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    runs_root = Path(env["AGENT_RUN_HOME"])
+    runs_root.mkdir(parents=True)
+    codex_home = Path(env["CODEX_HOME"])
+    claude_home = Path(env["CLAUDE_CONFIG_DIR"])
+    agy_dir = Path(env["AGENT_RUN_AGY_HOME"])
+
+    def verified_block(*, with_tools=False):
+        v = runner.blank_verification()
+        v.update(model_ok=True, effort_ok=True, sandbox_ok=True)
+        if with_tools:
+            v["tools_ok"] = True
+        return v
+
+    # --- 1. Legacy verified Codex receipt (>7d, state=ok, no transcript_verified key) -> pruned ---
+    cid_codex = "a1111111-1111-4111-8111-111111111111"
+    codex_rollout = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T01-00-00-{cid_codex}.jsonl"
+    codex_rollout.parent.mkdir(parents=True, exist_ok=True)
+    codex_rollout.write_bytes(b"c" * 8192)
+    r_codex, m_codex = _make_synthetic_run(runs_root, "20261101T010000-sol-leg-ok", lane="sol", state="ok", ended_days_ago=10)
+    m_codex["verification"] = verified_block()
+    m_codex["child"] = {"harness": "codex", "session_id": cid_codex, "transcript_path": str(codex_rollout.resolve())}
+    (r_codex / "meta.json").write_text(json.dumps(m_codex))
+
+    # --- 2. Legacy verified Claude receipt (>7d, state=blockers, no transcript_verified key) -> pruned ---
+    cid_claude = "a2222222-2222-4222-8222-222222222222"
+    claude_proj = claude_home / "projects/-srv-repo"
+    claude_proj.mkdir(parents=True, exist_ok=True)
+    claude_jsonl = claude_proj / f"{cid_claude}.jsonl"
+    claude_jsonl.write_bytes(b"l" * 8192)
+    claude_sib = claude_proj / cid_claude
+    claude_sib.mkdir()
+    (claude_sib / "tool.txt").write_bytes(b"s" * 4096)
+    r_claude, m_claude = _make_synthetic_run(runs_root, "20261101T020000-ask-leg-blk", lane="ask", state="blockers", ended_days_ago=10)
+    m_claude["verification"] = verified_block(with_tools=True)
+    m_claude["child"] = {"harness": "claude", "session_id": cid_claude, "transcript_path": str(claude_jsonl.resolve())}
+    (r_claude / "meta.json").write_text(json.dumps(m_claude))
+
+    # --- 3. Legacy verified Agy receipt (>7d, state=ok, no transcript_verified key) -> pruned ---
+    cid_agy = "a3333333-3333-4333-8333-333333333333"
+    agy_brain = agy_dir / "brain" / cid_agy
+    agy_log = agy_brain / ".system_generated/logs/transcript.jsonl"
+    agy_log.parent.mkdir(parents=True, exist_ok=True)
+    agy_log.write_bytes(b"a" * 8192)
+    agy_db = agy_dir / "conversations" / f"{cid_agy}.db"
+    agy_wal = agy_dir / "conversations" / f"{cid_agy}.db-wal"
+    agy_db.parent.mkdir(parents=True, exist_ok=True)
+    agy_db.write_bytes(b"d" * 4096)
+    agy_wal.write_bytes(b"w" * 4096)
+    r_agy, m_agy = _make_synthetic_run(runs_root, "20261101T030000-neon-leg-ok", lane="neon", state="ok", ended_days_ago=10)
+    m_agy["verification"] = verified_block(with_tools=True)
+    m_agy["child"] = {"harness": "agy", "session_id": cid_agy, "transcript_path": str(agy_log.resolve())}
+    (r_agy / "meta.json").write_text(json.dumps(m_agy))
+
+    # --- Skipped legacy runs ---
+    skipped_runs = []
+    kept_files = []
+
+    # 4. Legacy verified <7d old -> skipped
+    cid_young = "b1111111-1111-4111-8111-111111111111"
+    f_young = codex_home / "sessions/2026/12/05" / f"rollout-2026-12-05T00-00-00-{cid_young}.jsonl"
+    f_young.parent.mkdir(parents=True, exist_ok=True)
+    f_young.write_bytes(b"y" * 4096)
+    r_young, m_young = _make_synthetic_run(runs_root, "20261205T000000-sol-leg-young", lane="sol", state="ok", ended_days_ago=5)
+    m_young["verification"] = verified_block()
+    m_young["child"] = {"harness": "codex", "session_id": cid_young, "transcript_path": str(f_young.resolve())}
+    (r_young / "meta.json").write_text(json.dumps(m_young))
+    skipped_runs.append(r_young)
+    kept_files.append(f_young)
+
+    # 5. Legacy with non-empty verification.issues -> skipped
+    cid_issues = "b2222222-2222-4222-8222-222222222222"
+    f_issues = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T02-00-00-{cid_issues}.jsonl"
+    f_issues.write_bytes(b"i" * 4096)
+    r_issues, m_issues = _make_synthetic_run(runs_root, "20261101T040000-sol-leg-issues", lane="sol", state="ok", ended_days_ago=10)
+    m_issues["verification"] = verified_block()
+    m_issues["verification"]["issues"] = ["model mismatch"]
+    m_issues["child"] = {"harness": "codex", "session_id": cid_issues, "transcript_path": str(f_issues.resolve())}
+    (r_issues / "meta.json").write_text(json.dumps(m_issues))
+    skipped_runs.append(r_issues)
+    kept_files.append(f_issues)
+
+    # 6. Legacy with unverified state -> skipped
+    cid_unv = "b3333333-3333-4333-8333-333333333333"
+    f_unv = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T03-00-00-{cid_unv}.jsonl"
+    f_unv.write_bytes(b"u" * 4096)
+    r_unv, m_unv = _make_synthetic_run(runs_root, "20261101T050000-sol-leg-unv", lane="sol", state="unverified", ended_days_ago=10)
+    m_unv["verification"] = verified_block()
+    m_unv["child"] = {"harness": "codex", "session_id": cid_unv, "transcript_path": str(f_unv.resolve())}
+    (r_unv / "meta.json").write_text(json.dumps(m_unv))
+    skipped_runs.append(r_unv)
+    kept_files.append(f_unv)
+
+    # 7. Legacy with missing session_id -> skipped
+    f_nosess = codex_home / "sessions/2026/11/01" / "rollout-2026-11-01T04-00-00-b4444444-4444-4444-8444-444444444444.jsonl"
+    f_nosess.write_bytes(b"n" * 4096)
+    r_nosess, m_nosess = _make_synthetic_run(runs_root, "20261101T060000-sol-leg-nosess", lane="sol", state="ok", ended_days_ago=10)
+    m_nosess["verification"] = verified_block()
+    m_nosess["child"] = {"harness": "codex", "session_id": None, "transcript_path": str(f_nosess.resolve())}
+    (r_nosess / "meta.json").write_text(json.dumps(m_nosess))
+    skipped_runs.append(r_nosess)
+    kept_files.append(f_nosess)
+
+    # 8. Legacy with missing/false verification flag (sandbox_ok=False) and Claude missing tools_ok -> skipped
+    cid_sbox = "b5555555-5555-4555-8555-555555555555"
+    f_sbox = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T05-00-00-{cid_sbox}.jsonl"
+    f_sbox.write_bytes(b"x" * 4096)
+    r_sbox, m_sbox = _make_synthetic_run(runs_root, "20261101T070000-sol-leg-nosbox", lane="sol", state="ok", ended_days_ago=10)
+    m_sbox["verification"] = verified_block()
+    m_sbox["verification"]["sandbox_ok"] = False
+    m_sbox["child"] = {"harness": "codex", "session_id": cid_sbox, "transcript_path": str(f_sbox.resolve())}
+    (r_sbox / "meta.json").write_text(json.dumps(m_sbox))
+    skipped_runs.append(r_sbox)
+    kept_files.append(f_sbox)
+
+    cid_notools = "b6666666-6666-4666-8666-666666666666"
+    f_notools = claude_proj / f"{cid_notools}.jsonl"
+    f_notools.write_bytes(b"t" * 4096)
+    r_notools, m_notools = _make_synthetic_run(runs_root, "20261101T070001-ask-leg-notools", lane="ask", state="ok", ended_days_ago=10)
+    m_notools["verification"] = verified_block(with_tools=False)
+    m_notools["child"] = {"harness": "claude", "session_id": cid_notools, "transcript_path": str(f_notools.resolve())}
+    (r_notools / "meta.json").write_text(json.dumps(m_notools))
+    skipped_runs.append(r_notools)
+    kept_files.append(f_notools)
+
+    # 9. Legacy with mismatched path layout (wrong depth under codex sessions + outside harness dir) -> skipped
+    cid_badlayout = "b7777777-7777-4777-8777-777777777777"
+    f_badlayout = codex_home / "sessions/2026/11" / f"rollout-2026-11-01T07-00-00-{cid_badlayout}.jsonl"
+    f_badlayout.parent.mkdir(parents=True, exist_ok=True)
+    f_badlayout.write_bytes(b"m" * 4096)
+    r_badlayout, m_badlayout = _make_synthetic_run(runs_root, "20261101T080000-sol-leg-layout", lane="sol", state="ok", ended_days_ago=10)
+    m_badlayout["verification"] = verified_block()
+    m_badlayout["child"] = {"harness": "codex", "session_id": cid_badlayout, "transcript_path": str(f_badlayout.resolve())}
+    (r_badlayout / "meta.json").write_text(json.dumps(m_badlayout))
+    skipped_runs.append(r_badlayout)
+    kept_files.append(f_badlayout)
+
+    cid_outside = "b8888888-8888-4888-8888-888888888888"
+    f_outside = tmp_path / "elsewhere" / f"{cid_outside}.jsonl"
+    f_outside.parent.mkdir(parents=True, exist_ok=True)
+    f_outside.write_bytes(b"o" * 4096)
+    r_outside, m_outside = _make_synthetic_run(runs_root, "20261101T080001-ask-leg-outside", lane="ask", state="ok", ended_days_ago=10)
+    m_outside["verification"] = verified_block(with_tools=True)
+    m_outside["child"] = {"harness": "claude", "session_id": cid_outside, "transcript_path": str(f_outside.resolve())}
+    (r_outside / "meta.json").write_text(json.dumps(m_outside))
+    skipped_runs.append(r_outside)
+    kept_files.append(f_outside)
+
+    # 10. Explicit transcript_verified=False overrides stored fields -> skipped
+    cid_expfalse = "b9999999-9999-4999-8999-999999999999"
+    f_expfalse = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T09-00-00-{cid_expfalse}.jsonl"
+    f_expfalse.write_bytes(b"e" * 4096)
+    r_expfalse, m_expfalse = _make_synthetic_run(runs_root, "20261101T090000-sol-exp-false", lane="sol", state="ok", ended_days_ago=10)
+    m_expfalse["verification"] = verified_block()
+    m_expfalse["child"] = {
+        "harness": "codex", "session_id": cid_expfalse,
+        "transcript_path": str(f_expfalse.resolve()), "transcript_verified": False,
+    }
+    (r_expfalse / "meta.json").write_text(json.dumps(m_expfalse))
+    skipped_runs.append(r_expfalse)
+    kept_files.append(f_expfalse)
+
+    pruned_runs = [r_codex, r_claude, r_agy]
+    all_runs = pruned_runs + skipped_runs
+
+    # Dry-run writes nothing (no deletions, no meta rewrites, no accept.lock).
+    dry_mtimes = {r: (r / "meta.json").stat().st_mtime_ns for r in all_runs}
+    dry = invoke(environment, "gc", "--scratch-only", "--older-than", "1", "--dry-run")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert f"codex:{codex_rollout.name}" in dry.stdout
+    assert f"claude:{cid_claude}.jsonl" in dry.stdout and f"claude:{cid_claude}" in dry.stdout
+    assert f"agy:brain/{cid_agy}" in dry.stdout and f"agy:conversations/{cid_agy}.db" in dry.stdout
+    for r in skipped_runs:
+        assert r.name not in dry.stdout
+    for r, before in dry_mtimes.items():
+        assert (r / "meta.json").stat().st_mtime_ns == before
+        assert not (r / "accept.lock").exists()
+    assert codex_rollout.is_file() and claude_jsonl.is_file() and claude_sib.is_dir()
+    assert agy_brain.is_dir() and agy_db.is_file() and agy_wal.is_file()
+
+    # Real sweep prunes only the 3 verified >7d legacy receipts and leaves all skipped runs untouched.
+    real = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+    assert real.returncode == 0, real.stdout + real.stderr
+    assert "gc --scratch-only: 3 runs," in real.stdout
+    assert not codex_rollout.exists()
+    assert not claude_jsonl.exists() and not claude_sib.exists()
+    assert not agy_brain.exists() and not agy_db.exists() and not agy_wal.exists()
+    for r in pruned_runs:
+        data = json.loads((r / "meta.json").read_text())
+        assert data.get("transcripts_pruned_at")
+        assert "transcript_verified" not in data["child"]
+        assert (r / "events.jsonl").is_file()
+    for r in skipped_runs:
+        assert (r / "meta.json").stat().st_mtime_ns == dry_mtimes[r]
+        data = json.loads((r / "meta.json").read_text())
+        assert not data.get("transcripts_pruned_at")
+        if r is not r_expfalse:
+            assert "transcript_verified" not in data["child"]
+    for f in kept_files:
+        assert f.is_file(), f"should not be pruned: {f}"
+
+    # Second sweep is strictly idempotent: zero output, zero meta rewrites.
+    after_mtimes = {r: (r / "meta.json").stat().st_mtime_ns for r in all_runs}
+    again = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert again.stdout == "" and again.stderr == ""
+    for r, before in after_mtimes.items():
+        assert (r / "meta.json").stat().st_mtime_ns == before
+
+    # Legacy verified receipt with unavailable /proc is skipped without touching file or meta.
+    cid_noproc = "c1111111-1111-4111-8111-111111111111"
+    f_noproc = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T10-00-00-{cid_noproc}.jsonl"
+    f_noproc.write_bytes(b"p" * 4096)
+    r_noproc, m_noproc = _make_synthetic_run(runs_root, "20261101T100000-sol-leg-noproc", lane="sol", state="ok", ended_days_ago=10)
+    m_noproc["verification"] = verified_block()
+    m_noproc["child"] = {"harness": "codex", "session_id": cid_noproc, "transcript_path": str(f_noproc.resolve())}
+    (r_noproc / "meta.json").write_text(json.dumps(m_noproc))
+    noproc_mtime = (r_noproc / "meta.json").stat().st_mtime_ns
+    monkeypatch.setattr(runner, "PROC_ROOT", str(tmp_path / "missing-proc"))
+    with runner.pin_directory(r_noproc) as pinned:
+        removed, freed, errors = runner.gc_scratch_run(pinned, older_than=1, raise_on_active=False)
+    assert removed == [] and freed == 0 and errors == []
+    assert f_noproc.is_file()
+    assert (r_noproc / "meta.json").stat().st_mtime_ns == noproc_mtime
+    noproc_meta = json.loads((r_noproc / "meta.json").read_text())
+    assert "transcript_verified" not in noproc_meta["child"]
+    assert not noproc_meta.get("transcripts_pruned_at")
+
+
+def test_run_has_live_child_ignores_pre_reboot_pgid_fallback(repo, environment, tmp_path, monkeypatch):
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux boot_id check")
+    env, brief = environment
+    env["FAKE_MODE"] = "edit"
+    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "pre-reboot-pgid")
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_dir, meta = last_run(environment)
+    worktree = Path(meta["worktree"])
+    (run_dir / "child/tmp").mkdir(parents=True, exist_ok=True)
+    (run_dir / "child/tmp/data.bin").write_bytes(b"r" * 4096)
+
+    current_boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    old_boot = "00000000-0000-4000-8000-000000000000"
+    assert old_boot != current_boot
+
+    # Spawn a post-reboot process group whose leader exits and is reaped while a helper stays alive in pgid.
+    info_file = tmp_path / "reboot-pgid-info.json"
+    reaper = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            "import ctypes, json, os, subprocess, sys; "
+            "ctypes.CDLL(None).prctl(36, 1, 0, 0, 0); "
+            "child_code = ("
+            "  'import subprocess, sys; '"
+            "  'h = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(60)\"], '"
+            "  'cwd=\"/\", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); '"
+            "  'print(h.pid, flush=True)'"
+            "); "
+            "leader = subprocess.Popen([sys.executable, '-c', child_code], cwd='/', "
+            "  start_new_session=True, stdout=subprocess.PIPE, text=True); "
+            "helper_pid = int(leader.stdout.readline().strip()); "
+            "pgid = leader.pid; "
+            "leader.wait(); "
+            "open(sys.argv[1], 'w').write(json.dumps({'pgid': pgid, 'helper': helper_pid})); "
+            "os.waitpid(helper_pid, 0)",
+            str(info_file),
+        ],
+        cwd="/",
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not info_file.exists():
+        time.sleep(0.05)
+    info = json.loads(info_file.read_text())
+    leader_pgid = info["pgid"]
+    helper_pid = info["helper"]
+    try:
+        old_ts = _iso_days_ago(5)
+        base_meta = dict(meta, state="ok", ended_at=old_ts, decided_at=old_ts, pid=leader_pgid, pgid=leader_pgid)
+
+        # 1. Same-boot child_start: orphaned helper in pgid is still reported live.
+        assert runner._run_has_live_child(dict(base_meta, child_start=f"{current_boot}:12345")) is True
+
+        # 2. Non-<boot_id>:<ticks> or absent child_start: still falls back to killpg -> live.
+        assert runner._run_has_live_child(dict(base_meta, child_start=None)) is True
+        assert runner._run_has_live_child(dict(base_meta, child_start="Mon Dec  9 18:43:59 2026")) is True
+
+        # 3. Pre-reboot child_start (different boot_id): cannot be alive -> False.
+        pre_reboot_meta = dict(base_meta, child_start=f"{old_boot}:12345")
+        assert runner._run_has_live_child(pre_reboot_meta) is False
+
+        # 4. Unavailable /proc boot_id stays fail-safe -> falls back to killpg -> True.
+        monkeypatch.setattr(runner, "PROC_ROOT", str(tmp_path / "missing-proc"))
+        assert runner._run_has_live_child(pre_reboot_meta) is True
+        monkeypatch.undo()
+
+        # End-to-end: gc --scratch-only, gc --dry-run ID, and accept (which runs gc) all succeed
+        # for a pre-reboot run even while an unrelated process group reuses its pgid.
+        (run_dir / "meta.json").write_text(json.dumps(pre_reboot_meta))
+        sc = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+        assert sc.returncode == 0, sc.stdout + sc.stderr
+        assert not (run_dir / "child/tmp").exists()
+
+        dry_id = invoke(environment, "gc", "--dry-run", pre_reboot_meta["run"])
+        assert dry_id.returncode == 0, dry_id.stdout + dry_id.stderr
+
+        acc = invoke(environment, "accept", pre_reboot_meta["run"], "--no-check")
+        assert acc.returncode == 0, acc.stdout + acc.stderr
+        assert not worktree.exists()
+        assert json.loads((run_dir / "meta.json").read_text()).get("gc_at")
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(helper_pid, signal.SIGKILL)
+        reaper.wait(timeout=10)

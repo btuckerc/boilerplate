@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""CLI for Google's Nano Banana 3 image generation and editing model."""
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+from datetime import datetime
+import http.client
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+from typing import Any, Callable, Mapping, Sequence, TextIO
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_MODEL = "gemini-nano-banana-3"
+DEFAULT_SIZE = "1K"
+VALID_SIZES = ("1K", "2K", "4K")
+TIMEOUT_SECONDS = 300
+MAX_INPUT_IMAGES = 14
+ENDPOINT_TEMPLATE = (
+    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+)
+CREDIT_402_HINT = (
+    "hint: claim the Google AI Ultra monthly API credits in AI Studio "
+    "(https://aistudio.google.com) for the key's project."
+)
+
+INPUT_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+OUTPUT_EXTENSIONS: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+class CliError(Exception):
+    """Expected user-facing error with a process exit code."""
+
+    def __init__(self, message: str, exit_code: int = 1, extra_lines: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.message = message
+        self.exit_code = exit_code
+        self.extra_lines = tuple(extra_lines)
+
+
+def default_key_file() -> Path:
+    return Path.home() / ".local" / "share" / "decent-angl" / "secrets" / "imagegen.env"
+
+
+def _one_line(text: str, limit: int = 300) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) > limit:
+        return collapsed[: limit - 3] + "..."
+    return collapsed
+
+
+def _redact(text: str, secret: str | None) -> str:
+    if secret and len(secret) >= 4 and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _ext_for_mime(mime_type: str) -> str:
+    cleaned = mime_type.split(";", 1)[0].strip().lower()
+    if cleaned in OUTPUT_EXTENSIONS:
+        return OUTPUT_EXTENSIONS[cleaned]
+    if cleaned.startswith("image/"):
+        subtype = cleaned.split("/", 1)[1]
+        if subtype.isalnum():
+            return f".{subtype}"
+    return ".bin"
+
+
+def resolve_api_key(
+    env: Mapping[str, str] | None = None,
+    key_file: Path | None = None,
+) -> str | None:
+    environ = os.environ if env is None else env
+    env_val = environ.get("GEMINI_API_KEY", "").strip()
+    if env_val:
+        return env_val
+
+    path = default_key_file() if key_file is None else key_file
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        reason = exc.strerror or str(exc)
+        raise CliError(f"nano-banana: cannot read {path}: {_one_line(reason)}", exit_code=2)
+
+    found: str | None = None
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        if name.strip() != "GEMINI_API_KEY":
+            continue
+        stripped_val = value.strip()
+        if not stripped_val:
+            found = None
+            continue
+        try:
+            tokens = shlex.split(stripped_val, comments=True, posix=True)
+        except ValueError:
+            raise CliError(
+                f"nano-banana: invalid GEMINI_API_KEY syntax in {path} line {lineno}",
+                exit_code=2,
+            )
+        found = tokens[0].strip() if tokens and tokens[0].strip() else None
+    return found
+
+
+def load_input_images(paths: Sequence[str]) -> list[dict[str, Any]]:
+    if len(paths) > MAX_INPUT_IMAGES:
+        raise CliError(
+            f"nano-banana: at most {MAX_INPUT_IMAGES} input images are supported (got {len(paths)})",
+            exit_code=1,
+        )
+    parts: list[dict[str, Any]] = []
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.exists():
+            raise CliError(f"nano-banana: input image not found: {raw_path}", exit_code=1)
+        if not path.is_file():
+            raise CliError(f"nano-banana: input image is not a file: {raw_path}", exit_code=1)
+        ext = path.suffix.lower()
+        mime = INPUT_MIME_TYPES.get(ext)
+        if mime is None:
+            shown_ext = ext or "(none)"
+            raise CliError(
+                f"nano-banana: unsupported image extension {shown_ext!r} for {raw_path} "
+                "(supported: png, jpg, jpeg, webp, gif)",
+                exit_code=1,
+            )
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            reason = exc.strerror or str(exc)
+            raise CliError(
+                f"nano-banana: cannot read input image {raw_path}: {_one_line(reason)}",
+                exit_code=1,
+            )
+        parts.append(
+            {
+                "inlineData": {
+                    "mimeType": mime,
+                    "data": base64.b64encode(data).decode("ascii"),
+                }
+            }
+        )
+    return parts
+
+
+def build_request(
+    prompt: str,
+    image_parts: Sequence[dict[str, Any]],
+    *,
+    model: str,
+    size: str,
+    aspect: str | None,
+    api_key: str,
+) -> urllib.request.Request:
+    quoted_model = urllib.parse.quote(model, safe="")
+    url = ENDPOINT_TEMPLATE.format(model=quoted_model)
+    image_config: dict[str, str] = {"imageSize": size}
+    if aspect is not None:
+        image_config["aspectRatio"] = aspect
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    parts.extend(image_parts)
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "responseModalities": ["TEXT", "IMAGE"],
+            "imageConfig": image_config,
+        },
+    }
+    encoded = json.dumps(payload).encode("utf-8")
+    return urllib.request.Request(
+        url,
+        data=encoded,
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+
+
+def _format_http_error(exc: urllib.error.HTTPError, api_key: str) -> CliError:
+    code = exc.code
+    fallback_status = str(exc.reason or "ERROR").strip() or "ERROR"
+    raw_body = b""
+    try:
+        raw_body = exc.read()
+    except Exception:
+        raw_body = b""
+    body_text = (
+        raw_body.decode("utf-8", errors="replace").strip()
+        if isinstance(raw_body, (bytes, bytearray))
+        else str(raw_body).strip()
+    )
+
+    status = fallback_status
+    message = ""
+    if body_text:
+        try:
+            parsed = json.loads(body_text)
+        except json.JSONDecodeError:
+            message = _one_line(body_text)
+        else:
+            if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+                err = parsed["error"]
+                if err.get("status"):
+                    status = _one_line(str(err["status"]))
+                if err.get("message"):
+                    message = _one_line(str(err["message"]))
+            else:
+                message = _one_line(body_text)
+
+    if message:
+        headline = f"nano-banana: HTTP {code} {status}: {message}"
+    else:
+        headline = f"nano-banana: HTTP {code} {status}"
+    headline = _redact(headline, api_key)
+    extra = (CREDIT_402_HINT,) if code == 402 else ()
+    return CliError(headline, exit_code=1, extra_lines=extra)
+
+
+def call_api(
+    req: urllib.request.Request,
+    *,
+    api_key: str,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+    timeout: int = TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    try:
+        with opener(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        raise _format_http_error(exc, api_key) from None
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            raise CliError(
+                f"nano-banana: request timed out after {timeout}s", exit_code=1
+            ) from None
+        msg = _redact(_one_line(str(reason)), api_key)
+        raise CliError(f"nano-banana: connection error: {msg}", exit_code=1) from None
+    except TimeoutError:
+        raise CliError(
+            f"nano-banana: request timed out after {timeout}s", exit_code=1
+        ) from None
+    except (http.client.HTTPException, OSError) as exc:
+        msg = _redact(_one_line(str(exc)), api_key)
+        raise CliError(f"nano-banana: connection error: {msg}", exit_code=1) from None
+
+    body_text = (
+        raw.decode("utf-8", errors="replace")
+        if isinstance(raw, (bytes, bytearray))
+        else str(raw)
+    )
+    try:
+        data = json.loads(body_text)
+    except json.JSONDecodeError as exc:
+        msg = _redact(_one_line(f"{exc.msg} (line {exc.lineno} col {exc.colno})"), api_key)
+        raise CliError(f"nano-banana: invalid JSON response: {msg}", exit_code=1) from None
+
+    if not isinstance(data, dict):
+        raise CliError("nano-banana: unexpected response format (expected JSON object)", exit_code=1)
+    return data
+
+
+def _extract_response(
+    payload: Mapping[str, Any],
+) -> tuple[list[tuple[str, bytes]], list[str], str | None, str | None, Mapping[str, Any] | None]:
+    model_version = payload.get("modelVersion")
+    if not isinstance(model_version, str):
+        model_version = None
+    usage = payload.get("usageMetadata")
+    if not isinstance(usage, Mapping):
+        usage = None
+
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        prompt_feedback = payload.get("promptFeedback")
+        block_reason: str | None = None
+        if isinstance(prompt_feedback, Mapping) and prompt_feedback.get("blockReason"):
+            block_reason = str(prompt_feedback["blockReason"])
+        return [], [], block_reason, model_version, usage
+
+    first = candidates[0]
+    if not isinstance(first, Mapping):
+        raise CliError("nano-banana: invalid candidate entry in response", exit_code=1)
+
+    finish_reason = first.get("finishReason")
+    finish_reason_str = str(finish_reason) if finish_reason is not None else None
+
+    content = first.get("content")
+    parts = content.get("parts") if isinstance(content, Mapping) else None
+    images: list[tuple[str, bytes]] = []
+    texts: list[str] = []
+
+    if isinstance(parts, list):
+        for part in parts:
+            if not isinstance(part, Mapping):
+                continue
+            text_val = part.get("text")
+            if isinstance(text_val, str) and text_val:
+                texts.append(text_val)
+            inline = part.get("inlineData")
+            if isinstance(inline, Mapping) and "data" in inline:
+                mime = str(inline.get("mimeType") or "image/png")
+                b64_data = inline.get("data")
+                if not isinstance(b64_data, str):
+                    raise CliError("nano-banana: invalid image data in response", exit_code=1)
+                try:
+                    decoded = base64.b64decode("".join(b64_data.split()), validate=True)
+                except (binascii.Error, ValueError):
+                    raise CliError("nano-banana: malformed base64 image in response", exit_code=1)
+                images.append((mime, decoded))
+
+    return images, texts, finish_reason_str, model_version, usage
+
+
+def _format_metadata(
+    model_version: str | None, usage: Mapping[str, Any] | None
+) -> str | None:
+    bits: list[str] = []
+    if model_version:
+        bits.append(f"modelVersion={model_version}")
+    if usage:
+        usage_bits: list[str] = []
+        for field, label in (
+            ("promptTokenCount", "prompt"),
+            ("candidatesTokenCount", "candidates"),
+            ("thoughtsTokenCount", "thoughts"),
+            ("totalTokenCount", "total"),
+        ):
+            val = usage.get(field)
+            if val is not None:
+                usage_bits.append(f"{label}={val}")
+        if not usage_bits:
+            for k, v in usage.items():
+                if isinstance(v, (int, float, str)):
+                    usage_bits.append(f"{k}={v}")
+        if usage_bits:
+            bits.append("tokens: " + " ".join(usage_bits))
+    return " | ".join(bits) if bits else None
+
+
+def _base_output_path(
+    out_arg: str | None, *, now: datetime | None = None, cwd: Path | None = None
+) -> Path:
+    if out_arg is not None:
+        return Path(out_arg)
+    ts = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    base_dir = cwd if cwd is not None else Path.cwd()
+    return base_dir / f"nano-banana-{ts}"
+
+
+def _preflight_output(base: Path, *, force: bool) -> None:
+    if base.is_dir():
+        raise CliError(f"nano-banana: output path is a directory: {base}", exit_code=1)
+    if not base.parent.is_dir():
+        raise CliError(
+            f"nano-banana: output directory does not exist: {base.parent}", exit_code=1
+        )
+    if not force and (base.exists() or base.is_symlink()):
+        raise CliError(
+            f"nano-banana: output file already exists (use --force to overwrite): {base}",
+            exit_code=1,
+        )
+
+
+def _ext_for(base: Path, mime: str) -> str:
+    """Keep the requested suffix only when it names the returned format, so a JPEG is never saved as .png."""
+    cleaned = mime.split(";", 1)[0].strip().lower()
+    if base.suffix and INPUT_MIME_TYPES.get(base.suffix.lower()) == cleaned:
+        return base.suffix
+    return _ext_for_mime(mime)
+
+
+def plan_output_paths(base: Path, mimes: Sequence[str]) -> list[Path]:
+    stem = base.stem if base.suffix else base.name
+    if len(mimes) == 1:
+        return [base.with_name(f"{stem}{_ext_for(base, mimes[0])}")]
+    return [base.with_name(f"{stem}-{idx}{_ext_for(base, mime)}") for idx, mime in enumerate(mimes, start=1)]
+
+
+def _write_images(
+    targets: Sequence[Path], images: Sequence[tuple[str, bytes]], *, force: bool
+) -> list[str]:
+    for target in targets:
+        if target.is_dir():
+            raise CliError(f"nano-banana: output path is a directory: {target}", exit_code=1)
+        if not force and (target.exists() or target.is_symlink()):
+            raise CliError(
+                f"nano-banana: output file already exists (use --force to overwrite): {target}",
+                exit_code=1,
+            )
+
+    written: list[str] = []
+    mode = "wb" if force else "xb"
+    for target, (_mime, raw_bytes) in zip(targets, images):
+        try:
+            with open(target, mode) as fh:
+                fh.write(raw_bytes)
+        except FileExistsError:
+            raise CliError(
+                f"nano-banana: output file already exists (use --force to overwrite): {target}",
+                exit_code=1,
+            )
+        except OSError as exc:
+            reason = exc.strerror or str(exc)
+            raise CliError(
+                f"nano-banana: failed to write {target}: {_one_line(reason)}", exit_code=1
+            )
+        written.append(os.path.abspath(str(target)))
+    return written
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="nano-banana",
+        description="Generate or edit images with Google's Nano Banana 3 model.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        metavar="OUT",
+        default=None,
+        help="Output path (default: ./nano-banana-YYYYmmdd-HHMMSS.<ext>)",
+    )
+    parser.add_argument(
+        "-i",
+        "--image",
+        action="append",
+        default=[],
+        metavar="IMAGE",
+        help=f"Reference or edit image (repeatable, max {MAX_INPUT_IMAGES}; png, jpg, webp, gif)",
+    )
+    parser.add_argument(
+        "--aspect",
+        metavar="RATIO",
+        default=None,
+        help="Aspect ratio (e.g. 16:9, 1:1, 4:3)",
+    )
+    parser.add_argument(
+        "--size",
+        choices=VALID_SIZES,
+        default=DEFAULT_SIZE,
+        help=f"Image size (default: {DEFAULT_SIZE})",
+    )
+    parser.add_argument(
+        "--model",
+        metavar="MODEL",
+        default=DEFAULT_MODEL,
+        help=f"Model name (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing output file(s)",
+    )
+    parser.add_argument(
+        "prompt",
+        metavar="PROMPT",
+        help="Prompt text, or '-' to read from stdin",
+    )
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+    env: Mapping[str, str] | None = None,
+    key_file: Path | None = None,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    now: datetime | None = None,
+    cwd: Path | None = None,
+) -> int:
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    api_key: str | None = None
+    try:
+        if args.prompt == "-":
+            prompt = in_stream.read().strip()
+        else:
+            prompt = args.prompt.strip()
+        if not prompt:
+            raise CliError("nano-banana: prompt must not be empty", exit_code=2)
+
+        image_parts = load_input_images(args.image)
+
+        base_out = _base_output_path(args.output, now=now, cwd=cwd)
+        _preflight_output(base_out, force=args.force)
+
+        resolved_key_file = default_key_file() if key_file is None else key_file
+        api_key = resolve_api_key(env=env, key_file=resolved_key_file)
+        if not api_key:
+            raise CliError(
+                f"nano-banana: missing GEMINI_API_KEY (checked env and {resolved_key_file})",
+                exit_code=2,
+                extra_lines=(
+                    f"Run: op-secret write-env gemini-imagegen password GEMINI_API_KEY {resolved_key_file}",
+                ),
+            )
+
+        req = build_request(
+            prompt,
+            image_parts,
+            model=args.model,
+            size=args.size,
+            aspect=args.aspect,
+            api_key=api_key,
+        )
+        payload = call_api(req, api_key=api_key, opener=opener, timeout=TIMEOUT_SECONDS)
+        images, texts, finish_reason, model_version, usage = _extract_response(payload)
+
+        for text in texts:
+            print(_redact(text, api_key), file=err_stream)
+
+        meta_line = _format_metadata(model_version, usage)
+        if meta_line:
+            print(_redact(meta_line, api_key), file=err_stream)
+
+        if not images:
+            if finish_reason:
+                raise CliError(
+                    f"nano-banana: no image returned (finishReason: {finish_reason})",
+                    exit_code=1,
+                )
+            raise CliError("nano-banana: no image returned", exit_code=1)
+
+        targets = plan_output_paths(base_out, [mime for mime, _ in images])
+        written = _write_images(targets, images, force=args.force)
+        for path_str in written:
+            print(path_str, file=out_stream)
+        return 0
+    except CliError as exc:
+        print(exc.message, file=err_stream)
+        for line in exc.extra_lines:
+            print(line, file=err_stream)
+        return exc.exit_code
+    except KeyboardInterrupt:
+        print("nano-banana: interrupted", file=err_stream)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

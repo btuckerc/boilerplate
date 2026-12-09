@@ -10,7 +10,7 @@ re-admission through `model-eval`.
 
 Measured 2026-11-30 (`~/.local/state/council/measure-2026-11-30/numbers.md`):
 
-- With the brief's 12-tool-call budget it finished 4 of 6 inputs of 1,300-2,500
+- With a former 12-tool-call prompt budget (removed 2026-12-09) it finished 4 of 6 inputs of 1,300-2,500
   lines in 6-10 minutes. Failures: the 16,384-token output cap on a 2,531-line
   review and the 900 s timeout on a whole-file 2,451-line design read.
 - Precise, lower recall: seeded defect found 2/2 with zero false positives; on
@@ -53,7 +53,9 @@ Decision (promotion council `2026-12-05-local-seat-promotion`, round 0: Astra,
 Opus and Neon for a default non-voting seat, Sol for an opt-in trial): Local
 sits by default in `council` and `full council` as a non-voting probe only when
 the change is code the probe image can run (Python stdlib/scripts or POSIX
-shell), with the probe emphasis and rules in SKILL.md and the procedure. Evidence: with execution, 0 false blockers or shoulds in 9 admission
+shell), with the probe emphasis and rules in SKILL.md and the procedure
+(`--timeout 900`, `--wait 0`, diff-first triage and sandboxed reproduction,
+with no tool-call cap in the prompt). Evidence: with execution, 0 false blockers or shoulds in 9 admission
 runs (before: 2 in 8), one new verified should (`GET http://[::1` crashes the
 pk-5e1 server), the 2,531-line reaper diff completed; recall on subtle
 path-semantics blockers is still low (pk-c0a blocker missed twice), so its

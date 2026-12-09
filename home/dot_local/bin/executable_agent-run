@@ -40,6 +40,10 @@ stage or reset (git is read-only in your worktree). Do not spawn subagents.
 Never guess around a blocker: report it.
 Your final message must be ONLY the raw JSON object required by the output schema, with no preamble, prose, or markdown fences.
 """
+ASK_CONTRACT = """This is a read-only consult. Stay inside the stated scope, make no changes, and do not spawn subagents.
+{execution}Stop within the time limit.
+Your final message must be only the raw JSON object required by the output schema, with no preamble, prose, or markdown fences.
+"""
 RESULT_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["paths", "checks_run", "summary", "blockers"],
@@ -4819,17 +4823,23 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         "search_web granted; commands run without network; MCP refused" if harness == "agy" else
                         "granted to local vLLM" if omp else
                         "granted" if network else "not granted; Codex sandbox policy applies")
-        acceptance = ("The director runs the acceptance check; you cannot execute processes. "
-                      "In checks_run list the checks you could not run." if lane == "local" else
-                      (f"You may run short commands (bash) in a sandbox with no network except the model endpoint "
-                       f"(127.0.0.1:{RELAY_PORT} is reserved for the model), private writable copies of the inputs "
-                       "(changes are discarded and never touch the host) and /tmp as scratch. Before you claim how a "
-                       "library, runtime or the code behaves, check it with a short command (e.g. python3 -c) when "
-                       "one can settle it; never claim a check you did not run.") if omp else
-                      "You have no shell or process execution; read the check output recorded in the brief or packet, "
-                      "never claim a check you did not run, and name any check the director should run." if harness == "claude" else
-                      "Run the brief's acceptance check yourself.")
-        prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {allowance:g} seconds. Network: {network_note}.\n"
+        if lane == "ask":
+            execution = (
+                (f"You may run short commands (bash) in a sandbox with no network except the model endpoint "
+                 f"(127.0.0.1:{RELAY_PORT} is reserved for the model), private writable copies of the inputs "
+                 "(changes are discarded and never touch the host) and /tmp as scratch. Before you claim how a "
+                 "library, runtime or the code behaves, check it with a short command (e.g. python3 -c) when "
+                 "one can settle it; never claim a check you did not run.\n") if omp else
+                ("You have no shell or process execution; read the check output recorded in the brief or packet, "
+                 "never claim a check you did not run, and name any check the director should run.\n") if harness == "claude" else
+                ""
+            )
+            prompt = ASK_CONTRACT.format(execution=execution) + f"\nTime limit: {allowance:g} seconds. Network: {network_note}.\n"
+        else:
+            acceptance = ("The director runs the acceptance check; you cannot execute processes. "
+                          "In checks_run list the checks you could not run." if lane == "local" else
+                          "Run the brief's acceptance check yourself.")
+            prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {allowance:g} seconds. Network: {network_note}.\n"
         cwd = repo
         if lane in WORKER_LANES:
             git_kw = {"deadline": deadline, "cancelled": is_cancelled} if omp else {}
@@ -4884,8 +4894,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             prompt += f"\nCandidate: {candidate}\nPacket: {packet}\nCandidate files: {cwd}\n"
         else:
             prompt += "\nBrief:\n" + brief.decode()
-            if lane == "ask":
-                prompt += "\nThis is a read-only consult/extraction. Make no changes.\n"
         prompt += "\nOutput schema:\n" + json.dumps(schema) + "\n"
         atomic_bytes(run / "prompt.md", prompt.encode())
         if omp:

@@ -1412,17 +1412,46 @@ def test_claude_subscription_env_and_persisted_transcript(environment, model):
 
 def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment, monkeypatch, mocked_bwrap_probe):
     env, brief = environment
+    # Implementer lanes and audit keep the full WORKER_CONTRACT (commit/worktree + acceptance check).
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    packet = repo.parent / "audit-contract-packet.md"
+    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: test\n")
     for command in (
         ("sol", "--repo", repo, "--brief", brief),
+        ("neon", "--repo", repo, "--brief", brief),
+        ("audit", "--packet", packet, "--candidate", candidate, "--repo", repo),
+    ):
+        p = invoke(environment, *command)
+        assert p.returncode == 0, p.stdout + p.stderr
+        called = json.loads(Path(env["FAKE_CALLED"]).read_text())
+        text = called["args"][-1] if command[0] == "neon" else called["prompt"]
+        assert "Run the brief's acceptance check yourself." in text
+        assert "Do not commit," in text and "git is read-only in your worktree" in text
+        assert "no shell or process execution" not in text
+
+    # ask runs get the read-only consult contract without acceptance-check or commit/worktree boilerplate.
+    for command in (
         ("ask", "--model", "sol", "--repo", repo, "--brief", brief),
         ("ask", "--model", "neon", "--repo", repo, "--brief", brief),
+        ("ask", "--model", "opus", "--repo", repo, "--brief", brief),
     ):
         p = invoke(environment, *command)
         assert p.returncode == 0, p.stdout + p.stderr
         called = json.loads(Path(env["FAKE_CALLED"]).read_text())
         text = called["args"][-1] if command[:3] == ("ask", "--model", "neon") else called["prompt"]
-        assert "Run the brief's acceptance check yourself." in text
-        assert "no shell or process execution" not in text
+        assert "This is a read-only consult." in text
+        assert "Stay inside the stated scope" in text
+        assert "make no changes" in text
+        assert "do not spawn subagents" in text
+        assert "Stop within the time limit." in text
+        assert "Time limit:" in text and "Network:" in text and "Output schema:" in text
+        assert "Run the brief's acceptance check yourself" not in text
+        assert "Do not commit" not in text and "worktree" not in text
+        assert "You are a worker for a director" not in text
+        if command[2] == "opus":
+            assert "no shell or process execution" in text
+        else:
+            assert "no shell or process execution" not in text
 
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -1437,10 +1466,12 @@ def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment,
     monkeypatch.setattr(runner, "execute", inspect)
     assert runner.main(["ask", "--model", "local", "--repo", str(repo), "--brief", str(brief)]) == 1
     assert len(prompts) == 1
+    assert "This is a read-only consult." in prompts[0]
     assert "You may run short commands (bash) in a sandbox" in prompts[0]
     assert "check it with a short command" in prompts[0]
     assert "cannot execute processes" not in prompts[0]
     assert "Run the brief's acceptance check yourself" not in prompts[0]
+    assert "Do not commit" not in prompts[0] and "worktree" not in prompts[0]
     assert "no shell or process execution" not in prompts[0]
 
 
@@ -2360,19 +2391,27 @@ def test_nonstrict_schema_rejected_before_run(environment):
 def test_council_schemas_are_strict():
     text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
     schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', text)]
-    assert len(schemas) == 3  # round 0, scored rounds, tiebreak ruling
+    assert len(schemas) == 4  # round 0, default review, targeted scored review, tiebreak ruling
     for schema in schemas:
         runner.strict_schema(schema)
-    design, scored = schemas[0], schemas[1]
+    design, review, scored, ruling = schemas
+    finding = {"id": "s-01", "status": "new", "severity": "should", "location": "a.py:1",
+               "claim": "fails on empty input", "evidence": "", "fix": "guard empty"}
     # A seat that ran out of reasoning budget once answered with a blank placeholder;
     # it must fail its receipt, not count as a review with no findings.
-    blank = {"score": 0, "verdict": "CHANGES", "top_risk": "", "raise": "", "basis": None, "findings": []}
+    blank_review = {"verdict": "CHANGES", "top_risk": "", "findings": []}
     with pytest.raises(ValueError):
-        runner.validate(blank, scored)
-    runner.validate(dict(blank, score=9.1, verdict="APPROVE", top_risk="none found"), scored)
+        runner.validate(blank_review, review)
+    runner.validate({"verdict": "APPROVE", "top_risk": "none found", "findings": [finding]}, review)
+    blank_scored = {"score": 0, "verdict": "CHANGES", "top_risk": "", "raise": "", "findings": []}
+    with pytest.raises(ValueError):
+        runner.validate(blank_scored, scored)
+    runner.validate(dict(blank_scored, score=9.1, verdict="APPROVE", top_risk="none found",
+                         findings=[dict(finding, evidence="python3 -c 'f()' -> ValueError")]), scored)
     with pytest.raises(ValueError):
         runner.validate({"approach": "", "objection": "", "cut": ""}, design)
     runner.validate({"approach": "SKIP", "objection": "x", "cut": "none"}, design)
+    runner.validate({"ruling": "upheld", "reason": "verified"}, ruling)
 
 
 @pytest.mark.parametrize("model", ["luna", "opus"])
@@ -10484,13 +10523,14 @@ def test_validate_visit_budget_deadline_cancel_and_council_schemas(
     # Council schemas and RESULT_SCHEMA pass the Local subset check and validate normally.
     text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
     schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', text)]
-    assert len(schemas) == 3
+    assert len(schemas) == 4
     for s in (*schemas, runner.RESULT_SCHEMA):
         runner.validate_local_schema(s)
     runner.validate({"approach": "A", "objection": "none", "cut": "none"}, schemas[0])
+    runner.validate({"verdict": "APPROVE", "top_risk": "none", "findings": []}, schemas[1])
     runner.validate({"score": 9.2, "verdict": "APPROVE", "top_risk": "none", "raise": "",
-                     "basis": None, "findings": []}, schemas[1])
-    runner.validate({"ruling": "upheld", "reason": "verified"}, schemas[2])
+                     "findings": []}, schemas[2])
+    runner.validate({"ruling": "upheld", "reason": "verified"}, schemas[3])
 
 
 @pytest.mark.parametrize("event_record,expect_ok", [
@@ -11488,7 +11528,7 @@ def test_local_schema_subset_accepts_council_and_refuses_disallowed_keywords_and
     # All council schemas in procedure.md and RESULT_SCHEMA pass validate_local_schema.
     proc_text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
     council_schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', proc_text)]
-    assert len(council_schemas) == 3
+    assert len(council_schemas) == 4
     for s in (*council_schemas, runner.RESULT_SCHEMA):
         runner.validate_local_schema(s)
 

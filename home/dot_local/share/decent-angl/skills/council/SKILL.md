@@ -34,7 +34,7 @@ If the user did not say "council", stop: your own consult is one
   only when the change is code the probe image can run (Python stdlib/scripts
   or POSIX shell; not a design question, prose-only work, code for another
   platform, or code needing packages or runtimes absent from the probe image).
-  The probe's verdict and score never count;
+  The probe's verdict (and score, if any) never count;
   only its reproduced findings do, after the director reruns each repro in a
   sandbox. It never
   holds a round, and it never counts toward current, done, incomplete or a
@@ -53,12 +53,15 @@ If the user did not say "council", stop: your own consult is one
 
 Before round 1, fix known issues and run the checks. Build the run directory
 `~/.local/state/council/<YYYY-MM-DD>-<slug>/` (refuse an existing one), a
-frozen tree export per round, `diff-r1.patch` (later `delta-rN.patch`) and
+frozen tree export per round, `diff-r1.patch` (later per-seat deltas) and
 `packet.md`: the ask, acceptance criteria, out of scope, tree id, checks with
 raw output, and what stays untested. Freeze `packet.md` after round 1. Never
-include your reasoning, earlier reviews or scores, a target, or secrets. For
-visual work, add captures from the frozen tree and concrete layout checks. One
-concern per council; for mixed work, suggest splitting it.
+include your reasoning, earlier reviews or scores, a target, or secrets. Put
+each seat's brief and evidence in its own directory under `<run>/seats/<seat>-rN/`
+(and each tiebreak in `<run>/tiebreak-K/`), never passing `<run>` itself as
+`--add-dir`, so no seat can read `ledger.md`, other seats' files, or prior
+results. For visual work, add captures from the frozen tree and concrete layout
+checks. One concern per council; for mixed work, suggest splitting it.
 
 Round 0 is an optional design question before code exists: one independent
 pass per seat with the round-0 schema (approach, objection, cut). A design-only
@@ -68,33 +71,41 @@ and what to cut.
 ## Rounds
 
 Launch every seat of a round together, each its own background shell call,
-with the round-1 brief and schema from the reference. Each run is fresh, so a
-later brief carries that seat's own previous result and ledger rows.
+with the round-1 brief and schema from the reference (`schema.json` by default;
+`schema-scored.json` only when the user asked for a target score). Each run is
+fresh. A round 2+ brief carries the frozen `packet.md`, the delta since that
+seat's last review, current check output, neutral ids plus claims for fixes it
+must confirm, and for disputed findings only, the raw counter-evidence. Never
+send a returning seat its prior score, its prior `result.json`, or director
+verdict labels.
 
-Check every finding yourself; you set the final severity. Agree: make the
-smallest fix. Disagree: give counter-evidence (file:line, a test, raw output);
-settle factual disputes with a test or counterexample. Nits: fix if cheap,
-otherwise decline in one line. You may close a blocker or should as a
-declined nit, recording the reason and the seat's dissent, with no exchange or
-tiebreak, for three reasons only: the diff leaves it untouched (cite the
-lines), it is outside the packet's scope or threat model, or it needs a rare
-outside condition.
-Keep `<run>/ledger.md`: round, id, seat, severity, disposition, evidence.
+Check every finding yourself; you set the final severity. Without a target
+score, seats return findings and a verdict, and you derive the verdict band
+from the open verified severities (clean, nits only, shoulds open, or blockers
+open). Agree: make the smallest fix. Disagree: give counter-evidence
+(file:line, a test, raw output); settle factual disputes with a test or
+counterexample. Nits: fix if cheap, otherwise decline in one line. You may
+close a blocker or should as a declined nit, recording the reason and the
+seat's dissent, with no exchange or tiebreak, for three reasons only: the diff
+leaves it untouched (cite the lines), it is outside the packet's scope or
+threat model, or it needs a rare outside condition. Keep `<run>/ledger.md`
+(director-only, outside seat directories): round, id, seat, severity,
+disposition, evidence.
 
 A seat is **current** when its latest result is on the current tree and either
 approves it or holds only declined nits and claims a ruling rejected (its
-dissent is recorded); with a target, its score on that tree also meets the
-target. Nit and wording fixes made after a seat's result keep it current and
-keep its score: they need no round and are covered by the checks rerun on the
-final tree. A seat is **excused** when it is a reported Local skip; it is
-**unavailable** after exit 77 before its reset, a second 75, a timeout or a
-failed receipt. Then decide, in order, after each scored round:
+dissent is recorded); with a target, its usable score on that tree also meets
+the target. Nit and wording fixes made after a seat's result keep it current
+(and keep its score, when scored): they need no round and are covered by the
+checks rerun on the final tree. A seat is **excused** when it is a reported
+Local skip; it is **unavailable** after exit 77 before its reset, a second 75,
+a timeout or a failed receipt. Then decide, in order, after each review round:
 
-1. **Fix** every verified blocker and should, every accepted raise (give it a
-   ledger id the seat can cite) and every claim a ruling upheld; fix nits if
+1. **Fix** every verified blocker and should, every accepted raise (when
+   targeted; give it a ledger id) and every claim a ruling upheld; fix nits if
    cheap or decline them.
 2. **Settle disputes.** A seat whose blocker or should you dispute gets your
-   counter-evidence in its next brief; if it still holds after that one
+   raw counter-evidence in its next brief; if it still holds after that one
    exchange, take it to the tiebreak before deciding below. A rejected claim
    closes with its reason; an upheld one goes back to step 1.
 3. **Done** when every seat that is neither excused nor unavailable is current,
@@ -102,13 +113,14 @@ failed receipt. Then decide, in order, after each scored round:
    fix, or unanswered counter-evidence).
 4. **Incomplete now** when nothing is pending and the only seats keeping step 3
    from firing are unavailable, or when a target is unmet although every
-   available seat has a score on the current tree and nothing is pending.
-5. **Next round** otherwise, within the cap of 3 scored rounds (4 with a
+   available seat has a result on the current tree and nothing is pending
+   (including when a seat's score was marked unusable).
+5. **Next round** otherwise, within the cap of 3 review rounds (4 with a
    target). It seats every available seat with an open item, a fix or
-   counter-evidence to answer, or an accepted raise. When no blocker or should
-   is open, or in the last round allowed, it also seats every available seat
-   that is not current. A returning seat gets the delta from the tree it last
-   reviewed.
+   counter-evidence to answer, or (when targeted) an accepted raise. When no
+   blocker or should is open, or in the last round allowed, it also seats every
+   available seat that is not current. A returning seat gets the delta from the
+   tree it last reviewed.
 6. **At the cap**, fix what the last round verified and report any blocker or
    should fix no seat confirmed, open item or unmet target as incomplete.
 
@@ -116,23 +128,27 @@ Stop early when a fix oscillates (a behavior returns after a fix meant to keep
 both): report both sides. If review grew the diff, cut first. Never agree just
 to end the loop.
 
-**Target.** "push a 9.5" or "to N" needs every seat that is not excused at N
-or above; "+0.2" needs each such seat 0.2 above its own round-1 score (capped
-at 10). Seats never
-learn that a target exists. A fix, evidence the seat accepts, or a ruling moves
-a score; persuasion does not. With a target only, a score outside the band its
-own open findings set, APPROVE with a blocker or should open, or a score change
-with no ids in basis goes back to the seat once (`<run>-<seat>-rN-bounce`); if
-it stands, that score does not count toward the target.
+**Target.** Numeric scores are requested only when the user asks for a target
+score: "push a 9.5" or "to N" needs every seat that is not excused at N or
+above; "+0.2" needs each such seat 0.2 above its own round-1 score (capped at
+10). Seats never learn that a target exists. Compute score movement from the
+receipts; never show a seat its prior score. A fix, evidence the seat accepts,
+or a ruling moves a score; persuasion does not. When a seat's score contradicts
+its own open findings (outside the band its own open findings set, or `APPROVE`
+with a blocker or should open), mark that score unusable and report the target
+as unmet; do not rerun the seat.
 
-**Tiebreak.** A blocker or should still disputed after one exchange of
-counter-evidence goes to one fresh run of Opus, or of Astra when Opus raised
-the claim or is unavailable, with only the claim, the evidence and both
-arguments; the invocation, brief and ruling schema are in the reference. The
-adjudicator is never the seat that raised the claim, and apart from the three
-nit reasons above you never rule on your own decline. Pass the ruling to the
-seat in its next brief. If no eligible model is available, the item stays open
-in the report.
+**Tiebreak.** A material dispute (a blocker or should still disputed after one
+exchange of counter-evidence) that survives a reproducible check or turns on
+interpretation goes to one fresh, blinded adjudicator in its own directory
+(`<run>/tiebreak-K/`), with only the claim, the raw evidence and both
+arguments; the invocation, brief and ruling schema are in the reference. Choose
+the adjudicator from a cloud model family other than both the claimant's and
+the director's where one is eligible (OpenAI: `astra`, `sol`; Anthropic:
+`opus`, `fable`; Google: `neon`; prefer `opus`, `astra` or `neon`). Apart from
+the three nit reasons above you never rule on your own decline. If no eligible
+model from another family can judge independently, record the dissent and leave
+the item open in the report.
 
 ## Report
 

@@ -27,7 +27,7 @@ def receipts(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "YIELD", tmp_path / "yield.tsv")
     created = []
 
-    def create(name, *, score=9.0, seconds=30, harness="codex", cost=None, state="ok", model=None, effort=None):
+    def create(name, *, score=9.0, verdict=None, seconds=30, harness="codex", cost=None, state="ok", model=None, effort=None):
         stamp = dt.datetime(2026, 11, 8, 10, tzinfo=dt.timezone.utc) + dt.timedelta(minutes=len(created))
         run = stamp.strftime("%Y%m%dT%H%M%S") + "-ask-" + name
         path = home / run
@@ -37,7 +37,12 @@ def receipts(tmp_path, monkeypatch):
                 "started_at": stamp.isoformat(), "ended_at": (stamp + dt.timedelta(seconds=seconds)).isoformat(),
                 "child": {"harness": harness}}
         (path / "meta.json").write_text(json.dumps(meta))
-        (path / "result.json").write_text(json.dumps({"score": score} if score is not None else {}))
+        payload = {}
+        if score is not None:
+            payload["score"] = score
+        if verdict is not None:
+            payload["verdict"] = verdict
+        (path / "result.json").write_text(json.dumps(payload))
         (path / "events.jsonl").write_text(json.dumps({"total_cost_usd": cost} if cost is not None else {}) + "\n")
         created.append(path)
         return path
@@ -252,7 +257,7 @@ def test_seat_with_no_verified_score_is_not_counted(receipts, capsys):
     create("2026-11-08-demo-local-r1", harness="omp", model="DaisyRose", effort="medium", score=None, state="timeout")
     create("2026-11-08-demo-local-r2", harness="omp", model="DaisyRose", effort="medium", score=None, state="timeout")
     assert module.main(["add", "2026-11-08-demo", "0", "local=0/0/0"]) == 1
-    assert "no verified scored round" in capsys.readouterr().err
+    assert "no verified review round" in capsys.readouterr().err
     assert not module.YIELD.exists()
 
 
@@ -445,3 +450,66 @@ def test_summary_last_window_groups_by_council_regardless_of_entry_order(receipt
     assert "| neon | gemini-4-neon-high | 2 | 10 | 14 | 0 | 0.00 | 3 | - |" in capsys.readouterr().out
     assert module.main(["summary", "--last", "2"]) == 0
     assert "| neon | gemini-4-neon-high | 2 | 14 | 14 | 0 | 0.00 | 3 | - |" in capsys.readouterr().out
+
+
+def test_scoreless_review_rounds_count_in_rounds_time_cost_and_yield(receipts, capsys):
+    home, create = receipts
+    create("2026-12-09-demo-fable-r1", harness="claude", score=None, verdict="CHANGES", cost=0.12, seconds=30)
+    create("2026-12-09-demo-fable-r2", harness="claude", score=None, verdict="APPROVE", cost=0.08, seconds=20)
+    create("2026-12-09-demo-sol-r1", score=None, verdict="APPROVE", seconds=45)
+    fable = module.read_seat(home, "2026-12-09-demo", "fable")
+    assert list(fable["rounds"]) == [1, 2]
+    assert fable["rounds"][1] == {"score": None, "verdict": "CHANGES", "seconds": 30.0, "cost": 0.12}
+    assert fable["rounds"][2] == {"score": None, "verdict": "APPROVE", "seconds": 20.0, "cost": 0.08}
+    assert fable["seconds"] == 50.0 and fable["cost"] == pytest.approx(0.20)
+    assert module.main(["add", "2026-12-09-demo", "80", "fable=2/1/1", "sol=1/1/0"]) == 0
+    out = capsys.readouterr().out
+    assert "CHANGES · 0m30s · $0.12" in out
+    assert "APPROVE · 0m20s · $0.08" in out
+    assert "APPROVE · 0m45s · $?" in out
+    assert rows() == [
+        {"date": "2026-12-09", "slug": "demo", "seat": "fable", "model": "claude-fable-5-5:high",
+         "lines": "80", "rounds": "2", "alone": "2", "shared": "1", "declined": "1",
+         "cost_usd": "0.20", "active_s": "50"},
+        {"date": "2026-12-09", "slug": "demo", "seat": "sol", "model": "gpt-6.1-sol:xhigh",
+         "lines": "80", "rounds": "1", "alone": "1", "shared": "1", "declined": "0",
+         "cost_usd": "", "active_s": "45"},
+    ]
+    assert module.main(["summary"]) == 0
+    summary = capsys.readouterr().out
+    assert "| fable | claude-fable-5-5 | 1 | 2 | 3 | 25 | 0.20 | 0 | 0.07 |" in summary
+    assert "| sol | gpt-6.1-sol | 1 | 1 | 2 | 0 | 0.00 | 1 | - |" in summary
+
+
+def test_scoreless_review_validates_harness_model_and_rejects_unverified_or_empty(receipts, capsys):
+    _, create = receipts
+    create("2026-12-09-bad-harness-sol-r1", harness="claude", score=None, verdict="APPROVE")
+    assert module.main(["add", "2026-12-09-bad-harness", "10", "sol=0/0/0", "--dry-run"]) == 1
+    assert "must use the codex harness" in capsys.readouterr().err
+
+    create("2026-12-09-bad-model-sol-r1", model="gpt-6.2-astra", effort="high", score=None, verdict="APPROVE")
+    assert module.main(["add", "2026-12-09-bad-model", "10", "sol=0/0/0", "--dry-run"]) == 1
+    assert "served gpt-6.2-astra:high" in capsys.readouterr().err
+
+    create("2026-12-09-empty-sol-r1", score=None, verdict=None, state="ok")
+    assert module.main(["add", "2026-12-09-empty", "10", "sol=0/0/0", "--dry-run"]) == 1
+    assert "no verified review round" in capsys.readouterr().err
+
+    create("2026-12-09-timeout-sol-r1", score=None, verdict="APPROVE", state="timeout")
+    assert module.main(["add", "2026-12-09-timeout", "10", "sol=0/0/0", "--dry-run"]) == 1
+    assert "no verified review round" in capsys.readouterr().err
+
+
+def test_historical_scored_bounce_and_scoreless_councils_coexist(receipts, capsys):
+    _, create = receipts
+    create("2026-11-08-old-fable-r1", harness="claude", score=8.0, cost=0.10, seconds=25)
+    create("2026-11-08-old-fable-r1-bounce", harness="claude", score=9.2, cost=0.05, seconds=10)
+    create("2026-12-09-new-fable-r1", harness="claude", score=None, verdict="APPROVE", cost=0.15, seconds=35)
+    assert module.main(["add", "2026-11-08-old", "40", "fable=1/1/0"]) == 0
+    old_out = capsys.readouterr().out
+    assert "9.2 · 0m35s · $0.15" in old_out
+    assert module.main(["add", "2026-12-09-new", "60", "fable=2/0/1"]) == 0
+    new_out = capsys.readouterr().out
+    assert "APPROVE · 0m35s · $0.15" in new_out
+    assert module.main(["summary"]) == 0
+    assert "| fable | claude-fable-5-5 | 2 | 3 | 4 | 20 | 0.30 | 0 | 0.07 |" in capsys.readouterr().out

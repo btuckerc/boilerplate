@@ -1,0 +1,925 @@
+#!/usr/bin/env python3
+"""Daily root-filesystem hygiene for nous (agent scratch, transcripts, caches).
+
+Runs independent cleanup steps with --dry-run support, skip-if-open protection
+(via /proc/*/fd and /proc/*/cwd), symlink containment, and bytes-freed logging.
+
+Usage: nous-disk-hygiene [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import datetime as dt
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+DAY = 86400
+OMP_MAX_AGE_DAYS = 30
+CODEX_MAX_AGE_DAYS = 14
+CODEX_KEEP_NEWEST = 20
+CLAUDE_MAX_AGE_DAYS = 7
+AGY_MAX_AGE_DAYS = 7
+COUNCIL_TREE_MAX_AGE_DAYS = 3
+WEEKLY_DAYS = 7
+GO_CACHE_LIMIT_BYTES = 2 * 1024**3  # 2 GiB
+SUBPROCESS_TIMEOUT_SEC = 600
+MAX_ITEM_LOGS = 20
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+
+
+def fmt_bytes(n: int) -> str:
+    value = float(max(0, n))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.2f} {unit}"
+        value /= 1024
+    return f"{n} B"
+
+
+@dataclass
+class StepResult:
+    name: str
+    removed: int = 0
+    freed_bytes: int = 0
+    skipped_open: int = 0
+    failed: bool = False
+    note: str = ""
+    items: list[str] = field(default_factory=list)
+
+
+class InUseIndex:
+    """Paths currently open or used as cwd by any live process."""
+
+    def __init__(self, ancestors: set[str]) -> None:
+        self._ancestors = ancestors
+
+    @classmethod
+    def scan(cls, proc_root: Path | str = "/proc") -> InUseIndex:
+        ancestors: set[str] = set()
+        root = Path(proc_root)
+
+        def record(target: str) -> None:
+            if not target.startswith("/") or target.endswith(" (deleted)"):
+                return
+            current = os.path.normpath(target)
+            while current and current not in ancestors:
+                ancestors.add(current)
+                parent = os.path.dirname(current)
+                if parent == current:
+                    break
+                current = parent
+
+        try:
+            entries = list(os.scandir(root))
+        except OSError:
+            return cls(ancestors)
+
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid_dir = entry.path
+            try:
+                record(os.readlink(os.path.join(pid_dir, "cwd")))
+            except OSError:
+                pass
+            fd_dir = os.path.join(pid_dir, "fd")
+            try:
+                with os.scandir(fd_dir) as fds:
+                    for fd_entry in fds:
+                        try:
+                            record(os.readlink(fd_entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+        return cls(ancestors)
+
+    def is_in_use(self, path: Path | str) -> bool:
+        raw = os.path.normpath(str(path))
+        if raw in self._ancestors:
+            return True
+        parent, name = os.path.split(raw)
+        if parent:
+            canon = os.path.join(os.path.realpath(parent), name)
+            if canon in self._ancestors:
+                return True
+        return False
+
+
+def lstat_real_dir(path: Path) -> os.stat_result | None:
+    """Return lstat if path is an existing real directory (not a symlink)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st if stat.S_ISDIR(st.st_mode) else None
+
+
+def tree_stats(root: Path, root_dev: int) -> tuple[float, int, bool]:
+    """Return (newest_mtime, regular_file_bytes, crossed_device) without following symlinks."""
+    st = lstat_real_dir(root)
+    if st is None:
+        return 0.0, 0, False
+    if st.st_dev != root_dev:
+        return st.st_mtime, 0, True
+
+    newest = st.st_mtime
+    total_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        try:
+            dst = os.lstat(dirpath)
+        except OSError:
+            dirnames[:] = []
+            continue
+        if dst.st_dev != root_dev:
+            return newest, total_bytes, True
+        if dst.st_mtime > newest:
+            newest = dst.st_mtime
+
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = os.path.join(dirpath, dname)
+            try:
+                child_st = os.lstat(dpath)
+            except OSError:
+                continue
+            if child_st.st_dev != root_dev:
+                return newest, total_bytes, True
+            if child_st.st_mtime > newest:
+                newest = child_st.st_mtime
+            if stat.S_ISDIR(child_st.st_mode):
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            fpath = os.path.join(dirpath, fname)
+            try:
+                fst = os.lstat(fpath)
+            except OSError:
+                continue
+            if fst.st_dev != root_dev:
+                return newest, total_bytes, True
+            if fst.st_mtime > newest:
+                newest = fst.st_mtime
+            if stat.S_ISREG(fst.st_mode):
+                total_bytes += fst.st_size
+
+    return newest, total_bytes, False
+
+
+def safe_dir_size(root: Path) -> int:
+    st = lstat_real_dir(root)
+    if st is None:
+        return 0
+    _, total, _ = tree_stats(root, st.st_dev)
+    return total
+
+
+def rmdir_empty_dirs(root: Path, root_dev: int, in_use: InUseIndex, dry_run: bool) -> int:
+    """Remove empty subdirectories beneath root (never root itself), bottom-up."""
+    if dry_run:
+        return 0
+    removed = 0
+    root_norm = os.path.normpath(str(root))
+    for dirpath, _, _ in os.walk(root, topdown=False, followlinks=False):
+        if os.path.normpath(dirpath) == root_norm:
+            continue
+        st = lstat_real_dir(Path(dirpath))
+        if st is None or st.st_dev != root_dev:
+            continue
+        if in_use.is_in_use(dirpath):
+            continue
+        try:
+            os.rmdir(dirpath)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def record_item(res: StepResult, label: str, size: int, dry_run: bool) -> None:
+    res.removed += 1
+    res.freed_bytes += size
+    if len(res.items) < MAX_ITEM_LOGS:
+        verb = "would remove" if dry_run else "removed"
+        res.items.append(f"{verb} {label} ({fmt_bytes(size)})")
+
+
+def parse_iso_ts(value: object) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        ts = parsed.timestamp()
+        return ts if math.isfinite(ts) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def is_headless_claude_project(name: str) -> bool:
+    return (
+        name.startswith("-home-tux--local-state-")
+        or name.startswith("-tmp-")
+        or "agent-runs" in name
+        or "worktrees-agent" in name
+    )
+
+
+def is_weekly_due(stamp_path: Path, now: float) -> bool:
+    try:
+        st = os.lstat(stamp_path)
+    except OSError:
+        return True
+    if not stat.S_ISREG(st.st_mode):
+        return True
+    return now - st.st_mtime >= WEEKLY_DAYS * DAY
+
+
+def write_stamp(stamp_path: Path, now: float) -> None:
+    stamp_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = stamp_path.with_suffix(stamp_path.suffix + ".tmp")
+    iso = dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat() + "\n"
+    tmp.write_text(iso, encoding="utf-8")
+    os.utime(tmp, (now, now))
+    tmp.replace(stamp_path)
+
+
+def step_agent_run_gc(dry_run: bool) -> StepResult:
+    res = StepResult("agent-run-gc")
+    binary = shutil.which("agent-run")
+    if not binary:
+        res.note = "skipped (agent-run not installed)"
+        return res
+    cmd = [binary, "gc", "--scratch-only", "--older-than", "1"]
+    if dry_run:
+        cmd.append("--dry-run")
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        res.failed = True
+        res.note = f"failed: {exc}"
+        return res
+    out = proc.stdout.strip()
+    err = proc.stderr.strip()
+    if proc.returncode != 0:
+        res.failed = True
+        detail = err or out or f"exit {proc.returncode}"
+        res.note = f"failed (rc={proc.returncode}): {detail}"
+        return res
+    lines = [line for line in out.splitlines() if line.strip()]
+    if not lines:
+        res.note = "ok"
+    elif len(lines) == 1:
+        res.note = lines[0]
+    else:
+        body = lines[:-1]
+        res.items.extend(body[:MAX_ITEM_LOGS])
+        if len(body) > MAX_ITEM_LOGS:
+            res.items.append(f"... ({len(body) - MAX_ITEM_LOGS} more)")
+        res.note = lines[-1]
+    return res
+
+
+def step_omp(home: Path, now: float, in_use: InUseIndex, dry_run: bool) -> StepResult:
+    res = StepResult("omp")
+    cutoff = now - OMP_MAX_AGE_DAYS * DAY
+    roots = [home / ".omp" / "agent" / "sessions", home / ".omp" / "agent" / "blobs"]
+    any_root = False
+    for root in roots:
+        root_st = lstat_real_dir(root)
+        if root_st is None:
+            continue
+        any_root = True
+        root_dev = root_st.st_dev
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            dst = lstat_real_dir(Path(dirpath))
+            if dst is None or dst.st_dev != root_dev:
+                dirnames[:] = []
+                continue
+            kept_dirs: list[str] = []
+            for dname in dirnames:
+                d_st = lstat_real_dir(Path(dirpath) / dname)
+                if d_st is not None and d_st.st_dev == root_dev:
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in filenames:
+                fpath = Path(dirpath) / fname
+                try:
+                    fst = os.lstat(fpath)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(fst.st_mode) or fst.st_dev != root_dev:
+                    continue
+                if fst.st_mtime >= cutoff:
+                    continue
+                if in_use.is_in_use(fpath):
+                    res.skipped_open += 1
+                    continue
+                if not dry_run:
+                    try:
+                        os.unlink(fpath)
+                    except OSError as exc:
+                        res.failed = True
+                        print(f"[omp] failed to remove {fpath}: {exc}", file=sys.stderr)
+                        continue
+                record_item(res, str(fpath), fst.st_size, dry_run)
+        rmdir_empty_dirs(root, root_dev, in_use, dry_run)
+    if not any_root:
+        res.note = "skipped (no ~/.omp/agent/{sessions,blobs})"
+    return res
+
+
+def step_codex(codex_home: Path, now: float, in_use: InUseIndex, dry_run: bool) -> StepResult:
+    res = StepResult("codex")
+    sessions = codex_home / "sessions"
+    root_st = lstat_real_dir(sessions)
+    if root_st is None:
+        res.note = "skipped (no sessions dir)"
+        return res
+    root_dev = root_st.st_dev
+    cutoff = now - CODEX_MAX_AGE_DAYS * DAY
+
+    candidates: list[tuple[float, Path, int]] = []
+    for dirpath, dirnames, filenames in os.walk(sessions, topdown=True, followlinks=False):
+        dst = lstat_real_dir(Path(dirpath))
+        if dst is None or dst.st_dev != root_dev:
+            dirnames[:] = []
+            continue
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            d_st = lstat_real_dir(Path(dirpath) / dname)
+            if d_st is not None and d_st.st_dev == root_dev:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if not (fname.startswith("rollout-") and fname.endswith(".jsonl")):
+                continue
+            fpath = Path(dirpath) / fname
+            try:
+                fst = os.lstat(fpath)
+            except OSError:
+                continue
+            if not stat.S_ISREG(fst.st_mode) or fst.st_dev != root_dev:
+                continue
+            candidates.append((fst.st_mtime, fpath, fst.st_size))
+
+    candidates.sort(key=lambda item: (item[0], str(item[1])), reverse=True)
+    for mtime, fpath, size in candidates[CODEX_KEEP_NEWEST:]:
+        if mtime >= cutoff:
+            continue
+        if in_use.is_in_use(fpath):
+            res.skipped_open += 1
+            continue
+        if not dry_run:
+            try:
+                os.unlink(fpath)
+            except OSError as exc:
+                res.failed = True
+                print(f"[codex] failed to remove {fpath}: {exc}", file=sys.stderr)
+                continue
+        record_item(res, str(fpath), size, dry_run)
+
+    rmdir_empty_dirs(sessions, root_dev, in_use, dry_run)
+    return res
+
+
+def step_claude(claude_home: Path, now: float, in_use: InUseIndex, dry_run: bool) -> StepResult:
+    res = StepResult("claude")
+    projects = claude_home / "projects"
+    root_st = lstat_real_dir(projects)
+    if root_st is None:
+        res.note = "skipped (no projects dir)"
+        return res
+    root_dev = root_st.st_dev
+    cutoff = now - CLAUDE_MAX_AGE_DAYS * DAY
+
+    try:
+        proj_entries = sorted(os.scandir(projects), key=lambda e: e.name)
+    except OSError as exc:
+        res.failed = True
+        res.note = f"failed: {exc}"
+        return res
+
+    for proj_entry in proj_entries:
+        if not is_headless_claude_project(proj_entry.name):
+            continue
+        proj_dir = Path(proj_entry.path)
+        proj_st = lstat_real_dir(proj_dir)
+        if proj_st is None or proj_st.st_dev != root_dev:
+            continue
+        try:
+            items = sorted(os.scandir(proj_dir), key=lambda e: e.name)
+        except OSError as exc:
+            res.failed = True
+            print(f"[claude] failed to list {proj_dir}: {exc}", file=sys.stderr)
+            continue
+
+        for entry in items:
+            if not entry.name.endswith(".jsonl"):
+                continue
+            fpath = Path(entry.path)
+            try:
+                fst = os.lstat(fpath)
+            except OSError:
+                continue
+            if not stat.S_ISREG(fst.st_mode) or fst.st_dev != root_dev:
+                continue
+            if fst.st_mtime >= cutoff:
+                continue
+            if in_use.is_in_use(fpath):
+                res.skipped_open += 1
+                continue
+
+            stem = entry.name[:-6]
+            sibling: Path | None = None
+            sib_bytes = 0
+            if stem and stem not in (".", "..") and "/" not in stem:
+                cand = proj_dir / stem
+                sib_st = lstat_real_dir(cand)
+                if sib_st is not None:
+                    if sib_st.st_dev != root_dev:
+                        continue
+                    if in_use.is_in_use(cand):
+                        res.skipped_open += 1
+                        continue
+                    sib_newest, sib_bytes, sib_cross = tree_stats(cand, root_dev)
+                    if sib_cross or sib_newest >= cutoff:
+                        continue
+                    sibling = cand
+
+            if sibling is not None:
+                if not dry_run:
+                    try:
+                        shutil.rmtree(sibling)
+                    except OSError as exc:
+                        res.failed = True
+                        print(f"[claude] failed to remove {sibling}: {exc}", file=sys.stderr)
+                        continue
+                record_item(res, str(sibling), sib_bytes, dry_run)
+
+            if not dry_run:
+                try:
+                    os.unlink(fpath)
+                except OSError as exc:
+                    res.failed = True
+                    print(f"[claude] failed to remove {fpath}: {exc}", file=sys.stderr)
+                    continue
+            record_item(res, str(fpath), fst.st_size, dry_run)
+
+    return res
+
+
+def collect_expired_agy_uuids(agent_runs_dir: Path, now: float) -> set[str]:
+    """Return agy child session UUIDs recorded by agent-run whose runs ended >7 days ago."""
+    root_st = lstat_real_dir(agent_runs_dir)
+    if root_st is None:
+        return set()
+    root_dev = root_st.st_dev
+    cutoff = now - AGY_MAX_AGE_DAYS * DAY
+    eligible: set[str] = set()
+    protected: set[str] = set()
+
+    try:
+        entries = list(os.scandir(agent_runs_dir))
+    except OSError:
+        return set()
+
+    import json
+
+    for entry in entries:
+        run_dir = Path(entry.path)
+        run_st = lstat_real_dir(run_dir)
+        if run_st is None or run_st.st_dev != root_dev:
+            continue
+        meta_path = run_dir / "meta.json"
+        try:
+            mst = os.lstat(meta_path)
+            if not stat.S_ISREG(mst.st_mode) or mst.st_dev != root_dev:
+                continue
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+
+        parent = meta.get("parent")
+        if isinstance(parent, dict) and parent.get("harness") == "agy":
+            psid = parent.get("session_id")
+            if isinstance(psid, str) and UUID_RE.fullmatch(psid):
+                protected.add(psid)
+
+        child = meta.get("child")
+        if not isinstance(child, dict) or child.get("harness") != "agy":
+            continue
+        sid = child.get("session_id")
+        if not isinstance(sid, str) or not UUID_RE.fullmatch(sid):
+            continue
+
+        state = meta.get("state")
+        if state == "running":
+            protected.add(sid)
+            continue
+
+        stamp = meta.get("ended_at")
+        if not stamp and state == "abandoned":
+            stamp = meta.get("started_at")
+        ended_ts = parse_iso_ts(stamp)
+        if ended_ts is None or ended_ts >= cutoff:
+            protected.add(sid)
+            continue
+        eligible.add(sid)
+
+    return eligible - protected
+
+
+def step_agy(
+    agent_runs_dir: Path,
+    agy_home: Path,
+    now: float,
+    in_use: InUseIndex,
+    dry_run: bool,
+) -> StepResult:
+    res = StepResult("antigravity")
+    if lstat_real_dir(agy_home) is None:
+        res.note = "skipped (no antigravity-cli dir)"
+        return res
+
+    target_uuids = collect_expired_agy_uuids(agent_runs_dir, now)
+    if not target_uuids:
+        res.note = "no expired agent-run agy sessions"
+        return res
+
+    conv_dir = agy_home / "conversations"
+    conv_st = lstat_real_dir(conv_dir)
+    if conv_st is not None:
+        conv_dev = conv_st.st_dev
+        try:
+            conv_entries = sorted(os.scandir(conv_dir), key=lambda e: e.name)
+        except OSError as exc:
+            res.failed = True
+            print(f"[antigravity] failed to list {conv_dir}: {exc}", file=sys.stderr)
+            conv_entries = []
+        for entry in conv_entries:
+            if len(entry.name) < 36 or entry.name[:36] not in target_uuids:
+                continue
+            path = Path(entry.path)
+            try:
+                est = os.lstat(path)
+            except OSError:
+                continue
+            if est.st_dev != conv_dev or stat.S_ISLNK(est.st_mode):
+                continue
+            if in_use.is_in_use(path):
+                res.skipped_open += 1
+                continue
+            if stat.S_ISREG(est.st_mode):
+                if not dry_run:
+                    try:
+                        os.unlink(path)
+                    except OSError as exc:
+                        res.failed = True
+                        print(f"[antigravity] failed to remove {path}: {exc}", file=sys.stderr)
+                        continue
+                record_item(res, str(path), est.st_size, dry_run)
+            elif stat.S_ISDIR(est.st_mode):
+                _, size, cross_dev = tree_stats(path, conv_dev)
+                if cross_dev:
+                    continue
+                if not dry_run:
+                    try:
+                        shutil.rmtree(path)
+                    except OSError as exc:
+                        res.failed = True
+                        print(f"[antigravity] failed to remove {path}: {exc}", file=sys.stderr)
+                        continue
+                record_item(res, str(path), size, dry_run)
+
+    brain_dir = agy_home / "brain"
+    brain_st = lstat_real_dir(brain_dir)
+    if brain_st is not None:
+        brain_dev = brain_st.st_dev
+        for uuid in sorted(target_uuids):
+            target = brain_dir / uuid
+            tst = lstat_real_dir(target)
+            if tst is None or tst.st_dev != brain_dev:
+                continue
+            if in_use.is_in_use(target):
+                res.skipped_open += 1
+                continue
+            _, size, cross_dev = tree_stats(target, brain_dev)
+            if cross_dev:
+                continue
+            if not dry_run:
+                try:
+                    shutil.rmtree(target)
+                except OSError as exc:
+                    res.failed = True
+                    print(f"[antigravity] failed to remove {target}: {exc}", file=sys.stderr)
+                    continue
+            record_item(res, str(target), size, dry_run)
+
+    return res
+
+
+def step_council(council_dir: Path, now: float, in_use: InUseIndex, dry_run: bool) -> StepResult:
+    res = StepResult("council")
+    root_st = lstat_real_dir(council_dir)
+    if root_st is None:
+        res.note = "skipped (no council dir)"
+        return res
+    root_dev = root_st.st_dev
+    cutoff = now - COUNCIL_TREE_MAX_AGE_DAYS * DAY
+
+    try:
+        runs = sorted(os.scandir(council_dir), key=lambda e: e.name)
+    except OSError as exc:
+        res.failed = True
+        res.note = f"failed: {exc}"
+        return res
+
+    for run_entry in runs:
+        run_dir = Path(run_entry.path)
+        run_st = lstat_real_dir(run_dir)
+        if run_st is None or run_st.st_dev != root_dev:
+            continue
+        try:
+            children = sorted(os.scandir(run_dir), key=lambda e: e.name)
+        except OSError as exc:
+            res.failed = True
+            print(f"[council] failed to list {run_dir}: {exc}", file=sys.stderr)
+            continue
+        for child in children:
+            if not child.name.startswith("tree-r"):
+                continue
+            tree_dir = Path(child.path)
+            tst = lstat_real_dir(tree_dir)
+            if tst is None or tst.st_dev != root_dev:
+                continue
+            if in_use.is_in_use(tree_dir):
+                res.skipped_open += 1
+                continue
+            newest, size, cross_dev = tree_stats(tree_dir, root_dev)
+            if cross_dev or newest >= cutoff:
+                continue
+            if not dry_run:
+                try:
+                    shutil.rmtree(tree_dir)
+                except OSError as exc:
+                    res.failed = True
+                    print(f"[council] failed to remove {tree_dir}: {exc}", file=sys.stderr)
+                    continue
+            record_item(res, str(tree_dir), size, dry_run)
+
+    return res
+
+
+def step_uv_cache(
+    home: Path,
+    cache_home: Path,
+    stamp_dir: Path,
+    now: float,
+    dry_run: bool,
+) -> StepResult:
+    res = StepResult("uv-cache")
+    binary = shutil.which("uv")
+    if not binary:
+        res.note = "skipped (uv not installed)"
+        return res
+    stamp = stamp_dir / "uv-cache-prune.stamp"
+    if not is_weekly_due(stamp, now):
+        res.note = "skipped (ran within 7d)"
+        return res
+    if dry_run:
+        res.note = "would run: uv cache prune"
+        return res
+    uv_cache_dir = Path(os.environ.get("UV_CACHE_DIR") or (cache_home / "uv")).expanduser()
+    before = safe_dir_size(uv_cache_dir)
+    try:
+        proc = subprocess.run(
+            [binary, "cache", "prune"],
+            cwd=home if home.is_dir() else None,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        res.failed = True
+        res.note = f"failed: {exc}"
+        return res
+    if proc.returncode != 0:
+        res.failed = True
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        res.note = f"failed (rc={proc.returncode}): {detail}"
+        return res
+    after = safe_dir_size(uv_cache_dir)
+    res.freed_bytes = max(0, before - after)
+    write_stamp(stamp, now)
+    res.note = f"pruned (freed {fmt_bytes(res.freed_bytes)})"
+    return res
+
+
+def step_go_cache(
+    home: Path,
+    cache_home: Path,
+    in_use: InUseIndex,
+    dry_run: bool,
+    limit_bytes: int = GO_CACHE_LIMIT_BYTES,
+) -> StepResult:
+    res = StepResult("go-cache")
+    binary = shutil.which("go")
+    if not binary:
+        res.note = "skipped (go not installed)"
+        return res
+    gocache_env = os.environ.get("GOCACHE")
+    if gocache_env == "off":
+        res.note = "skipped (GOCACHE=off)"
+        return res
+    go_cache_dir = Path(gocache_env).expanduser() if gocache_env else (cache_home / "go-build")
+    if lstat_real_dir(go_cache_dir) is None:
+        res.note = "skipped (no go-build cache dir)"
+        return res
+    before = safe_dir_size(go_cache_dir)
+    if before <= limit_bytes:
+        res.note = f"skipped ({fmt_bytes(before)} <= {fmt_bytes(limit_bytes)})"
+        return res
+    if in_use.is_in_use(go_cache_dir):
+        res.skipped_open += 1
+        res.note = "skipped (go-build in use)"
+        return res
+    if dry_run:
+        res.note = f"would run: go clean -cache ({fmt_bytes(before)} > {fmt_bytes(limit_bytes)})"
+        return res
+    try:
+        proc = subprocess.run(
+            [binary, "clean", "-cache"],
+            cwd=home if home.is_dir() else None,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        res.failed = True
+        res.note = f"failed: {exc}"
+        return res
+    if proc.returncode != 0:
+        res.failed = True
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        res.note = f"failed (rc={proc.returncode}): {detail}"
+        return res
+    after = safe_dir_size(go_cache_dir)
+    res.freed_bytes = max(0, before - after)
+    res.note = f"cleaned (freed {fmt_bytes(res.freed_bytes)})"
+    return res
+
+
+def step_mise_prune(
+    home: Path,
+    stamp_dir: Path,
+    now: float,
+    dry_run: bool,
+) -> StepResult:
+    res = StepResult("mise-prune")
+    binary = shutil.which("mise")
+    if not binary:
+        res.note = "skipped (mise not installed)"
+        return res
+    stamp = stamp_dir / "mise-prune.stamp"
+    if not is_weekly_due(stamp, now):
+        res.note = "skipped (ran within 7d)"
+        return res
+    if dry_run:
+        res.note = "would run: mise prune --yes"
+        return res
+    mise_data = Path(os.environ.get("MISE_DATA_DIR") or (home / ".local" / "share" / "mise")).expanduser()
+    installs_dir = mise_data / "installs"
+    before = safe_dir_size(installs_dir)
+    try:
+        proc = subprocess.run(
+            [binary, "prune", "--yes"],
+            cwd=home if home.is_dir() else None,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        res.failed = True
+        res.note = f"failed: {exc}"
+        return res
+    if proc.returncode != 0:
+        res.failed = True
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        res.note = f"failed (rc={proc.returncode}): {detail}"
+        return res
+    after = safe_dir_size(installs_dir)
+    res.freed_bytes = max(0, before - after)
+    write_stamp(stamp, now)
+    res.note = f"pruned (freed {fmt_bytes(res.freed_bytes)})"
+    return res
+
+
+def log_step(res: StepResult, dry_run: bool) -> None:
+    for line in res.items:
+        print(f"[{res.name}] {line}")
+    if res.removed > len(res.items):
+        print(f"[{res.name}] ... ({res.removed - len(res.items)} more)")
+    parts: list[str] = []
+    if res.note:
+        parts.append(res.note)
+    if res.removed or not res.note:
+        verb = "would remove" if dry_run else "removed"
+        parts.append(f"{verb} {res.removed} item(s), freed {fmt_bytes(res.freed_bytes)}")
+    if res.skipped_open:
+        parts.append(f"skipped {res.skipped_open} in-use")
+    stream = sys.stderr if res.failed else sys.stdout
+    print(f"[{res.name}] {'; '.join(parts)}", file=stream)
+
+
+def run_all(
+    *,
+    dry_run: bool = False,
+    home: Path | None = None,
+    now: float | None = None,
+    proc_root: Path | str | None = None,
+    go_cache_limit_bytes: int | None = None,
+) -> list[StepResult]:
+    home = (home or Path.home()).expanduser()
+    now = time.time() if now is None else now
+    if proc_root is None:
+        proc_root = os.environ.get("NOUS_DISK_HYGIENE_PROC", "/proc")
+    if go_cache_limit_bytes is None:
+        env_limit = os.environ.get("NOUS_DISK_HYGIENE_GO_CACHE_LIMIT_BYTES")
+        go_cache_limit_bytes = int(env_limit) if env_limit else GO_CACHE_LIMIT_BYTES
+
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or (home / ".local" / "state")).expanduser()
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or (home / ".cache")).expanduser()
+    agent_runs_dir = Path(os.environ.get("AGENT_RUN_HOME") or (home / ".local" / "state" / "agent-runs")).expanduser()
+    codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
+    claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser()
+    agy_home = Path(os.environ.get("AGENT_RUN_AGY_HOME") or (home / ".gemini" / "antigravity-cli")).expanduser()
+    council_dir = state_home / "council"
+    stamp_dir = state_home / "nous-disk-hygiene"
+
+    in_use = InUseIndex.scan(proc_root)
+
+    steps = [
+        ("agent-run-gc", lambda: step_agent_run_gc(dry_run)),
+        ("omp", lambda: step_omp(home, now, in_use, dry_run)),
+        ("codex", lambda: step_codex(codex_home, now, in_use, dry_run)),
+        ("claude", lambda: step_claude(claude_home, now, in_use, dry_run)),
+        ("antigravity", lambda: step_agy(agent_runs_dir, agy_home, now, in_use, dry_run)),
+        ("council", lambda: step_council(council_dir, now, in_use, dry_run)),
+        ("uv-cache", lambda: step_uv_cache(home, cache_home, stamp_dir, now, dry_run)),
+        ("go-cache", lambda: step_go_cache(home, cache_home, in_use, dry_run, go_cache_limit_bytes)),
+        ("mise-prune", lambda: step_mise_prune(home, stamp_dir, now, dry_run)),
+    ]
+
+    results: list[StepResult] = []
+    for name, fn in steps:
+        try:
+            res = fn()
+        except Exception as exc:
+            res = StepResult(name=name, failed=True, note=f"unexpected error: {exc}")
+        log_step(res, dry_run)
+        results.append(res)
+
+    total_freed = sum(r.freed_bytes for r in results)
+    total_removed = sum(r.removed for r in results)
+    failed = [r.name for r in results if r.failed]
+    suffix = " (dry-run)" if dry_run else ""
+    fail_note = f", failed: {', '.join(failed)}" if failed else ""
+    print(f"[summary] {total_removed} item(s), freed {fmt_bytes(total_freed)}{fail_note}{suffix}")
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="report actions without deleting or running cache pruners")
+    args = parser.parse_args(argv)
+    results = run_all(dry_run=args.dry_run)
+    return 1 if any(r.failed for r in results) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

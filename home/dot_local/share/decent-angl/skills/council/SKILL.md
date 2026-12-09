@@ -61,7 +61,8 @@ each seat's brief and evidence in its own directory under `<run>/seats/<seat>-rN
 (and each tiebreak in `<run>/tiebreak-K/`), never passing `<run>` itself as
 `--add-dir`, so no seat can read `ledger.md`, other seats' files, or prior
 results. For visual work, add captures from the frozen tree and concrete layout
-checks. One concern per council; for mixed work, suggest splitting it.
+checks. One concern per council; for mixed work, suggest splitting it. Put renders and media
+under `/srv/workspaces/media`, not `~/.local/state/council/`.
 
 Round 0 is an optional design question before code exists: one independent
 pass per seat with the round-0 schema (approach, objection, cut). A design-only

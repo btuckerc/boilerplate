@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily root-filesystem hygiene on nous (agent scratch, transcripts, caches)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/nous-disk-hygiene
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+Nice=19
+IOSchedulingClass=idle

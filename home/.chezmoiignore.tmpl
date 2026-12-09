@@ -200,10 +200,13 @@ Applications/Codex Third.app/**
 !.config/decent-angl/glkvm.toml
 !.config/systemd/user/glkvm.service
 !.local/bin/nous-git-mirror
+!.local/bin/nous-disk-hygiene
 !.config/systemd
 !.config/systemd/user
 !.config/systemd/user/nous-git-mirror.service
 !.config/systemd/user/nous-git-mirror.timer
+!.config/systemd/user/nous-disk-hygiene.service
+!.config/systemd/user/nous-disk-hygiene.timer
 !.config/systemd/user/omp-chrome-reaper.service
 !.config/systemd/user/omp-chrome-reaper.timer
 !.local/share
@@ -225,8 +228,11 @@ Applications/Codex Third.app/**
 hearth
 hearth/**
 .local/bin/nous-git-mirror
+.local/bin/nous-disk-hygiene
 .config/systemd/user/nous-git-mirror.service
 .config/systemd/user/nous-git-mirror.timer
+.config/systemd/user/nous-disk-hygiene.service
+.config/systemd/user/nous-disk-hygiene.timer
 .config/systemd/user/omp-chrome-reaper.service
 .config/systemd/user/omp-chrome-reaper.timer
 {{- end }}

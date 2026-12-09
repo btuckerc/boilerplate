@@ -15458,3 +15458,202 @@ def test_run_has_live_child_ignores_pre_reboot_pgid_fallback(repo, environment, 
         with contextlib.suppress(ProcessLookupError):
             os.kill(helper_pid, signal.SIGKILL)
         reaper.wait(timeout=10)
+
+
+def test_gc_scratch_only_recovers_after_mid_sweep_sigterm_and_sigkill(environment, tmp_path):
+    env, _ = environment
+    runs_root = Path(env["AGENT_RUN_HOME"])
+    runs_root.mkdir(parents=True)
+    codex_home = Path(env["CODEX_HOME"])
+    claude_home = Path(env["CLAUDE_CONFIG_DIR"])
+    agy_dir = Path(env["AGENT_RUN_AGY_HOME"])
+
+    def verified_block(*, with_tools=False):
+        v = runner.blank_verification()
+        v.update(model_ok=True, effort_ok=True, sandbox_ok=True)
+        if with_tools:
+            v["tools_ok"] = True
+        return v
+
+    # --- 1. SIGKILL mid-removal of child/tmp (with read-only subdirs) ---
+    cid_tmp = "e1111111-1111-4111-8111-111111111111"
+    tmp_rollout = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T01-00-00-{cid_tmp}.jsonl"
+    tmp_rollout.parent.mkdir(parents=True, exist_ok=True)
+    tmp_rollout.write_bytes(b"t" * 4096)
+    r_tmp, m_tmp = _make_synthetic_run(runs_root, "20261101T010000-sol-kill-tmp", lane="sol", state="ok", ended_days_ago=10)
+    m_tmp["child"] = {
+        "harness": "codex", "session_id": cid_tmp,
+        "transcript_path": str(tmp_rollout.resolve()), "transcript_verified": True,
+    }
+    (r_tmp / "meta.json").write_text(json.dumps(m_tmp))
+    tmp_root = r_tmp / "child/tmp"
+    for i in range(6):
+        sub = tmp_root / f"dir_{i}"
+        sub.mkdir(parents=True, exist_ok=True)
+        for j in range(5):
+            (sub / f"file_{j}.bin").write_bytes(b"x" * 256)
+        if i % 2 == 0:
+            os.chmod(sub, 0o500)
+
+    def run_interrupted_gc(hook_code: str) -> subprocess.CompletedProcess:
+        script = f"""
+import importlib.machinery, importlib.util, os, signal, sys
+loader = importlib.machinery.SourceFileLoader("agent_run_under_test", {str(RUN)!r})
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[loader.name] = mod
+loader.exec_module(mod)
+{hook_code}
+raise SystemExit(mod.main(["gc", "--scratch-only", "--older-than", "1"]))
+"""
+        return subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+
+    # Kill with SIGKILL after unlinking 5 files inside child/tmp.
+    p1 = run_interrupted_gc(
+        """
+real_unlink = os.unlink
+count = 0
+def killing_unlink(path, *args, **kwargs):
+    global count
+    real_unlink(path, *args, **kwargs)
+    if str(path).startswith("file_"):
+        count += 1
+        if count >= 5:
+            os.kill(os.getpid(), signal.SIGKILL)
+os.unlink = killing_unlink
+"""
+    )
+    assert p1.returncode == -signal.SIGKILL
+    remaining_files = [p for p in tmp_root.rglob("file_*.bin")]
+    assert tmp_root.is_dir() and 0 < len(remaining_files) < 30
+    assert tmp_rollout.is_file()
+    assert not json.loads((r_tmp / "meta.json").read_text()).get("transcripts_pruned_at")
+
+    # Next sweep finishes removing the partially deleted child/tmp and prunes the transcript.
+    res1 = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+    assert res1.returncode == 0, res1.stdout + res1.stderr
+    assert not tmp_root.exists()
+    assert not tmp_rollout.exists()
+    assert json.loads((r_tmp / "meta.json").read_text()).get("transcripts_pruned_at")
+
+    # --- 2. SIGTERM after transcript deleted, BEFORE transcripts_pruned_at is written (modern + legacy) ---
+    cid_mod = "e2222222-2222-4222-8222-222222222222"
+    mod_rollout = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T02-00-00-{cid_mod}.jsonl"
+    mod_rollout.write_bytes(b"m" * 4096)
+    r_mod, m_mod = _make_synthetic_run(runs_root, "20261101T020000-sol-term-mod", lane="sol", state="ok", ended_days_ago=10)
+    m_mod["child"] = {
+        "harness": "codex", "session_id": cid_mod,
+        "transcript_path": str(mod_rollout.resolve()), "transcript_verified": True,
+    }
+    (r_mod / "meta.json").write_text(json.dumps(m_mod))
+
+    cid_leg_codex = "e3333333-3333-4333-8333-333333333333"
+    leg_rollout = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T03-00-00-{cid_leg_codex}.jsonl"
+    leg_rollout.write_bytes(b"l" * 4096)
+    r_leg_codex, m_leg_codex = _make_synthetic_run(runs_root, "20261101T030000-sol-term-leg", lane="sol", state="ok", ended_days_ago=10)
+    m_leg_codex["verification"] = verified_block()
+    m_leg_codex["child"] = {
+        "harness": "codex", "session_id": cid_leg_codex,
+        "transcript_path": str(leg_rollout.resolve()),
+    }
+    (r_leg_codex / "meta.json").write_text(json.dumps(m_leg_codex))
+
+    # Interrupt right when atomic_json attempts to record transcripts_pruned_at for r_mod, then again for r_leg_codex.
+    for target_rollout, target_run in ((mod_rollout, r_mod), (leg_rollout, r_leg_codex)):
+        p_term = run_interrupted_gc(
+            f"""
+real_atomic_json = mod.atomic_json
+def killing_atomic_json(path, value):
+    if isinstance(value, dict) and value.get("run") == {target_run.name!r} and value.get("transcripts_pruned_at"):
+        os.kill(os.getpid(), signal.SIGTERM)
+    return real_atomic_json(path, value)
+mod.atomic_json = killing_atomic_json
+"""
+        )
+        assert p_term.returncode == -signal.SIGTERM
+        assert not target_rollout.exists()
+        assert not json.loads((target_run / "meta.json").read_text()).get("transcripts_pruned_at")
+
+    # --- 3. Mid-transcript SIGKILL/SIGTERM on multi-artifact legacy Claude and Agy runs ---
+    # Legacy Claude: <sid>.jsonl already deleted, <sid>/ partially removed before kill.
+    cid_claude = "e4444444-4444-4444-8444-444444444444"
+    claude_proj = claude_home / "projects/-srv-repo"
+    claude_proj.mkdir(parents=True, exist_ok=True)
+    claude_jsonl = claude_proj / f"{cid_claude}.jsonl"
+    claude_jsonl.write_bytes(b"c" * 4096)
+    claude_sib = claude_proj / cid_claude
+    claude_sib.mkdir()
+    (claude_sib / "a.txt").write_bytes(b"a" * 1024)
+    (claude_sib / "b.txt").write_bytes(b"b" * 1024)
+    r_claude, m_claude = _make_synthetic_run(runs_root, "20261101T040000-ask-kill-claude", lane="ask", state="ok", ended_days_ago=10)
+    m_claude["verification"] = verified_block(with_tools=True)
+    m_claude["child"] = {"harness": "claude", "session_id": cid_claude, "transcript_path": str(claude_jsonl.resolve())}
+    (r_claude / "meta.json").write_text(json.dumps(m_claude))
+
+    p_claude = run_interrupted_gc(
+        """
+real_unlink = os.unlink
+def killing_unlink(path, *args, **kwargs):
+    real_unlink(path, *args, **kwargs)
+    if str(path) == "a.txt":
+        os.kill(os.getpid(), signal.SIGKILL)
+os.unlink = killing_unlink
+"""
+    )
+    assert p_claude.returncode == -signal.SIGKILL
+    assert not claude_jsonl.exists()
+    assert not (claude_sib / "a.txt").exists()
+    assert (claude_sib / "b.txt").is_file()
+    assert not json.loads((r_claude / "meta.json").read_text()).get("transcripts_pruned_at")
+
+    # Legacy Agy: brain/<sid>/.system_generated/logs/transcript.jsonl deleted, brain/<sid> & conversations/*.db* remain.
+    cid_agy = "e5555555-5555-4555-8555-555555555555"
+    agy_brain = agy_dir / "brain" / cid_agy
+    agy_log = agy_brain / ".system_generated/logs/transcript.jsonl"
+    agy_log.parent.mkdir(parents=True, exist_ok=True)
+    agy_log.write_bytes(b"a" * 4096)
+    agy_extra = agy_brain / "keep_til_resume.bin"
+    agy_extra.write_bytes(b"k" * 2048)
+    agy_db = agy_dir / "conversations" / f"{cid_agy}.db"
+    agy_wal = agy_dir / "conversations" / f"{cid_agy}.db-wal"
+    agy_db.parent.mkdir(parents=True, exist_ok=True)
+    agy_db.write_bytes(b"d" * 2048)
+    agy_wal.write_bytes(b"w" * 2048)
+    r_agy, m_agy = _make_synthetic_run(runs_root, "20261101T050000-neon-term-agy", lane="neon", state="ok", ended_days_ago=10)
+    m_agy["verification"] = verified_block(with_tools=True)
+    m_agy["child"] = {"harness": "agy", "session_id": cid_agy, "transcript_path": str(agy_log.resolve())}
+    (r_agy / "meta.json").write_text(json.dumps(m_agy))
+
+    p_agy = run_interrupted_gc(
+        """
+real_unlink = os.unlink
+def killing_unlink(path, *args, **kwargs):
+    real_unlink(path, *args, **kwargs)
+    if str(path) == "transcript.jsonl":
+        os.kill(os.getpid(), signal.SIGTERM)
+os.unlink = killing_unlink
+"""
+    )
+    assert p_agy.returncode == -signal.SIGTERM
+    assert not agy_log.exists()
+    assert agy_brain.is_dir() and agy_db.is_file() and agy_wal.is_file()
+    assert not json.loads((r_agy / "meta.json").read_text()).get("transcripts_pruned_at")
+
+    # Next clean sweep finishes all partially-removed artifacts and marks already-deleted transcripts pruned without errors.
+    res_finish = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+    assert res_finish.returncode == 0, res_finish.stdout + res_finish.stderr
+    assert res_finish.stderr == ""
+    assert not claude_sib.exists()
+    assert not agy_brain.exists() and not agy_db.exists() and not agy_wal.exists()
+    all_runs = [r_tmp, r_mod, r_leg_codex, r_claude, r_agy]
+    for r in all_runs:
+        data = json.loads((r / "meta.json").read_text())
+        assert data.get("transcripts_pruned_at"), f"missing transcripts_pruned_at for {r.name}"
+
+    # Final sweep is strictly idempotent: nothing retried, zero output, zero meta rewrites.
+    mtimes_after = {r: (r / "meta.json").stat().st_mtime_ns for r in all_runs}
+    res_again = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+    assert res_again.returncode == 0, res_again.stdout + res_again.stderr
+    assert res_again.stdout == "" and res_again.stderr == ""
+    for r, before in mtimes_after.items():
+        assert (r / "meta.json").stat().st_mtime_ns == before

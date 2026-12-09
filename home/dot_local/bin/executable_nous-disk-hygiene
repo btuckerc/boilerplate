@@ -26,6 +26,8 @@ DAY = 86400
 COUNCIL_TREE_MAX_AGE_DAYS = 3
 WEEKLY_DAYS = 7
 SUBPROCESS_TIMEOUT_SEC = 600
+AGENT_RUN_GC_TIMEOUT_SEC: float | None = None
+UV_LOCK_TIMEOUT_SEC = 60
 MAX_ITEM_LOGS = 20
 
 
@@ -344,7 +346,7 @@ def step_agent_run_gc(dry_run: bool) -> StepResult:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=SUBPROCESS_TIMEOUT_SEC,
+            timeout=AGENT_RUN_GC_TIMEOUT_SEC,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         res.failed = True
@@ -439,6 +441,27 @@ def step_council(council_dir: Path, now: float, in_use: InUseIndex, dry_run: boo
     return res
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _is_uv_cache_lock_error(stdout: str, stderr: str) -> bool:
+    """Return True when `uv cache prune` failed because another uv process holds the cache lock."""
+    text = _ANSI_ESCAPE_RE.sub("", f"{stderr}\n{stdout}")
+    normalized = re.sub(r"\s+", " ", text).strip().lower()
+    if not normalized:
+        return False
+    if re.search(r"timeout\b.*\bwaiting for lock\b", normalized):
+        return True
+    if re.search(r"error:.*(?:waiting for lock|lock timeout|uv_lock_timeout)", normalized):
+        return True
+    if "cache is currently in-use" in normalized:
+        if "error:" not in normalized:
+            return True
+        if re.search(r"error:.*(?:lock|in-use|in use|another uv process)", normalized):
+            return True
+    return False
+
+
 def step_uv_cache(
     home: Path,
     cache_home: Path,
@@ -460,10 +483,13 @@ def step_uv_cache(
         return res
     uv_cache_dir = Path(os.environ.get("UV_CACHE_DIR") or (cache_home / "uv")).expanduser()
     before = safe_dir_size(uv_cache_dir)
+    env = os.environ.copy()
+    env["UV_LOCK_TIMEOUT"] = str(UV_LOCK_TIMEOUT_SEC)
     try:
         proc = subprocess.run(
             [binary, "cache", "prune"],
             cwd=home if home.is_dir() else None,
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -474,6 +500,9 @@ def step_uv_cache(
         res.note = f"failed: {exc}"
         return res
     if proc.returncode != 0:
+        if _is_uv_cache_lock_error(proc.stdout, proc.stderr):
+            res.note = "skipped (cache in use by another uv process)"
+            return res
         res.failed = True
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
         res.note = f"failed (rc={proc.returncode}): {detail}"

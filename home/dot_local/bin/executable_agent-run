@@ -3031,7 +3031,7 @@ def _parse_harness_transcript_spec(harness, session_id, transcript_path):
     return {"harness": "agy", "base": base, "session_id": session_id}
 
 
-def _verify_harness_transcript_file(harness, session_id, transcript_path):
+def _verify_harness_transcript_file(harness, session_id, transcript_path, *, allow_missing=False):
     """Confirm the verified transcript sits directly in the harness dir as a regular file without symlinks."""
     try:
         spec = _parse_harness_transcript_spec(harness, session_id, transcript_path)
@@ -3048,14 +3048,17 @@ def _verify_harness_transcript_file(harness, session_id, transcript_path):
     try:
         with _open_nofollow_dir_chain(spec["base"], rel_dir) as fd:
             if fd is None:
-                return False
-            st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+                return allow_missing
+            try:
+                st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return allow_missing
             return stat.S_ISREG(st.st_mode)
     except (ValueError, OSError):
         return False
 
 
-def _transcript_verification_passes(harness, verification, child, *, state=None):
+def _transcript_verification_passes(harness, verification, child, *, state=None, allow_missing=False):
     """Shared predicate for run-owned transcript verification (used by verify_* and legacy GC)."""
     if state is not None and state not in {"ok", "blockers"}:
         return False
@@ -3074,7 +3077,9 @@ def _transcript_verification_passes(harness, verification, child, *, state=None)
         return False
     if verification.get("spawned_subagents") or verification.get("mcp_calls"):
         return False
-    return _verify_harness_transcript_file(harness, child.get("session_id"), child.get("transcript_path"))
+    return _verify_harness_transcript_file(
+        harness, child.get("session_id"), child.get("transcript_path"), allow_missing=allow_missing,
+    )
 
 
 def verify_codex(run, meta):
@@ -6045,7 +6050,9 @@ def _transcript_pruning_eligible(meta, *, now_ts, older_than=None):
         return False
     if "transcript_verified" in child:
         return child.get("transcript_verified") is True
-    return _transcript_verification_passes(harness, meta.get("verification"), child, state=state)
+    return _transcript_verification_passes(
+        harness, meta.get("verification"), child, state=state, allow_missing=True,
+    )
 
 
 def _gc_run_transcripts(meta, *, dry_run=False, proc_root=None):

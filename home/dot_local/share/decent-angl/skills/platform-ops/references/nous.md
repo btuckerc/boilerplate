@@ -218,15 +218,17 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     before staging (unless `--keep`). `events.jsonl` is kept (`council-yield`
     reads cost from it).
   - `nous-disk-hygiene.timer` (chezmoi user timer on `agent-host`, daily `03:30`
-    + up to 30 min jitter, `Persistent=true`, `Nice=19`, `IOSchedulingClass=idle`;
-    `~/.local/bin/nous-disk-hygiene`, skips open/cwd/exe/mapped paths via `/proc`,
-    removes fd-relative via `O_NOFOLLOW`):
-    1. `agent-run gc --scratch-only --older-than 1` (scratch >1 d; verified
-       run-owned child transcripts >7 d)
+    + up to 30 min jitter, `Persistent=true`, `TimeoutStartSec=infinity`,
+    `Nice=19`, `IOSchedulingClass=idle`; `~/.local/bin/nous-disk-hygiene`,
+    skips open/cwd/exe/mapped paths via `/proc`, removes fd-relative via
+    `O_NOFOLLOW`):
+    1. `agent-run gc --scratch-only --older-than 1` (no subprocess timeout;
+       scratch >1 d; verified run-owned child transcripts >7 d)
     2. `~/.local/state/council/*/tree-r*`: export dirs >3 d (put renders/media
        in `/srv/workspaces/media`, not council state)
-    3. Caches: `uv cache prune` weekly (never `--force`, stamp in
-       `~/.local/state/nous-disk-hygiene/`)
+    3. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
+       stamp in `~/.local/state/nous-disk-hygiene/`; skips without stamping if
+       the cache lock is busy so it retries next day)
   - journald (`/etc/systemd/journald.conf.d/99-nous-disk-guard.conf`):
     `SystemMaxUse=1G`, `SystemKeepFree=10G`, `MaxRetentionSec=30day`.
   - apt (`/etc/apt/apt.conf.d/90-nous-disk-guard.conf`):

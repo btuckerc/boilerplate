@@ -445,8 +445,9 @@ def test_dry_run_writes_nothing_and_idempotency(tmp_path):
 def test_systemd_units_council_skill_and_chezmoi_allowlist(tmp_path):
     service_text = SERVICE.read_text(encoding="utf-8")
     assert "Type=oneshot" in service_text
+    assert "TimeoutStartSec=infinity" in service_text
     assert "ExecStart=%h/.local/bin/nous-disk-hygiene" in service_text
-    assert "Nice=" in service_text
+    assert "Nice=19" in service_text
     assert "IOSchedulingClass=idle" in service_text
 
     timer_text = TIMER.read_text(encoding="utf-8")
@@ -671,3 +672,126 @@ def test_council_proc_scan_protects_exe_and_maps(tmp_path, monkeypatch):
     assert tree_maps.exists()
     assert tree_late_exe.exists()
     assert not tree_free.exists()
+
+
+def test_agent_run_gc_runs_without_short_timeout(tmp_path, monkeypatch):
+    mod = load_module()
+    assert mod.AGENT_RUN_GC_TIMEOUT_SEC is None
+
+    bin_dir = tmp_path / "bin"
+    make_stub(bin_dir, "agent-run", 'print("gc --scratch-only: 0 runs, 0 B freed")')
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+
+    seen_timeouts: list[object] = []
+    real_run = subprocess.run
+
+    def spy_run(*args, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout", "<omitted>"))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    res = mod.step_agent_run_gc(dry_run=False)
+    assert not res.failed
+    assert seen_timeouts == [None]
+
+
+def test_uv_cache_lock_timeout_skips_without_stamp_and_exits_zero(tmp_path, monkeypatch):
+    import fcntl
+
+    mod = load_module()
+    assert 0 < mod.UV_LOCK_TIMEOUT_SEC <= 120
+
+    bin_dir = tmp_path / "bin"
+    proc_dir = tmp_path / "proc"
+    calls_log = tmp_path / "uv_calls.jsonl"
+    make_stub(
+        bin_dir,
+        "uv",
+        f"""
+import json, os, sys
+with open({str(calls_log)!r}, "a") as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "timeout": os.environ.get("UV_LOCK_TIMEOUT")}}) + "\\n")
+mode = os.environ.get("UV_MODE", "ok")
+if mode == "lock_single":
+    print("Cache is currently in-use, waiting for other uv processes to finish (use `--force` to override)", file=sys.stderr)
+    print("error: Timeout (60s) when waiting for lock on `/home/tux/.cache/uv` at `.cache/uv/.lock`, is another uv process running? You can set `UV_LOCK_TIMEOUT` to increase the timeout.", file=sys.stderr)
+    sys.exit(2)
+if mode == "lock_wrapped":
+    print("Cache is currently in-use, waiting for other uv processes to finish (use `--force` to override)", file=sys.stderr)
+    print("error: Timeout (60s) when waiting for lock on\\n       `/home/tux/.cache/uv`\\n       at\\n       `/home/tux/.cache/uv/.lock`,\\n       is another uv process running? You can set `UV_LOCK_TIMEOUT` to increase\\n       the timeout.", file=sys.stderr)
+    sys.exit(2)
+if mode == "wait_then_real_error":
+    print("Cache is currently in-use, waiting for other uv processes to finish (use `--force` to override)", file=sys.stderr)
+    print("error: Failed to remove cache entry: Permission denied (os error 13)", file=sys.stderr)
+    sys.exit(2)
+if mode == "other_error":
+    print("error: unexpected disk error", file=sys.stderr)
+    sys.exit(2)
+""",
+    )
+
+    home = tmp_path / "home"
+    stamps = home / ".local/state/nous-disk-hygiene"
+    stamp_file = stamps / "uv-cache-prune.stamp"
+
+    # 1) Single-line lock timeout: UV_LOCK_TIMEOUT overridden to 60, skipped, no stamp, exit 0.
+    env_lock = make_env(tmp_path, bin_dir, proc_dir, UV_MODE="lock_single", UV_LOCK_TIMEOUT="300")
+    r_lock = subprocess.run([sys.executable, str(SCRIPT)], env=env_lock, capture_output=True, text=True)
+    assert r_lock.returncode == 0, r_lock.stderr
+    assert "[uv-cache] skipped (cache in use by another uv process)" in r_lock.stdout
+    assert "failed:" not in r_lock.stdout
+    assert r_lock.stderr == ""
+    assert not stamp_file.exists()
+    calls = [json.loads(line) for line in calls_log.read_text().splitlines()]
+    assert calls == [{"argv": ["cache", "prune"], "timeout": str(mod.UV_LOCK_TIMEOUT_SEC)}]
+
+    # 2) Wrapped multiline lock timeout (as emitted by uv on long paths): also skipped, no stamp, exit 0.
+    calls_log.unlink()
+    env_wrap = make_env(tmp_path, bin_dir, proc_dir, UV_MODE="lock_wrapped")
+    r_wrap = subprocess.run([sys.executable, str(SCRIPT)], env=env_wrap, capture_output=True, text=True)
+    assert r_wrap.returncode == 0, r_wrap.stderr
+    assert "[uv-cache] skipped (cache in use by another uv process)" in r_wrap.stdout
+    assert "failed:" not in r_wrap.stdout
+    assert not stamp_file.exists()
+
+    # 3) Waiting message followed by an unrelated error must stay a real failure (rc=1, no stamp).
+    env_real = make_env(tmp_path, bin_dir, proc_dir, UV_MODE="wait_then_real_error")
+    r_real = subprocess.run([sys.executable, str(SCRIPT)], env=env_real, capture_output=True, text=True)
+    assert r_real.returncode == 1
+    assert "Permission denied" in r_real.stderr
+    assert "failed: uv-cache" in r_real.stdout
+    assert not stamp_file.exists()
+
+    # 4) Generic non-lock error stays a failure (rc=1, no stamp).
+    env_other = make_env(tmp_path, bin_dir, proc_dir, UV_MODE="other_error")
+    r_other = subprocess.run([sys.executable, str(SCRIPT)], env=env_other, capture_output=True, text=True)
+    assert r_other.returncode == 1
+    assert "unexpected disk error" in r_other.stderr
+    assert "failed: uv-cache" in r_other.stdout
+    assert not stamp_file.exists()
+
+    # 5) Next run after lock clears retries immediately (no stamp was written), succeeds, and writes stamp.
+    calls_log.unlink()
+    env_ok = make_env(tmp_path, bin_dir, proc_dir, UV_MODE="ok")
+    r_ok = subprocess.run([sys.executable, str(SCRIPT)], env=env_ok, capture_output=True, text=True)
+    assert r_ok.returncode == 0, r_ok.stderr
+    assert stamp_file.exists()
+    assert [json.loads(line)["argv"] for line in calls_log.read_text().splitlines()] == [["cache", "prune"]]
+
+    # 6) End-to-end check against real uv if installed: flock on .lock triggers clean skip without stamp.
+    real_uv = shutil.which("uv")
+    if real_uv:
+        real_home = tmp_path / "real_uv_home"
+        real_cache = tmp_path / "real_uv_cache"
+        real_stamps = tmp_path / "real_uv_stamps"
+        real_home.mkdir()
+        real_cache.mkdir()
+        lock_file = real_cache / ".lock"
+        monkeypatch.setattr(mod, "UV_LOCK_TIMEOUT_SEC", 1)
+        monkeypatch.setenv("UV_CACHE_DIR", str(real_cache))
+        with open(lock_file, "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            res = mod.step_uv_cache(real_home, tmp_path, real_stamps, NOW, dry_run=False)
+        assert not res.failed
+        assert res.note == "skipped (cache in use by another uv process)"
+        assert not (real_stamps / "uv-cache-prune.stamp").exists()

@@ -254,7 +254,8 @@ including the stock-trained DFlash drafter and the base vision projector. It
 replaced the stock worker on 2026-10-09 for every local role (`nous`, `scout`,
 `sonic`, smol/commit/tiny, `nous-worker`); the stock preset is the rollback.
 
-Gate through the production router (`~/.local/state/gsq-eval/gate-rvn.sh`):
+Gate through the production router (historical script archived under
+`/srv/workspaces/archive/2026-12-09/.local/state/gsq-eval/gate-rvn.sh`):
 
 | Check | RVN Heretic | Stock UD-Q4_K_XL |
 | --- | ---: | ---: |
@@ -599,7 +600,7 @@ Rollback: delete the three drop-ins and `llama.slice`, reload, restart llama.
 ## Memory guard
 
 On 2026-09-28 nous froze for about 20 minutes (17:52–18:12 UTC). RAM and swap
-were full: RAM-backed `/tmp` held ~10 GiB of agent scratch, 11 `omp` sessions
+were full: then RAM-backed `/tmp` held ~10 GiB of agent scratch, 11 `omp` sessions
 held 8.6 GiB, and `llama-server` held 7.6 GiB of host prompt cache
 (`--cache-ram` defaults to 8192 MiB). The kernel OOM killer killed 32
 processes, mostly small Chrome processes, until it reached `llama-server`.
@@ -611,12 +612,12 @@ moves memory pressure onto agents (Astra council review, 2026-09-28). The
 in its own scope with `MemoryMax` at about 2x its measured peak and no CPU quota
 or swap limit, so it swaps before llama is chosen:
 
-- `nous-tmp-clean` (timer, every 15 minutes) removes top-level `/tmp` entries
-  owned by tux whose tree has not been modified for 12 h (2 h while
-  MemAvailable is below 25%). It keeps anything referenced by a live process
-  (cwd, fds, mappings, argv, environ), trees containing sockets, and
-  `tmux-`/`ssh-`/`systemd-private-`/dot entries. atime is ignored because
-  recursive greps refresh it. `nous-tmp-clean --dry-run` lists what it would remove.
+- `nous-tmp-clean` (timer, every 15 minutes) removes idle, unreferenced `/tmp`
+  entries owned by tux (including per-session dirs under `/tmp/claude-1000/` and
+  `/tmp/pytest-of-*/`) after 12 h unmodified, or 2 h when `MemAvailable < 25%`
+  or `/` is ≥ 85% full; see
+  `home/dot_local/share/decent-angl/skills/platform-ops/references/nous.md` § Disk
+  and retention for the full rules and `nous-tmp-clean --dry-run`.
 - `earlyoom` sends SIGTERM once available memory is at or below 5% and free
   swap at or below 10% (SIGKILL at 3% / 5%). It prefers chrome, pytest and
   compilers and avoids vLLM (`vllm`, `VLLM::EngineCor`), llama-server, sshd,
@@ -641,10 +642,9 @@ or swap limit, so it swaps before llama is chosen:
   zswap (`lzo`, `max_pool_percent=10`, shrinker on) compresses newly swapped
   pages in RAM first. It is persisted in `/etc/default/grub.d/99-nous-zswap.cfg`.
   Undo it live with `echo N | sudo tee /sys/module/zswap/parameters/enabled`.
-- `tmp.mount` is masked. After the next reboot, `/tmp` is ext4 on `/`: scratch
-  becomes reclaimable page cache instead of RAM-only shmem. Verify with
-  `findmnt -T /tmp`. Disk `/tmp` persists across reboots; the cleaner and
-  `tmpfiles` (10 d) age it, so watch free space on `/`.
+- `tmp.mount` is masked, so `/tmp` is ext4 on `/`: scratch is reclaimable page
+  cache instead of RAM-only shmem. Verify with `findmnt -T /tmp`. Disk `/tmp`
+  persists across reboots; `nous-tmp-clean` and `tmpfiles` (10 d) age it.
 
 swappiness stays 10. Since the 128 GB upgrade llama's prompt cache is 48 GiB
 (`cache-ram = 49152`, measured in the model evaluation, October 1).
@@ -670,6 +670,15 @@ ssh nous 'cd ~/memory-guard-stage && sudo install -m 0755 nous-tmp-clean /usr/lo
 ```
 
 Inspect: `journalctl -u nous-tmp-clean -u earlyoom`; `grep -E 'Zswap|Swap' /proc/meminfo`.
+
+## Disk and retention
+
+Partition layout, automated cleanup (`nous-tmp-clean.timer`,
+`nous-disk-hygiene.timer`, `agent-run` scratch cleanup, journald/apt drop-ins in
+`utils/nous/disk-guard/`), never-auto-removed state, relocated/archived paths
+(`/srv/models/hf-cache/hub`, `/srv/workspaces/archive/2026-12-09/`), and
+install/enable commands are documented in
+[nous.md](../home/dot_local/share/decent-angl/skills/platform-ops/references/nous.md#disk-and-retention).
 
 ## NIC guard
 

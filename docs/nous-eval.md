@@ -3,7 +3,8 @@
 `utils/nous/eval/nous-eval` measures local inference candidates (llama.cpp
 builds, backends and settings, other engines) against production on the
 R9700 and says whether a candidate is better, worse or not distinguishable.
-It replaced the per-round scripts in `~/.local/state/gsq-eval/`; the older
+It replaced the per-round scripts formerly in `~/.local/state/gsq-eval/`
+(archived under `/srv/workspaces/archive/2026-12-09/.local/state/gsq-eval/`); the older
 `utils/nous/{evaluate,coding_eval,grade_code,summarize}.py` stay only because
 historical reports cite them.
 

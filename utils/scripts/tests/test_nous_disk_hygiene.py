@@ -152,6 +152,53 @@ print("gc scratch ok")
     assert not old_tree.exists()
 
 
+def test_summary_includes_agent_run_gc_freed_bytes(tmp_path):
+    mod = load_module()
+    assert mod.parse_agent_run_gc_freed([]) == 0
+    assert mod.parse_agent_run_gc_freed(["gc scratch ok"]) == 0
+    assert mod.parse_agent_run_gc_freed(["gc --scratch-only: 1 run, 512 B freed"]) == 512
+    assert mod.parse_agent_run_gc_freed(
+        [
+            "gc r1: would remove child/tmp (20.3 GiB (21796959027 B))",
+            "gc --scratch-only (dry-run): 150 runs, 20.3 GiB (21796959027 B) would be freed",
+        ]
+    ) == 21796959027
+    assert mod.parse_agent_run_gc_freed(
+        ["gc --scratch-only (dry-run): 3 runs, 2.5 MiB would be freed"]
+    ) == int(round(2.5 * 1024**2))
+
+    bin_dir = tmp_path / "bin"
+    proc_dir = tmp_path / "proc"
+    gc_bytes = 20 * 1024**2  # 20.00 MiB
+    make_stub(
+        bin_dir,
+        "agent-run",
+        f"""
+import sys
+dry = "--dry-run" in sys.argv
+verb = "would remove" if dry else "removed"
+label = "gc --scratch-only (dry-run)" if dry else "gc --scratch-only"
+action = "would be freed" if dry else "freed"
+print(f"gc r1: {{verb}} child/tmp (20.0 MiB ({gc_bytes} B))")
+print(f"{{label}}: 1 run, 20.0 MiB ({gc_bytes} B) {{action}}")
+""",
+    )
+    home = tmp_path / "home"
+    omp_bytes = 1024**2  # 1.00 MiB
+    touch(home / ".omp/agent/blobs/old", b"x" * omp_bytes, age_days=40, now=time.time())
+    expected_total = mod.fmt_bytes(gc_bytes + omp_bytes)
+    assert expected_total == "21.00 MiB"
+
+    env = make_env(tmp_path, bin_dir, proc_dir)
+    res_dry = subprocess.run([sys.executable, str(SCRIPT), "--dry-run"], env=env, capture_output=True, text=True)
+    assert res_dry.returncode == 0, res_dry.stderr
+    assert f"[summary] 1 item(s), freed {expected_total} (dry-run)" in res_dry.stdout
+
+    res_real = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+    assert res_real.returncode == 0, res_real.stderr
+    assert f"[summary] 1 item(s), freed {expected_total}" in res_real.stdout
+
+
 def test_omp_prunes_old_sessions_and_blobs_only_and_ignores_symlinks(tmp_path):
     mod = load_module()
     home = tmp_path / "home"

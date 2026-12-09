@@ -161,7 +161,8 @@ the release audit, and nothing here overrides an auditor BLOCK or UNVERIFIED.
 Report rounds, seat availability, fixed and declined findings with reasons,
 dissent, open items, diff size before and after, and the checks rerun on the
 final tree. Run `council-yield add` (syntax in the reference) before removing
-the run's `tree-r*` exports. Put its table under `## Council review` with a
+the run's `tree-r*` exports (leftover `tree-r*` dirs are also pruned after 3 d
+by `nous-disk-hygiene.timer`). Put its table under `## Council review` with a
 `Rounds: N` line: in the PR description only when the user asked to ship or
 update the PR, otherwise in the final reply.
 

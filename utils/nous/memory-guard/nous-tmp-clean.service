@@ -1,5 +1,5 @@
 [Unit]
-Description=Remove idle, unreferenced scratch from RAM-backed /tmp
+Description=Remove idle, unreferenced scratch from /tmp
 
 [Service]
 Type=oneshot

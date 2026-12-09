@@ -164,11 +164,10 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
   `data-root` at `/` (small, was 96% full). Containers cannot touch `eno2`,
   host routes or firewall. § Rootless Docker in `docs/nous-inference.md`.
 - Memory (128 GB DDR5 since 2026-10-01; was 32 GB). Guard added after the
-  2026-09-28 OOM freeze (RAM-backed `/tmp` held ~10 GiB of agent scratch, plus
-  11 agent sessions and llama's then 8 GiB host prompt cache):
-  `nous-tmp-clean.timer` deletes top-level `/tmp` entries
-  owned by tux that have gone unmodified for 12 h (2 h under memory pressure)
-  and that no process references. `earlyoom` (`-m 5,3 -s 10,5`) kills single
+  2026-09-28 OOM freeze (then RAM-backed `/tmp` held ~10 GiB of agent scratch,
+  plus 11 agent sessions and llama's then 8 GiB host prompt cache):
+  `nous-tmp-clean.timer` (see Disk and retention below) sweeps idle `/tmp`
+  scratch; `earlyoom` (`-m 5,3 -s 10,5`) kills single
   processes before the kernel OOM path thrashes the host, preferring
   chrome/pytest/compilers and avoiding vLLM (`vllm`, `VLLM::EngineCor`),
   llama-server, sshd, tailscaled, herdr, omp and claude. llama has `OOMScoreAdjust=-500`; swap is a 32 GiB swapfile at
@@ -186,6 +185,74 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
   does not expect the workstation doctor or baseline on nous.
 - Read-only inspection: `ssh tux@nous 'systemctl status llama.service;
   systemctl --failed'`. Logs: `journalctl -u llama.service`.
+
+## Disk and retention
+
+- **Partitions**: `/` 160G ext4 (`/dev/nvme0n1p2`); `/srv/models` 1T xfs
+  (`/dev/nvme0n1p3`, keep ≥100 GiB free reserve for `vision-offsite-backup.timer`);
+  `/srv/workspaces` 678G btrfs (`/dev/nvme0n1p4`, 50 GiB reserve floor in
+  `relocate-once`). `/tmp` is ext4 on `/` (`tmp.mount` masked), not tmpfs.
+- **Automated cleanup and caps**:
+  - `nous-tmp-clean.timer` (system, every 15 min, `/usr/local/sbin/nous-tmp-clean`,
+    source `utils/nous/memory-guard/`): deletes idle, unreferenced `/tmp` entries
+    owned by `tux` (uid 1000) after 12 h unmodified (2 h when `MemAvailable < 25%`
+    or `/` ≥ 85% full). Descends into `/tmp/claude-1000/-<project>/<uuid>`
+    (leaves runtime dirs like `bundled-skills/` and `bash-edit-diff/` untouched)
+    and `/tmp/pytest-of-*/pytest-N` (never `pytest-current` or its target); skips
+    live process refs, sockets/FIFOs, foreign mounts, and `.`/`tmux-`/`ssh-`/
+    `systemd-private-`/`snap-private-tmp`. Fallback: `systemd-tmpfiles-clean.timer` (10 d).
+  - `agent-run`: removes `child/tmp` and audit `tree/` on run finish (all lanes).
+    `agent-run gc --scratch-only [--older-than DAYS] [--dry-run]` removes
+    `child/tmp`, audit `tree/`, local temp tars, and `events.jsonl` >14 d old on
+    finished/unlocked (and dead abandoned) runs.
+  - `nous-disk-hygiene.timer` (chezmoi user timer on `agent-host`, daily `03:30`
+    + up to 30 min jitter, `Persistent=true`, `Nice=19`, `IOSchedulingClass=idle`;
+    `~/.local/bin/nous-disk-hygiene`, skips open/cwd paths via `/proc`, never
+    follows symlinks):
+    1. `agent-run gc --scratch-only --older-than 1`
+    2. `~/.omp/agent/{sessions,blobs}`: files >30 d
+    3. `~/.codex/sessions/**/rollout-*.jsonl`: >14 d, always keeping the 20 newest
+       (`agent-quota` reads them), then rmdir empty date dirs
+    4. `~/.claude/projects`: `*.jsonl` (+ idle sibling dirs) >7 d in headless
+       project dirs only (`-home-tux--local-state-*`, `-tmp-*`, `*agent-runs*`,
+       `*worktrees-agent*`)
+    5. `~/.gemini/antigravity-cli/{conversations,brain}`: `<uuid>*` / `<uuid>`
+       for `agent-run` child `agy` sessions whose run ended >7 d ago
+    6. `~/.local/state/council/*/tree-r*`: export dirs >3 d (put renders/media
+       in `/srv/workspaces/media`, not council state)
+    7. Caches: `uv cache prune` weekly (never `--force`), `go clean -cache` when
+       `~/.cache/go-build` > 2 GiB, `mise prune --yes` weekly (stamps in
+       `~/.local/state/nous-disk-hygiene/`)
+  - journald (`/etc/systemd/journald.conf.d/99-nous-disk-guard.conf`):
+    `SystemMaxUse=1G`, `SystemKeepFree=10G`, `MaxRetentionSec=30day`.
+  - apt (`/etc/apt/apt.conf.d/90-nous-disk-guard.conf`):
+    `APT::Periodic::AutocleanInterval "7"`, `MaxAge "14"`, `MaxSize "300"`
+    (rsyslog logrotate stays distro-owned).
+- **Never auto-removed**: `agent-run` receipts (`meta.json`, `result.json`,
+  `result.patch`, `brief.md`, `packet.md`, `prompt.md`, `schema.json`); agent
+  worktrees (`agent-run gc ID` / `agent-run gc --older-than DAYS` stays a manual
+  director action); interactive Claude transcripts (non-headless
+  `~/.claude/projects/` dirs; `cleanupPeriodDays` 3650 stays) and
+  interactive/parent Antigravity sessions; credentials, auth tokens, configs, DBs.
+- **Relocated / archived data**:
+  - Hugging Face hub cache: `/srv/models/hf-cache/hub`, symlinked from
+    `~/.cache/huggingface/hub` (HF tools follow the symlink;
+    `~/.cache/huggingface/token` and siblings stay on `/`).
+  - Archived one-off state: `/srv/workspaces/archive/2026-12-09/` with `MANIFEST`
+    (`$HOME`-relative): `.local/state/winstream/results`, `.local/state/gsq-eval`,
+    `.local/state/omp-audit`,
+    `.local/state/council/2026-12-04-catan-video-v4/{renders,v5,v6,audio,frames}`.
+- **Install / enable / inspect** (from `~/src/boilerplate` on nous):
+  ```sh
+  sudo utils/nous/disk-guard/install --dry-run
+  sudo utils/nous/disk-guard/install
+  sudo install -m 0644 utils/nous/memory-guard/nous-tmp-clean.service /etc/systemd/system/ && sudo systemctl daemon-reload
+  utils/nous/disk-guard/relocate-once            # dry-run (default), run as tux
+  utils/nous/disk-guard/relocate-once --apply
+  systemctl --user daemon-reload && systemctl --user enable --now nous-disk-hygiene.timer
+  nous-disk-hygiene --dry-run; nous-tmp-clean --dry-run
+  journalctl --user -u nous-disk-hygiene; journalctl -u nous-tmp-clean
+  ```
 
 Current host hardware is an AMD Radeon R9700; preserve the existing loopback
 API and Tailscale Serve exposure boundary.

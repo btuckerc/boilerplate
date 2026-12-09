@@ -255,6 +255,33 @@ def write_stamp(stamp_path: Path, now: float) -> None:
     tmp.replace(stamp_path)
 
 
+_BINARY_UNITS = {
+    "KiB": 1024,
+    "MiB": 1024**2,
+    "GiB": 1024**3,
+    "TiB": 1024**4,
+}
+_AGENT_RUN_GC_SUMMARY_RE = re.compile(
+    r"^gc --scratch-only(?:\s+\(dry-run\))?:\s+\d+\s+runs?,\s+"
+    r"(?:(?P<human>\d+(?:\.\d+)?)\s+(?P<unit>[KMGT]iB)(?:\s*\((?P<exact>\d+)\s+B\))?|(?P<bytes>\d+)\s+B)"
+    r"\s+(?:would be freed|freed)$"
+)
+
+
+def parse_agent_run_gc_freed(lines: list[str]) -> int:
+    """Extract total bytes freed from `agent-run gc --scratch-only` summary output."""
+    for line in reversed(lines):
+        m = _AGENT_RUN_GC_SUMMARY_RE.match(line.strip())
+        if not m:
+            continue
+        if m.group("exact") is not None:
+            return int(m.group("exact"))
+        if m.group("bytes") is not None:
+            return int(m.group("bytes"))
+        return int(round(float(m.group("human")) * _BINARY_UNITS[m.group("unit")]))
+    return 0
+
+
 def step_agent_run_gc(dry_run: bool) -> StepResult:
     res = StepResult("agent-run-gc")
     binary = shutil.which("agent-run")
@@ -278,12 +305,13 @@ def step_agent_run_gc(dry_run: bool) -> StepResult:
         return res
     out = proc.stdout.strip()
     err = proc.stderr.strip()
+    lines = [line for line in out.splitlines() if line.strip()]
+    res.freed_bytes = parse_agent_run_gc_freed(lines)
     if proc.returncode != 0:
         res.failed = True
         detail = err or out or f"exit {proc.returncode}"
         res.note = f"failed (rc={proc.returncode}): {detail}"
         return res
-    lines = [line for line in out.splitlines() if line.strip()]
     if not lines:
         res.note = "ok"
     elif len(lines) == 1:

@@ -510,8 +510,194 @@ def test_foreign_device_tree_is_skipped(tmp_path, monkeypatch):
     assert (mount_sub / "data").exists()
 
 
+def test_pytest_run_with_dot_lock_is_skipped(tmp_path, monkeypatch):
+    mod = load_module()
+    monkeypatch.setattr(os, "statvfs", make_fake_statvfs(0.40))
+
+    fake_tmp = tmp_path / "tmp"
+    fake_proc = tmp_path / "proc"
+    fake_tmp.mkdir()
+    fake_proc.mkdir()
+    mem = write_meminfo(tmp_path / "meminfo")
+    uid = os.getuid()
+
+    pt = fake_tmp / "pytest-of-tux"
+    locked = pt / "pytest-10"
+    unlocked = pt / "pytest-11"
+    locked.mkdir(parents=True)
+    unlocked.mkdir(parents=True)
+    (locked / ".lock").write_text("99999")
+    (locked / "data").write_bytes(b"a" * 4096)
+    (unlocked / "data").write_bytes(b"b" * 4096)
+
+    now = os.lstat(locked).st_ctime + 24 * 3600
+
+    # Dry run skips locked pytest-10 and would remove unlocked pytest-11.
+    dry_removed, _ = mod.clean(
+        dry_run=True,
+        tmp_root=str(fake_tmp),
+        disk_check_path=str(fake_tmp),
+        proc_dir=str(fake_proc),
+        meminfo_path=str(mem),
+        owner_uid=uid,
+        now=now,
+        out=io.StringIO(),
+    )
+    assert dry_removed == 1
+
+    removed, _ = mod.clean(
+        dry_run=False,
+        tmp_root=str(fake_tmp),
+        disk_check_path=str(fake_tmp),
+        proc_dir=str(fake_proc),
+        meminfo_path=str(mem),
+        owner_uid=uid,
+        now=now,
+        out=io.StringIO(),
+    )
+    assert removed == 1
+    assert locked.exists() and (locked / ".lock").exists()
+    assert not unlocked.exists()
+
+
+def test_fd_relative_removal_refuses_swapped_parent_and_uses_dir_fd(tmp_path, monkeypatch):
+    mod = load_module()
+    monkeypatch.setattr(os, "statvfs", make_fake_statvfs(0.40))
+
+    fake_tmp = tmp_path / "tmp"
+    fake_proc = tmp_path / "proc"
+    outside = tmp_path / "outside"
+    fake_tmp.mkdir()
+    fake_proc.mkdir()
+    outside.mkdir()
+    mem = write_meminfo(tmp_path / "meminfo")
+    uid = os.getuid()
+
+    uuid_name = "11111111-2222-4333-8444-555555555555"
+    (outside / uuid_name).mkdir()
+    (outside / uuid_name / "precious.txt").write_text("keep")
+
+    proj = fake_tmp / f"claude-{uid}" / "-swapped-proj"
+    sess = proj / uuid_name
+    sess.mkdir(parents=True)
+    (sess / "tmp.log").write_bytes(b"x" * 4096)
+
+    pt = fake_tmp / "pytest-of-tux"
+    pt_run = pt / "pytest-3"
+    pt_run.mkdir(parents=True)
+    (pt_run / "tmp.log").write_bytes(b"y" * 4096)
+    (outside / "pytest-3").mkdir()
+    (outside / "pytest-3" / "precious.txt").write_text("keep-pytest")
+
+    top_file = fake_tmp / "loose.txt"
+    top_file.write_bytes(b"z" * 4096)
+
+    ok_dir = fake_tmp / "valid-dir"
+    ok_dir.mkdir()
+    (ok_dir / "f").write_bytes(b"k" * 4096)
+
+    # Swap both parent directories to symlinks pointing outside right before removal
+    # (when the fresh /proc rescan runs after building the eligible list).
+    real_refs = mod.referenced_paths
+    real_rmtree = mod.shutil.rmtree
+    real_unlink = os.unlink
+    calls = []
+
+    def swap_on_second_scan(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            real_rmtree(proj)
+            os.symlink(outside, proj)
+            real_rmtree(pt)
+            os.symlink(outside, pt)
+        return real_refs(*args, **kwargs)
+
+    rmtree_dir_fds = []
+    unlink_dir_fds = []
+
+    def spy_rmtree(path, *args, **kwargs):
+        rmtree_dir_fds.append((path, kwargs.get("dir_fd")))
+        return real_rmtree(path, *args, **kwargs)
+
+    def spy_unlink(path, *args, **kwargs):
+        unlink_dir_fds.append((path, kwargs.get("dir_fd")))
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "referenced_paths", swap_on_second_scan)
+    monkeypatch.setattr(mod.shutil, "rmtree", spy_rmtree)
+    monkeypatch.setattr(os, "unlink", spy_unlink)
+
+    now = os.lstat(ok_dir).st_ctime + 24 * 3600
+    err = io.StringIO()
+    removed, _ = mod.clean(
+        dry_run=False,
+        tmp_root=str(fake_tmp),
+        disk_check_path=str(fake_tmp),
+        proc_dir=str(fake_proc),
+        meminfo_path=str(mem),
+        owner_uid=uid,
+        now=now,
+        out=io.StringIO(),
+        err=err,
+    )
+    assert len(calls) == 2
+    assert removed == 2  # loose.txt and valid-dir removed; both swapped parents refused
+    assert not top_file.exists()
+    assert not ok_dir.exists()
+    assert len(unlink_dir_fds) >= 1 and all(isinstance(fd, int) for _, fd in unlink_dir_fds)
+    assert len(rmtree_dir_fds) == 1 and rmtree_dir_fds[0][0] == "valid-dir" and isinstance(rmtree_dir_fds[0][1], int)
+    assert (outside / uuid_name / "precious.txt").read_text() == "keep"
+    assert (outside / "pytest-3" / "precious.txt").read_text() == "keep-pytest"
+    assert "skip " in err.getvalue()
+
+
+def test_fresh_proc_rescan_skips_newly_referenced_candidate(tmp_path, monkeypatch):
+    mod = load_module()
+    monkeypatch.setattr(os, "statvfs", make_fake_statvfs(0.40))
+
+    fake_tmp = tmp_path / "tmp"
+    fake_proc = tmp_path / "proc"
+    fake_tmp.mkdir()
+    fake_proc.mkdir()
+    mem = write_meminfo(tmp_path / "meminfo")
+    uid = os.getuid()
+
+    cand_raced = fake_tmp / "raced-dir"
+    cand_idle = fake_tmp / "idle-dir"
+    cand_raced.mkdir()
+    cand_idle.mkdir()
+    (cand_raced / "a").write_bytes(b"a" * 4096)
+    (cand_idle / "b").write_bytes(b"b" * 4096)
+
+    real_refs = mod.referenced_paths
+    calls = []
+
+    def add_ref_before_second_scan(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            add_proc_ref(fake_proc, 4001, fds={3: cand_raced / "a"})
+        return real_refs(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "referenced_paths", add_ref_before_second_scan)
+    now = os.lstat(cand_idle).st_ctime + 24 * 3600
+
+    removed, _ = mod.clean(
+        dry_run=False,
+        tmp_root=str(fake_tmp),
+        disk_check_path=str(fake_tmp),
+        proc_dir=str(fake_proc),
+        meminfo_path=str(mem),
+        owner_uid=uid,
+        now=now,
+        out=io.StringIO(),
+    )
+    assert len(calls) == 2
+    assert removed == 1
+    assert cand_raced.exists()
+    assert not cand_idle.exists()
+
+
 def test_cli_dry_run_invocation():
     import subprocess
     res = subprocess.run([str(SCRIPT_PATH), "--dry-run"], capture_output=True, text=True, check=True)
     assert "(dry run)" in res.stdout
-

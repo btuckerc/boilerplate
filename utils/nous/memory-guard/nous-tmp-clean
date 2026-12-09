@@ -9,10 +9,10 @@ of MemTotal or / is at or above HIGH_DISK_FRACTION full) and that no running
 process references via cwd, root, exe, open fds, mappings, argv or environ.
 
 Per-user container directories (claude-<uid>/-<project>/<uuid> and
-pytest-of-<user>/pytest-N, never pytest-current or its target) are descended
-into so one live session or test run does not pin the entire container. Trees
-containing sockets/FIFOs or foreign mounts and session/runtime names are never
-touched.
+pytest-of-<user>/pytest-N, never pytest-current, its target, or runs with
+.lock) are descended into so one live session or test run does not pin the
+entire container. Trees containing sockets/FIFOs or foreign mounts and
+session/runtime names are never touched.
 
 Usage: nous-tmp-clean [--dry-run]
 """
@@ -222,6 +222,18 @@ def iter_candidates(tmp_root, owner_uid, tmp_dev):
                         continue
                 except OSError:
                     pass
+                try:
+                    run_st = os.lstat(run_path)
+                except OSError:
+                    continue
+                if (
+                    not stat.S_ISDIR(run_st.st_mode)
+                    or run_st.st_uid != owner_uid
+                    or run_st.st_dev != tmp_dev
+                ):
+                    continue
+                if os.path.lexists(os.path.join(run_path, ".lock")):
+                    continue
                 yield run_path, (name, run)
             continue
 
@@ -257,6 +269,72 @@ def tree_state(path, tmp_dev):
     return newest, size, unsafe
 
 
+def open_parent_dir(tmp_fd, parent_parts, owner_uid, tmp_dev):
+    """Open each parent directory from tmp_fd with O_NOFOLLOW|O_DIRECTORY.
+
+    Returns (parent_fd, should_close), or (None, False) if any parent fails
+    type/owner/device verification. Raises OSError on open/stat failures.
+    """
+    cur_fd = tmp_fd
+    should_close = False
+    try:
+        for part in parent_parts:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            if should_close:
+                os.close(cur_fd)
+            cur_fd = next_fd
+            should_close = True
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner_uid or st.st_dev != tmp_dev:
+                os.close(cur_fd)
+                return None, False
+        return cur_fd, should_close
+    except OSError:
+        if should_close:
+            os.close(cur_fd)
+        raise
+
+
+def dir_has_entry(parent_fd, dirname, entry_name):
+    """Return True if entry_name exists directly inside dirname relative to parent_fd."""
+    dfd = os.open(dirname, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        try:
+            os.stat(entry_name, dir_fd=dfd, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+    finally:
+        os.close(dfd)
+
+
+def remove_candidate(tmp_fd, rel_parts, owner_uid, tmp_dev):
+    """Remove one candidate fd-relative from tmp_fd without following swapped parents."""
+    parent_parts, name = rel_parts[:-1], rel_parts[-1]
+    parent_fd, should_close = open_parent_dir(tmp_fd, parent_parts, owner_uid, tmp_dev)
+    if parent_fd is None:
+        return False
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if st.st_uid != owner_uid or st.st_dev != tmp_dev:
+            return False
+        if len(rel_parts) == 3 and not stat.S_ISDIR(st.st_mode):
+            return False
+        if len(rel_parts) == 2 and rel_parts[0].startswith("pytest-of-"):
+            if not stat.S_ISDIR(st.st_mode) or dir_has_entry(parent_fd, name, ".lock"):
+                return False
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(name, dir_fd=parent_fd)
+        elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            os.unlink(name, dir_fd=parent_fd)
+        else:
+            return False
+        return True
+    finally:
+        if should_close:
+            os.close(parent_fd)
+
+
 def clean(
     *,
     dry_run=False,
@@ -277,45 +355,55 @@ def clean(
     high_disk = disk_used >= HIGH_DISK_FRACTION
     idle_seconds = (LOW_MEM_IDLE_HOURS if (low_mem or high_disk) else IDLE_HOURS) * 3600
     now = time.time() if now is None else now
-    tmp_dev = os.lstat(tmp_root).st_dev
-    in_use = referenced_paths(proc_dir=proc_dir, tmp_root=tmp_root)
-    removed = 0
-    freed = 0
+    tmp_fd = os.open(tmp_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        tmp_dev = os.fstat(tmp_fd).st_dev
+        in_use = referenced_paths(proc_dir=proc_dir, tmp_root=tmp_root)
+        eligible = []
 
-    for path, rel_parts in iter_candidates(tmp_root, owner_uid, tmp_dev):
-        if is_referenced(rel_parts, in_use):
-            continue
-        try:
-            st = os.lstat(path)
-        except OSError:
-            continue
-        if st.st_uid != owner_uid or st.st_dev != tmp_dev:
-            continue
-        if stat.S_ISDIR(st.st_mode):
-            newest, size, unsafe = tree_state(path, tmp_dev)
-        elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-            newest = max(st.st_mtime, st.st_ctime)
-            size, unsafe = st.st_blocks * 512, False
-        else:
-            continue
-        if unsafe or now - newest < idle_seconds:
-            continue
-        if not dry_run:
-            try:
-                if stat.S_ISDIR(st.st_mode):
-                    shutil.rmtree(path)
-                else:
-                    os.unlink(path)
-            except OSError as exc:
-                print(f"skip {path}: {exc}", file=err)
+        for path, rel_parts in iter_candidates(tmp_root, owner_uid, tmp_dev):
+            if is_referenced(rel_parts, in_use):
                 continue
-        removed += 1
-        freed += size
-        print(
-            f"{'would remove' if dry_run else 'removed'} {path} "
-            f"({size / 2**20:.1f} MiB, idle {(now - newest) / 3600:.1f} h)",
-            file=out,
-        )
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if st.st_uid != owner_uid or st.st_dev != tmp_dev:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                newest, size, unsafe = tree_state(path, tmp_dev)
+            elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                newest = max(st.st_mtime, st.st_ctime)
+                size, unsafe = st.st_blocks * 512, False
+            else:
+                continue
+            if unsafe or now - newest < idle_seconds:
+                continue
+            eligible.append((path, rel_parts, size, newest))
+
+        fresh_in_use = referenced_paths(proc_dir=proc_dir, tmp_root=tmp_root) if eligible else set()
+        removed = 0
+        freed = 0
+
+        for path, rel_parts, size, newest in eligible:
+            if is_referenced(rel_parts, fresh_in_use):
+                continue
+            if not dry_run:
+                try:
+                    if not remove_candidate(tmp_fd, rel_parts, owner_uid, tmp_dev):
+                        continue
+                except OSError as exc:
+                    print(f"skip {path}: {exc}", file=err)
+                    continue
+            removed += 1
+            freed += size
+            print(
+                f"{'would remove' if dry_run else 'removed'} {path} "
+                f"({size / 2**20:.1f} MiB, idle {(now - newest) / 3600:.1f} h)",
+                file=out,
+            )
+    finally:
+        os.close(tmp_fd)
 
     reasons = []
     if low_mem:

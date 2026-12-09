@@ -190,38 +190,42 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
 
 - **Partitions**: `/` 160G ext4 (`/dev/nvme0n1p2`); `/srv/models` 1T xfs
   (`/dev/nvme0n1p3`, keep ≥100 GiB free reserve for `vision-offsite-backup.timer`);
-  `/srv/workspaces` 678G btrfs (`/dev/nvme0n1p4`, 50 GiB reserve floor in
-  `relocate-once`). `/tmp` is ext4 on `/` (`tmp.mount` masked), not tmpfs.
+  `/srv/workspaces` 678G btrfs (`/dev/nvme0n1p4`, keep ≥50 GiB free reserve).
+  `/tmp` is ext4 on `/` (`tmp.mount` masked), not tmpfs.
 - **Automated cleanup and caps**:
   - `nous-tmp-clean.timer` (system, every 15 min, `/usr/local/sbin/nous-tmp-clean`,
     source `utils/nous/memory-guard/`): deletes idle, unreferenced `/tmp` entries
     owned by `tux` (uid 1000) after 12 h unmodified (2 h when `MemAvailable < 25%`
     or `/` ≥ 85% full). Descends into `/tmp/claude-1000/-<project>/<uuid>`
     (leaves runtime dirs like `bundled-skills/` and `bash-edit-diff/` untouched)
-    and `/tmp/pytest-of-*/pytest-N` (never `pytest-current` or its target); skips
-    live process refs, sockets/FIFOs, foreign mounts, and `.`/`tmux-`/`ssh-`/
-    `systemd-private-`/`snap-private-tmp`. Fallback: `systemd-tmpfiles-clean.timer` (10 d).
-  - `agent-run`: removes `child/tmp` and audit `tree/` on run finish (all lanes).
+    and `/tmp/pytest-of-*/pytest-N` (never `pytest-current`, its target, or runs
+    containing `.lock`); re-scans `/proc` immediately before removal, removes
+    fd-relative via `O_NOFOLLOW`, and skips live process refs, sockets/FIFOs,
+    foreign mounts, and `.`/`tmux-`/`ssh-`/`systemd-private-`/`snap-private-tmp`.
+    Fallback: `systemd-tmpfiles-clean.timer` (10 d).
+  - `agent-run`: removes `child/tmp`, audit `tree/`, and leftover `candidate.tar`
+    on run finish (all lanes; skipped if child process group stop is unconfirmed).
     `agent-run gc --scratch-only [--older-than DAYS] [--dry-run]` removes
-    `child/tmp`, audit `tree/`, local temp tars, and `events.jsonl` >14 d old on
-    finished/unlocked (and dead abandoned) runs.
+    `child/tmp`, audit `tree/` and `candidate.tar`, and local temp artifacts on
+    finished/unlocked (and dead abandoned) runs, taking `accept.lock` and
+    `runner.lock` non-blocking. `events.jsonl` is kept (never pruned;
+    `council-yield` reads cost from it).
   - `nous-disk-hygiene.timer` (chezmoi user timer on `agent-host`, daily `03:30`
     + up to 30 min jitter, `Persistent=true`, `Nice=19`, `IOSchedulingClass=idle`;
-    `~/.local/bin/nous-disk-hygiene`, skips open/cwd paths via `/proc`, never
-    follows symlinks):
+    `~/.local/bin/nous-disk-hygiene`, skips open/cwd paths via `/proc`, removes
+    fd-relative via `O_NOFOLLOW`):
     1. `agent-run gc --scratch-only --older-than 1`
     2. `~/.omp/agent/{sessions,blobs}`: files >30 d
     3. `~/.codex/sessions/**/rollout-*.jsonl`: >14 d, always keeping the 20 newest
-       (`agent-quota` reads them), then rmdir empty date dirs
-    4. `~/.claude/projects`: `*.jsonl` (+ idle sibling dirs) >7 d in headless
-       project dirs only (`-home-tux--local-state-*`, `-tmp-*`, `*agent-runs*`,
-       `*worktrees-agent*`)
-    5. `~/.gemini/antigravity-cli/{conversations,brain}`: `<uuid>*` / `<uuid>`
-       for `agent-run` child `agy` sessions whose run ended >7 d ago
-    6. `~/.local/state/council/*/tree-r*`: export dirs >3 d (put renders/media
+       (`agent-quota` reads them), then rmdir date dirs emptied by the run
+    4. `~/.claude/projects`: `<uuid>.jsonl` >7 d in headless project dirs only
+       (`-home-tux--local-state-*`, `-tmp-*`, `*agent-runs*`, `*worktrees-agent*`)
+       whose first record carrying `"entrypoint"` (first 50 lines) has
+       `entrypoint == "sdk-cli"`, plus only the matching `<uuid>` sibling dir when
+       idle (never other files/dirs like `memory/` or `memory.jsonl`)
+    5. `~/.local/state/council/*/tree-r*`: export dirs >3 d (put renders/media
        in `/srv/workspaces/media`, not council state)
-    7. Caches: `uv cache prune` weekly (never `--force`), `go clean -cache` when
-       `~/.cache/go-build` > 2 GiB, `mise prune --yes` weekly (stamps in
+    6. Caches: `uv cache prune` weekly (never `--force`, stamp in
        `~/.local/state/nous-disk-hygiene/`)
   - journald (`/etc/systemd/journald.conf.d/99-nous-disk-guard.conf`):
     `SystemMaxUse=1G`, `SystemKeepFree=10G`, `MaxRetentionSec=30day`.
@@ -229,25 +233,28 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     `APT::Periodic::AutocleanInterval "7"`, `MaxAge "14"`, `MaxSize "300"`
     (rsyslog logrotate stays distro-owned).
 - **Never auto-removed**: `agent-run` receipts (`meta.json`, `result.json`,
-  `result.patch`, `brief.md`, `packet.md`, `prompt.md`, `schema.json`); agent
-  worktrees (`agent-run gc ID` / `agent-run gc --older-than DAYS` stays a manual
-  director action); interactive Claude transcripts (non-headless
-  `~/.claude/projects/` dirs; `cleanupPeriodDays` 3650 stays) and
-  interactive/parent Antigravity sessions; credentials, auth tokens, configs, DBs.
-- **Relocated / archived data**:
-  - Hugging Face hub cache: `/srv/models/hf-cache/hub`, symlinked from
-    `~/.cache/huggingface/hub` (HF tools follow the symlink;
+  `result.patch`, `brief.md`, `packet.md`, `prompt.md`, `schema.json`,
+  `events.jsonl`); agent worktrees (`agent-run gc ID` / `agent-run gc --older-than DAYS`
+  stays a manual director action); interactive Claude transcripts
+  (`entrypoint != "sdk-cli"` or non-headless `~/.claude/projects/` dirs;
+  `cleanupPeriodDays` 3650 stays) and all Antigravity sessions; credentials,
+  auth tokens, configs, DBs.
+- **One-time actions done 2026-12-09**:
+  - Hugging Face hub cache relocated to `/srv/models/hf-cache/hub`, symlinked
+    from `~/.cache/huggingface/hub` (HF tools follow the symlink;
     `~/.cache/huggingface/token` and siblings stay on `/`).
-  - Archived one-off state: `/srv/workspaces/archive/2026-12-09/` with `MANIFEST`
-    (`$HOME`-relative): `.local/state/winstream/results`,
+  - Archived one-off state to `/srv/workspaces/archive/2026-12-09/` with
+    `MANIFEST` (`$HOME`-relative): `.local/state/winstream/results`,
     `.local/state/council/2026-12-04-catan-video-v4/{renders,v5,v6,audio,frames}`.
-- **Install / enable / inspect** (from `~/src/boilerplate` on nous):
+  - Ran one-time `journalctl --vacuum-size=1G` and `apt-get clean`.
+- **Install / enable / inspect** (from `~/src/boilerplate` on nous;
+  `utils/nous/disk-guard/install` installs the journald/apt drop-ins and
+  `nous-tmp-clean` and restarts `systemd-journald`):
   ```sh
+  decent-angl-sync reconcile
   sudo utils/nous/disk-guard/install --dry-run
   sudo utils/nous/disk-guard/install
   sudo install -m 0644 utils/nous/memory-guard/nous-tmp-clean.service /etc/systemd/system/ && sudo systemctl daemon-reload
-  utils/nous/disk-guard/relocate-once            # dry-run (default), run as tux
-  utils/nous/disk-guard/relocate-once --apply
   systemctl --user daemon-reload && systemctl --user enable --now nous-disk-hygiene.timer
   nous-disk-hygiene --dry-run; nous-tmp-clean --dry-run
   journalctl --user -u nous-disk-hygiene; journalctl -u nous-tmp-clean

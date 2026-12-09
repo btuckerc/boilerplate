@@ -13774,22 +13774,23 @@ def test_gc_scratch_only_prunes_scratch_respects_age_and_is_idempotent(repo, env
     wt.parent.mkdir(parents=True, exist_ok=True)
     git(repo, "worktree", "add", "--detach", str(wt), "HEAD")
 
-    # 20d old sol run: child/tmp + temp artifacts + events.jsonl (>14d) all removed; worktree & receipts stay.
+    # 20d old sol run: child/tmp + temp artifacts removed; worktree, receipts, and events.jsonl stay.
     old_run, _ = _make_synthetic_run(
         runs_root, "20261101T000000-sol-old", lane="sol", state="ok", ended_days_ago=20,
         worktree=wt, worktree_root=wt.parent, repo=repo, with_tmp=True, with_artifacts=True, with_sessions=True,
     )
-    # 5d old audit run: tree/ + child/tmp removed; events.jsonl (<=14d) and packet.md kept.
+    # 5d old audit run: tree/ + candidate.tar + child/tmp removed; events.jsonl and packet.md kept.
     mid_audit, _ = _make_synthetic_run(
         runs_root, "20261204T000000-audit-mid", lane="audit", state="blockers", ended_days_ago=5,
         with_tmp=True, with_tree=True, with_events=True,
     )
+    (mid_audit / "candidate.tar").write_bytes(b"c" * 8192)
     # 0.2d (young) run: skipped by --older-than 1 completely.
     young_run, _ = _make_synthetic_run(
         runs_root, "20261209T100000-sol-young", lane="sol", state="ok", ended_days_ago=0.2,
         with_tmp=True, with_artifacts=True, with_events=True,
     )
-    # 20d old already-gc'd run: events.jsonl (>14d) is STILL removed by --scratch-only.
+    # 20d old already-gc'd run with only events.jsonl: untouched (events.jsonl is never pruned).
     old_gcd, _ = _make_synthetic_run(
         runs_root, "20261102T000000-ask-gcd", lane="ask", state="ok", ended_days_ago=20,
         gc_at=_iso_days_ago(19), with_events=True,
@@ -13799,28 +13800,29 @@ def test_gc_scratch_only_prunes_scratch_respects_age_and_is_idempotent(repo, env
     dry = invoke(environment, "gc", "--scratch-only", "--older-than", "1", "--dry-run")
     assert dry.returncode == 0, dry.stdout + dry.stderr
     assert "20261101T000000-sol-old: would remove" in dry.stdout
-    assert "child/tmp" in dry.stdout and "events.jsonl" in dry.stdout and "input-0.tar" in dry.stdout
-    assert "20261204T000000-audit-mid: would remove child/tmp, tree" in dry.stdout
+    assert "child/tmp" in dry.stdout and "input-0.tar" in dry.stdout and "events.jsonl" not in dry.stdout
+    assert "20261204T000000-audit-mid: would remove child/tmp, tree, candidate.tar" in dry.stdout
     assert "20261209T100000-sol-young" not in dry.stdout
-    assert "20261102T000000-ask-gcd: would remove events.jsonl" in dry.stdout
+    assert "20261102T000000-ask-gcd" not in dry.stdout
     assert "would be freed" in dry.stdout
     assert (old_run / "child/tmp").is_dir() and (old_run / "events.jsonl").is_file()
-    assert (mid_audit / "tree").is_dir() and (old_gcd / "events.jsonl").is_file()
+    assert (mid_audit / "tree").is_dir() and (mid_audit / "candidate.tar").is_file()
+    assert (old_gcd / "events.jsonl").is_file()
     for r in (old_run, mid_audit, young_run, old_gcd):
         assert not (r / "accept.lock").exists()
 
-    # Real run removes scratch, logs removed items and bytes, keeps receipts/worktree/young/recent events.
+    # Real run removes scratch, logs removed items and bytes, keeps receipts/worktree/young/events.jsonl.
     old_meta_mtime = (old_run / "meta.json").stat().st_mtime_ns
     real = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
     assert real.returncode == 0, real.stdout + real.stderr
     assert "20261101T000000-sol-old: removed" in real.stdout
-    assert "20261204T000000-audit-mid: removed child/tmp, tree" in real.stdout
-    assert "20261102T000000-ask-gcd: removed events.jsonl" in real.stdout
+    assert "20261204T000000-audit-mid: removed child/tmp, tree, candidate.tar" in real.stdout
+    assert "20261102T000000-ask-gcd" not in real.stdout
     assert "20261209T100000-sol-young" not in real.stdout
     assert "freed" in real.stdout
 
     assert not (old_run / "child/tmp").exists()
-    assert not (old_run / "events.jsonl").exists()
+    assert (old_run / "events.jsonl").is_file()
     assert not (old_run / "input-0.tar").exists()
     assert not (old_run / "child-export.tar").exists()
     assert not (old_run / "inputs.json").exists()
@@ -13832,12 +13834,13 @@ def test_gc_scratch_only_prunes_scratch_respects_age_and_is_idempotent(repo, env
     assert not json.loads((old_run / "meta.json").read_text()).get("gc_at")
 
     assert not (mid_audit / "tree").exists()
+    assert not (mid_audit / "candidate.tar").exists()
     assert not (mid_audit / "child/tmp").exists()
-    assert (mid_audit / "events.jsonl").is_file()  # only 5d old (<=14d)
+    assert (mid_audit / "events.jsonl").is_file()
     assert (mid_audit / "packet.md").is_file()
 
     assert (young_run / "child/tmp").is_dir()  # < 1 day old
-    assert not (old_gcd / "events.jsonl").exists()
+    assert (old_gcd / "events.jsonl").is_file()
 
     # Second invocation is strictly idempotent: zero rewrites, zero output, exit 0.
     mtimes_before = {r: (r / "meta.json").stat().st_mtime_ns for r in (old_run, mid_audit, young_run, old_gcd)}
@@ -13847,12 +13850,13 @@ def test_gc_scratch_only_prunes_scratch_respects_age_and_is_idempotent(repo, env
     for r, before in mtimes_before.items():
         assert (r / "meta.json").stat().st_mtime_ns == before
 
-    # Without --older-than, even the young finished run loses its scratch (but keeps <=14d events.jsonl).
+    # Without --older-than, even the young finished run loses its scratch (while keeping events.jsonl).
     no_age = invoke(environment, "gc", "--scratch-only")
     assert no_age.returncode == 0, no_age.stdout + no_age.stderr
     assert "20261209T100000-sol-young: removed" in no_age.stdout
     assert not (young_run / "child/tmp").exists()
     assert (young_run / "events.jsonl").is_file()
+    assert not hasattr(runner, "EVENTS_RETENTION_DAYS")
 
 
 def test_gc_scratch_only_settles_abandoned_and_respects_locks_and_live_pids(repo, environment):
@@ -13891,36 +13895,53 @@ def test_gc_scratch_only_settles_abandoned_and_respects_locks_and_live_pids(repo
     )
     (live_pid_run / "runner.lock").write_text("")
 
-    with (locked_run / "runner.lock").open("r+b") as lk1, (finishing_run / "runner.lock").open("r+b") as lk2:
+    # 5. Finished run whose accept.lock is held (e.g. concurrent `agent-run accept`) -> skipped non-blocking.
+    accept_locked_run, _ = _make_synthetic_run(
+        runs_root, "20261112T000000-sol-accepting", lane="sol", state="ok",
+        ended_days_ago=20, with_tmp=True, with_events=True,
+    )
+    (accept_locked_run / "accept.lock").write_text("")
+
+    with (
+        (locked_run / "runner.lock").open("r+b") as lk1,
+        (finishing_run / "runner.lock").open("r+b") as lk2,
+        (accept_locked_run / "accept.lock").open("r+b") as lk3,
+    ):
         fcntl.flock(lk1, fcntl.LOCK_EX)
         fcntl.flock(lk2, fcntl.LOCK_EX)
+        fcntl.flock(lk3, fcntl.LOCK_EX)
 
         # Dry run sees only dead_run, does not settle dead_run on disk.
         dry = invoke(environment, "gc", "--scratch-only", "--older-than", "1", "--dry-run")
         assert dry.returncode == 0, dry.stdout + dry.stderr
-        assert "20261108T000000-sol-abandoned: would remove child/tmp, events.jsonl" in dry.stdout
+        assert "20261108T000000-sol-abandoned: would remove child/tmp (" in dry.stdout
         assert "20261109T000000-sol-locked" not in dry.stdout
         assert "20261110T000000-sol-finishing" not in dry.stdout
         assert "20261111T000000-sol-livepid" not in dry.stdout
+        assert "20261112T000000-sol-accepting" not in dry.stdout
         assert json.loads((dead_run / "meta.json").read_text())["state"] == "running"
 
-        # Real sweep settles dead_run and removes its scratch, skips the other three cleanly (exit 0).
+        # Real sweep settles dead_run and removes its scratch, skips the other four cleanly (exit 0).
         real = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
         assert real.returncode == 0, real.stdout + real.stderr
-        assert "20261108T000000-sol-abandoned: removed child/tmp, events.jsonl" in real.stdout
+        assert "20261108T000000-sol-abandoned: removed child/tmp (" in real.stdout
         assert json.loads((dead_run / "meta.json").read_text())["state"] == "abandoned"
         assert not (dead_run / "child/tmp").exists()
-        assert not (dead_run / "events.jsonl").exists()
+        assert (dead_run / "events.jsonl").is_file()
 
         for untouched in (locked_run, finishing_run, live_pid_run):
             assert (untouched / "child/tmp").is_dir()
             assert (untouched / "events.jsonl").is_file()
             assert not (untouched / "accept.lock").exists()
+        assert (accept_locked_run / "child/tmp").is_dir()
+        assert (accept_locked_run / "events.jsonl").is_file()
         assert json.loads((live_pid_run / "meta.json").read_text())["state"] == "running"
 
-        # Single-run --scratch-only refuses an active locked run.
+        # Single-run --scratch-only refuses an active locked run and an accept-locked run without blocking.
         single = invoke(environment, "gc", locked_run.name, "--scratch-only")
         assert single.returncode == 1 and "running worker" in single.stderr
+        single_accept = invoke(environment, "gc", accept_locked_run.name, "--scratch-only")
+        assert single_accept.returncode == 1 and "busy" in single_accept.stderr
 
         # Second sweep does nothing and prints nothing.
         second = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
@@ -13937,7 +13958,7 @@ def test_gc_scratch_only_never_follows_symlinks_out_of_root(environment, tmp_pat
     outside_ev = tmp_path / "outside-events.jsonl"
     outside_ev.write_text("keep events")
 
-    # Run 1: child/tmp is a symlink to outside, events.jsonl is a symlink to outside_ev.
+    # Run 1: child/tmp is a symlink to outside; events.jsonl is left untouched.
     r1, _ = _make_synthetic_run(runs_root, "20261101T000000-sol-link1", ended_days_ago=20, with_events=False)
     (r1 / "child/tmp").symlink_to(outside, target_is_directory=True)
     (r1 / "events.jsonl").symlink_to(outside_ev)
@@ -13951,22 +13972,28 @@ def test_gc_scratch_only_never_follows_symlinks_out_of_root(environment, tmp_pat
     (r3 / "child").rmdir()
     (r3 / "child").symlink_to(outside, target_is_directory=True)
 
-    # Run 4: audit tree is a symlink to outside -> refused, continues cleaning others.
-    r4, _ = _make_synthetic_run(runs_root, "20261104T000000-audit-link4", lane="audit", ended_days_ago=5)
+    # Run 4: audit tree is a symlink to outside -> refused, while candidate.tar & child/tmp are STILL removed!
+    r4, _ = _make_synthetic_run(runs_root, "20261104T000000-audit-link4", lane="audit", ended_days_ago=5, with_tmp=True)
     (r4 / "tree").symlink_to(outside, target_is_directory=True)
+    (r4 / "candidate.tar").write_bytes(b"t" * 4096)
 
     dry = invoke(environment, "gc", "--scratch-only", "--dry-run")
     assert dry.returncode == 1
     assert "unsafe audit tree target" in dry.stderr
+    assert "20261104T000000-audit-link4: would remove child/tmp, candidate.tar" in dry.stdout
     assert (outside / "secret.txt").read_text() == "keep me"
     assert outside_ev.read_text() == "keep events"
 
     real = invoke(environment, "gc", "--scratch-only")
     assert real.returncode == 1
     assert "unsafe audit tree target" in real.stderr
+    assert "20261104T000000-audit-link4: removed child/tmp, candidate.tar" in real.stdout
+    assert "gc --scratch-only: 3 runs," in real.stdout
     assert not (r1 / "child/tmp").is_symlink()
-    assert not (r1 / "events.jsonl").is_symlink()
+    assert (r1 / "events.jsonl").is_symlink()  # events.jsonl never pruned
     assert not (r2 / "child/tmp").exists()
+    assert not (r4 / "child/tmp").exists()
+    assert not (r4 / "candidate.tar").exists()
     assert (outside / "secret.txt").read_text() == "keep me"
     assert outside_ev.read_text() == "keep events"
 
@@ -14007,6 +14034,167 @@ def test_gc_plain_older_than_skips_gc_at_and_supports_dry_run_and_empty_home(rep
     assert (run / "meta.json").stat().st_mtime_ns == mtime_first
 
 
+def test_scratch_removal_never_modifies_non_dirs_and_hardens_dir_chmod(environment, tmp_path, monkeypatch):
+    env, _ = environment
+    runs_root = Path(env["AGENT_RUN_HOME"])
+    runs_root.mkdir(parents=True)
+
+    # External read-only file hardlinked into child/tmp (both as a nested file and as top-level child/tmp).
+    outside_a = tmp_path / "outside-a.txt"
+    outside_b = tmp_path / "outside-b.txt"
+    outside_a.write_text("precious-a")
+    outside_b.write_text("precious-b")
+    outside_a.chmod(0o444)
+    outside_b.chmod(0o444)
+
+    r1, _ = _make_synthetic_run(runs_root, "20261101T000000-sol-hardlink1", ended_days_ago=5, with_tmp=False)
+    (r1 / "child/tmp/sub").mkdir(parents=True)
+    os.link(outside_a, r1 / "child/tmp/sub/hl.txt")
+    (r1 / "child/tmp/sub").chmod(0o555)
+
+    r2, _ = _make_synthetic_run(runs_root, "20261102T000000-sol-hardlink2", ended_days_ago=5, with_tmp=False)
+    os.link(outside_b, r2 / "child/tmp")
+
+    chflags_calls = []
+    chmod_calls = []
+    real_chmod = os.chmod
+
+    def spy_chflags(name, value, **kwargs):
+        chflags_calls.append(name)
+
+    def spy_chmod(path, mode, *args, **kwargs):
+        chmod_calls.append((path, mode, kwargs))
+        return real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(runner.os, "chflags", spy_chflags, raising=False)
+    monkeypatch.setattr(runner.os, "supports_dir_fd", runner.os.supports_dir_fd | {spy_chflags})
+    monkeypatch.setattr(runner.os, "chmod", spy_chmod)
+
+    for r in (r1, r2):
+        with runner.pin_directory(r) as pinned:
+            removed, freed, errors = runner.gc_scratch_run(pinned, raise_on_active=True)
+            assert removed == ["child/tmp"] and freed > 0 and not errors
+
+    # Non-directories (hl.txt, top-level hardlink tmp) were NEVER chflagged or chmodded.
+    assert "hl.txt" not in chflags_calls
+    assert not any(str(p) in ("hl.txt", "tmp") for p, _, _ in chmod_calls)
+    assert (outside_a.stat().st_mode & 0o777) == 0o444 and outside_a.read_text() == "precious-a"
+    assert (outside_b.stat().st_mode & 0o777) == 0o444 and outside_b.read_text() == "precious-b"
+
+    # chmod_dir refuses symlinks and regular files (hardlinks) without modifying targets.
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    outside_dir.chmod(0o555)
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    (probe / "sym").symlink_to(outside_dir)
+    os.link(outside_a, probe / "hardlink")
+    pfd = os.open(probe, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OSError):
+            runner.chmod_dir(pfd, "sym", 0o700)
+        with pytest.raises(NotADirectoryError):
+            runner.chmod_dir(pfd, "hardlink", 0o700)
+    finally:
+        os.close(pfd)
+    assert (outside_dir.stat().st_mode & 0o777) == 0o555
+    assert (outside_a.stat().st_mode & 0o777) == 0o444
+    outside_dir.chmod(0o755)
+    outside_a.chmod(0o644)
+    outside_b.chmod(0o644)
+
+
+def test_finish_skips_scratch_removal_when_stop_group_unconfirmed(repo, environment, monkeypatch):
+    env, brief = environment
+    env["FAKE_MODE"] = "sleep"
+    env["FAKE_WRITE_TMP"] = "1"
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    orphan_procs = []
+
+    def fail_stop_group(proc, expected, grace_seconds=10):
+        orphan_procs.append(proc)
+        return False
+
+    monkeypatch.setattr(runner, "stop_group", fail_stop_group)
+    rc = runner.main(["sol", "--repo", str(repo), "--brief", str(brief), "--timeout", "0.3"])
+    assert rc == 1
+    run, meta = last_run(environment)
+    assert "unverified" in meta.get("cancel_note", "")
+    # Finish cleanup was skipped because child process group was not confirmed stopped.
+    assert (run / "child/tmp").is_dir()
+
+    # Stop the synthetic child so gc --scratch-only can take it later.
+    for proc in orphan_procs:
+        proc.kill()
+        proc.wait(timeout=5)
+    gc = invoke(environment, "gc", "--scratch-only")
+    assert gc.returncode == 0, gc.stdout + gc.stderr
+    assert not (run / "child/tmp").exists()
+
+
+def test_finish_cleans_leftover_candidate_tar_and_isolates_artifact_failures(repo, environment, monkeypatch):
+    env, brief = environment
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    brief.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic\n")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    # Plant a leftover candidate.tar during remove_audit_tree and fail remove_child_tmp:
+    # both tree/ and candidate.tar must still be removed independently on finish.
+    orig_remove_audit = runner.remove_audit_tree
+
+    def fail_tmp(_run):
+        raise PermissionError("simulated tmp error")
+
+    def plant_tar_and_remove_tree(run):
+        runner.atomic_bytes(run / "candidate.tar", b"leftover tar bytes")
+        return orig_remove_audit(run)
+
+    monkeypatch.setattr(runner, "remove_child_tmp", fail_tmp)
+    monkeypatch.setattr(runner, "remove_audit_tree", plant_tar_and_remove_tree)
+
+    rc = runner.main(["audit", "--packet", str(brief), "--candidate", candidate, "--repo", str(repo)])
+    assert rc == 0
+    run, _ = last_run(environment)
+    assert not (run / "tree").exists()
+    assert not (run / "candidate.tar").exists()
+
+
+def test_gc_scratch_only_lock_order_accept_before_runner(environment, monkeypatch):
+    env, _ = environment
+    runs_root = Path(env["AGENT_RUN_HOME"])
+    runs_root.mkdir(parents=True)
+    run, _ = _make_synthetic_run(runs_root, "20261101T000000-sol-order", ended_days_ago=5, with_tmp=True)
+    (run / "runner.lock").write_text("")
+
+    lock_events = []
+    real_open_lock = runner.open_lock
+    real_flock = runner.fcntl.flock
+    fd_names = {}
+
+    def spy_open_lock(path, *args, **kwargs):
+        f = real_open_lock(path, *args, **kwargs)
+        fd_names[f.fileno()] = path.name
+        return f
+
+    def spy_flock(f, op):
+        name = fd_names.get(f.fileno())
+        if name:
+            lock_events.append((name, bool(op & runner.fcntl.LOCK_NB)))
+        return real_flock(f, op)
+
+    monkeypatch.setattr(runner, "open_lock", spy_open_lock)
+    monkeypatch.setattr(runner.fcntl, "flock", spy_flock)
+
+    with runner.pin_directory(run) as pinned:
+        removed, freed, errors = runner.gc_scratch_run(pinned, raise_on_active=True)
+    assert removed == ["child/tmp"] and freed > 0 and not errors
+    # After the initial runner.lock probe, canonical non-blocking order is accept.lock then runner.lock.
+    assert lock_events[-2:] == [("accept.lock", True), ("runner.lock", True)]
+
+
 def test_gc_help_documents_scratch_only_and_dry_run(environment):
     root_help = invoke(environment, "--help")
     assert root_help.returncode == 0 and "--scratch-only" in root_help.stdout
@@ -14014,4 +14202,5 @@ def test_gc_help_documents_scratch_only_and_dry_run(environment):
     assert gc_help.returncode == 0
     assert "--scratch-only" in gc_help.stdout
     assert "--dry-run" in gc_help.stdout
-    assert "14d" in gc_help.stdout
+    assert "candidate.tar" in gc_help.stdout
+    assert "14d" not in gc_help.stdout

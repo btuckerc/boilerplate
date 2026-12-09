@@ -165,7 +165,6 @@ LOCAL_OMP_TIMEOUT_EXIT = 124  # SHELL_LAUNCHER signals OMP ran at least its --ma
 LOCAL_STREAM_BUDGET = 128 * 1024 * 1024
 LOCAL_GIT_MAX_OUTPUT = LOCAL_STREAM_BUDGET
 ABANDONED_PATCH_TIMEOUT = 120
-EVENTS_RETENTION_DAYS = 14
 LOCAL_FILE_LIMIT = 256 * 1024 * 1024
 LOCAL_MAX_JSONL_RECORDS = 500_000  # Local transcripts so far peak near 75,000 records
 LOCAL_BRIEF_MAX_BYTES = 1024 * 1024
@@ -1762,6 +1761,29 @@ def now():
 
 def state_home():
     return Path(os.environ.get("AGENT_RUN_HOME", "~/.local/state/agent-runs")).expanduser().resolve()
+
+
+def chmod_dir(directory_fd, name, mode):
+    """Chmod a directory beneath directory_fd without following symlinks or modifying non-directories."""
+    try:
+        dfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+    except PermissionError:
+        if hasattr(os, "O_PATH"):
+            ofd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            try:
+                os.chmod(f"/proc/self/fd/{ofd}", mode)
+            finally:
+                os.close(ofd)
+            return
+        st = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode):
+            raise NotADirectoryError(f"refusing to chmod non-directory: {name}")
+        os.chmod(name, mode, dir_fd=directory_fd, follow_symlinks=False)
+        return
+    try:
+        os.fchmod(dfd, mode)
+    finally:
+        os.close(dfd)
 
 
 def chmod_entry(directory_fd, name, mode):
@@ -4173,7 +4195,7 @@ def reap_strays(before):
                 os.waitpid(pid, 0)
 
 
-def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runner_lock=None, slot_lock=None):
+def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runner_lock=None, slot_lock=None, unstopped=None):
     output = run / ("setup.log" if setup else "events.jsonl")
     with contextlib.ExitStack() as descriptors, open_read(run / "prompt.md") as inp, \
             atomic_stream(output) as out, atomic_stream(run / "stderr.log") as err:
@@ -4219,6 +4241,9 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
         before = child_pids()
         proc = subprocess.Popen(command, cwd=cwd, env=child_env(tmpdir=tmpdir, setup=setup), stdin=subprocess.PIPE, preexec_fn=child_setup,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=pass_fds)
+        orphan = [False]
+        if unstopped is not None:
+            descriptors.callback(lambda: unstopped.__setitem__(0, True) if (orphan[0] or proc.poll() is None) else None)
         if export_write is not None:
             os.close(export_write)
             pending.remove(export_write)
@@ -4226,7 +4251,6 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
         meta.update(pid=proc.pid, pgid=proc.pid, child_start=child_start)
         atomic_json(run / "meta.json", meta)
         reason = None
-        orphan = False
         position = 0
         # Local runs' stdout+stderr (and a shell consult's run/child export) land in host files: cap them.
         streams = [(proc.stdout, out, "streams"), (proc.stderr, err, "streams")]
@@ -4290,8 +4314,8 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
                 if reason and proc.poll() is None:
                     if not stop_group(proc, meta["child_start"]):
                         meta["cancel_note"] = f"child pid {proc.pid} unverified; stop it by hand"
-                        orphan = True
-                if proc.poll() is not None or orphan:
+                        orphan[0] = True
+                if proc.poll() is not None or orphan[0]:
                     for key in list(io.get_map().values()):
                         if key.fileobj is proc.stdin:
                             retire(key.fileobj)
@@ -4308,7 +4332,7 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
                             retire(proc.stdin)
                     else:
                         receive(key)
-        if not orphan:
+        if not orphan[0]:
             reap_strays(before | {proc.pid})
         if reason is None and meta.get("output_budget_exceeded"):
             # Also when the overrun arrived in the final drain, after the child had exited.
@@ -4816,6 +4840,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     read_token = None
     omp_max_time = None
     omp_max_time_reached = False
+    child_unstopped = [False]
     initial_verification = meta["verification"]
     try:
         atomic_json(run / "meta.json", meta)
@@ -5015,7 +5040,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             terminal = "timeout"
         if lane == "sol" and args.setup and not terminal:
             child_code, terminal = execute(["/bin/sh", "-c", args.setup], cwd, run, meta, deadline, interrupted,
-                                           setup=True, runner_lock=runner_lock, slot_lock=slot)
+                                           setup=True, runner_lock=runner_lock, slot_lock=slot,
+                                           unstopped=child_unstopped)
             if child_code and not terminal:
                 terminal = "failed"
                 meta["error"] = f"setup failed with exit {child_code}"
@@ -5026,7 +5052,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             if omp:
                 _check_local_abort(deadline, is_cancelled, "Local launch")
             child_code, terminal = execute(command, cwd, run, meta, deadline, interrupted,
-                                           runner_lock=runner_lock, slot_lock=slot)
+                                           runner_lock=runner_lock, slot_lock=slot,
+                                           unstopped=child_unstopped)
             if meta.get("local_shell") and terminal is None and child_code == LOCAL_OMP_TIMEOUT_EXIT:
                 omp_max_time_reached = True
             if meta.get("local_shell"):
@@ -5246,15 +5273,22 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             atomic_json(run / "result.json", result)
         append_index(root, meta)
         try:
-            try:
-                remove_child_tmp(run)
-            except Exception as exc:
-                print(f"agent-run: scratch cleanup failed for {run_id} (child/tmp): {exc}", file=sys.stderr)
-            if lane == "audit":
+            if not child_unstopped[0] and not meta.get("cancel_note"):
                 try:
-                    remove_audit_tree(run)
+                    remove_child_tmp(run)
                 except Exception as exc:
-                    print(f"agent-run: scratch cleanup failed for {run_id} (tree): {exc}", file=sys.stderr)
+                    print(f"agent-run: scratch cleanup failed for {run_id} (child/tmp): {exc}", file=sys.stderr)
+                if lane == "audit":
+                    try:
+                        remove_audit_tree(run)
+                    except Exception as exc:
+                        print(f"agent-run: scratch cleanup failed for {run_id} (tree): {exc}", file=sys.stderr)
+                    try:
+                        os.unlink("candidate.tar", dir_fd=run.fd)
+                    except FileNotFoundError:
+                        pass
+                    except Exception as exc:
+                        print(f"agent-run: scratch cleanup failed for {run_id} (candidate.tar): {exc}", file=sys.stderr)
         finally:
             for sig, handler in old_handlers.items():
                 signal.signal(sig, handler)
@@ -5362,7 +5396,11 @@ def get_run(root, run_id, *, persist=True, lock_accept=False):
         yield run, settle_abandoned(run, json.loads(read_bytes(run / "meta.json")), persist=persist)
 
 
-def clear_user_flags(directory_fd, name, absolute_root, relative="."):
+def clear_user_flags(directory_fd, name, absolute_root, relative=".", *, dirs_only=False):
+    if dirs_only:
+        entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(entry.st_mode):
+            return
     chflags = getattr(os, "chflags", None)
     if chflags is not None and chflags in os.supports_dir_fd:
         try:
@@ -5376,6 +5414,8 @@ def clear_user_flags(directory_fd, name, absolute_root, relative="."):
     if lchflags is None:
         return
     entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    if dirs_only and not stat.S_ISDIR(entry.st_mode):
+        return
     if not getattr(entry, "st_flags", 0):
         return
     absolute_path = absolute_root / relative / name
@@ -5471,7 +5511,7 @@ def measure_tree(parent_fd, root_name):
     return total
 
 
-def remove_tree(parent_fd, root_name, absolute_parent):
+def remove_tree(parent_fd, root_name, absolute_parent, *, touch_non_dirs=False):
     """Remove one entry beneath a pinned parent without traversing symlinks; return disk bytes freed."""
     if root_name in {"", ".", ".."} or "/" in root_name:
         raise ValueError("unsafe removal entry name")
@@ -5480,11 +5520,13 @@ def remove_tree(parent_fd, root_name, absolute_parent):
     except FileNotFoundError:
         return 0
     freed = _stat_bytes(entry)
-    clear_user_flags(parent_fd, root_name, absolute_parent)
     if not stat.S_ISDIR(entry.st_mode):
+        if touch_non_dirs:
+            clear_user_flags(parent_fd, root_name, absolute_parent)
         os.unlink(root_name, dir_fd=parent_fd)
         return freed
-    chmod_entry(parent_fd, root_name, 0o700)
+    clear_user_flags(parent_fd, root_name, absolute_parent, dirs_only=not touch_non_dirs)
+    chmod_dir(parent_fd, root_name, 0o700)
 
     def walk_error(exc):
         raise exc
@@ -5493,14 +5535,17 @@ def remove_tree(parent_fd, root_name, absolute_parent):
     # its parent fd, avoiding recursion and reopen-from-root quadratic I/O.
     for relative, dirs, files, fd in os.fwalk(root_name, dir_fd=parent_fd, topdown=True,
                                              follow_symlinks=False, onerror=walk_error):
-        for name in files:
-            clear_user_flags(fd, name, absolute_parent, relative)
+        if touch_non_dirs:
+            for name in files:
+                clear_user_flags(fd, name, absolute_parent, relative)
         for name in dirs[:]:
-            clear_user_flags(fd, name, absolute_parent, relative)
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if stat.S_ISDIR(st.st_mode):
-                chmod_entry(fd, name, 0o700)
+                clear_user_flags(fd, name, absolute_parent, relative, dirs_only=not touch_non_dirs)
+                chmod_dir(fd, name, 0o700)
             else:
+                if touch_non_dirs:
+                    clear_user_flags(fd, name, absolute_parent, relative)
                 # Prune directory symlinks before fwalk can open them.
                 freed += _stat_bytes(st)
                 dirs.remove(name)
@@ -5510,7 +5555,8 @@ def remove_tree(parent_fd, root_name, absolute_parent):
         for name in files:
             with contextlib.suppress(OSError):
                 freed += _stat_bytes(os.stat(name, dir_fd=fd, follow_symlinks=False))
-            clear_user_flags(fd, name, absolute_parent, relative)
+            if touch_non_dirs:
+                clear_user_flags(fd, name, absolute_parent, relative)
             os.unlink(name, dir_fd=fd)
         for name in dirs:
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -5541,11 +5587,14 @@ def measure_child_tmp(run):
         return measure_tree(child.fd, "tmp")
 
 
+_MANUAL_GC = contextvars.ContextVar("_manual_gc", default=False)
+
+
 def remove_child_tmp(run):
     if not (run / "child").exists():
         return 0
     with run.open_dir("child") as child:
-        return remove_tree(child.fd, "tmp", Path(str(run)).absolute() / "child")
+        return remove_tree(child.fd, "tmp", Path(str(run)).absolute() / "child", touch_non_dirs=_MANUAL_GC.get())
 
 
 def remove_audit_tree(run):
@@ -5555,27 +5604,45 @@ def remove_audit_tree(run):
         return 0
     if stat.S_ISLNK(entry.st_mode):
         raise ValueError("unsafe audit tree target")
-    return remove_tree(run.fd, "tree", Path(str(run)).absolute())
+    return remove_tree(run.fd, "tree", Path(str(run)).absolute(), touch_non_dirs=False)
+
+
+def _has_scratch_candidates(run, meta):
+    if _child_tmp_present(run):
+        return True
+    if meta.get("lane") == "audit":
+        for name in ("tree", "candidate.tar"):
+            try:
+                os.stat(name, dir_fd=run.fd, follow_symlinks=False)
+                return True
+            except FileNotFoundError:
+                pass
+    for name in os.listdir(run.fd):
+        if is_local_temp_artifact(name):
+            return True
+    return False
 
 
 def gc_scratch_run(run, *, now_ts=None, older_than=None, dry_run=False, raise_on_active=True):
     """Remove only scratch from one finished, unlocked run (never worktrees or receipts).
 
-    Removes child/tmp, audit tree/, local temp artifacts, and events.jsonl when the run ended
-    more than EVENTS_RETENTION_DAYS ago. Returns (removed_items, freed_bytes).
+    Removes child/tmp, audit tree/ and leftover candidate.tar, and local temp artifacts.
+    Returns (removed_items, freed_bytes, errors).
     """
     now_ts = time.time() if now_ts is None else now_ts
     meta = json.loads(read_bytes(run / "meta.json"))
-    needs_settle = meta.get("state") == "running"
-    if needs_settle and not dry_run:
-        if _run_has_live_pid(meta):
-            if raise_on_active:
-                raise ValueError("refusing to gc a running worker")
-            return [], 0
-        if older_than is not None:
-            ts_abandoned = _parse_iso_timestamp(meta.get("started_at"))
-            if ts_abandoned is None or ts_abandoned >= now_ts - older_than * 86400:
-                return [], 0
+    pre_state = meta.get("state")
+    if pre_state in {"running", "abandoned"} and _run_has_live_pid(meta):
+        if raise_on_active:
+            raise ValueError("refusing to gc a running worker")
+        return [], 0, []
+    if older_than is not None:
+        pre_ts = _parse_iso_timestamp(meta.get("started_at")) if pre_state == "running" else _run_age_timestamp(meta)
+        if pre_ts is None or pre_ts >= now_ts - older_than * 86400:
+            return [], 0, []
+    if pre_state != "running" and not _has_scratch_candidates(run, meta):
+        return [], 0, []
+    if not dry_run:
         # Probe runner.lock before creating accept.lock so live runs stay untouched.
         try:
             with open_lock(run / "runner.lock", create=False) as probe_lock:
@@ -5584,14 +5651,23 @@ def gc_scratch_run(run, *, now_ts=None, older_than=None, dry_run=False, raise_on
                 except BlockingIOError:
                     if raise_on_active:
                         raise ValueError("refusing to gc a running worker") from None
-                    return [], 0
+                    return [], 0, []
         except FileNotFoundError:
             pass
     with contextlib.ExitStack() as locks:
-        if needs_settle and not dry_run:
-            # Lock order matches get_run + gc_run: accept.lock before runner.lock.
-            accept_lock = locks.enter_context(open_lock(run / "accept.lock"))
-            fcntl.flock(accept_lock, fcntl.LOCK_EX)
+        # Canonical lock order matching get_run + accept + gc_run: accept.lock before runner.lock,
+        # both non-blocking so gc --scratch-only never blocks or races accept/runner.
+        try:
+            accept_lock = locks.enter_context(open_lock(run / "accept.lock", create=not dry_run))
+        except FileNotFoundError:
+            accept_lock = None
+        if accept_lock is not None:
+            try:
+                fcntl.flock(accept_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if raise_on_active:
+                    raise ValueError("refusing to gc a run busy with accept or gc") from None
+                return [], 0, []
         try:
             run_lock = locks.enter_context(open_lock(run / "runner.lock", create=False))
         except FileNotFoundError:
@@ -5602,66 +5678,98 @@ def gc_scratch_run(run, *, now_ts=None, older_than=None, dry_run=False, raise_on
             except BlockingIOError:
                 if raise_on_active:
                     raise ValueError("refusing to gc a running worker") from None
-                return [], 0
+                return [], 0, []
         # Re-read under lock so we observe any finalization that just completed.
         meta = json.loads(read_bytes(run / "meta.json"))
         state = meta.get("state")
         if state in {"running", "abandoned"} and _run_has_live_pid(meta):
             if raise_on_active:
                 raise ValueError("refusing to gc a running worker")
-            return [], 0
+            return [], 0, []
         if state == "running":
             ts_abandoned = _parse_iso_timestamp(meta.get("started_at"))
             if older_than is not None:
                 if ts_abandoned is None or ts_abandoned >= now_ts - older_than * 86400:
-                    return [], 0
+                    return [], 0, []
             if dry_run:
                 meta = dict(meta, state="abandoned")
-            elif needs_settle:
-                meta = _settle_locked_abandoned(run, meta)
             else:
-                return [], 0
+                meta = _settle_locked_abandoned(run, meta)
             state = meta.get("state")
         if state == "running":
             if raise_on_active:
                 raise ValueError("refusing to gc a running worker")
-            return [], 0
+            return [], 0, []
 
         age_ts = _run_age_timestamp(meta)
         if older_than is not None:
             if age_ts is None or age_ts >= now_ts - older_than * 86400:
-                return [], 0
+                return [], 0, []
 
         removed = []
         freed = 0
+        cleanup_errors = []
 
         if _child_tmp_present(run):
-            if dry_run:
-                freed += measure_child_tmp(run)
-            else:
-                freed += remove_child_tmp(run)
-            removed.append("child/tmp")
+            try:
+                if dry_run:
+                    freed += measure_child_tmp(run)
+                else:
+                    freed += remove_child_tmp(run)
+                removed.append("child/tmp")
+            except Exception as exc:
+                cleanup_errors.append(f"child/tmp: {exc}")
 
         if meta.get("lane") == "audit":
             try:
                 tree_st = os.stat("tree", dir_fd=run.fd, follow_symlinks=False)
             except FileNotFoundError:
                 tree_st = None
+            except OSError as exc:
+                cleanup_errors.append(f"tree: {exc}")
+                tree_st = None
             if tree_st is not None:
-                if stat.S_ISLNK(tree_st.st_mode):
-                    raise ValueError("unsafe audit tree target")
-                if dry_run:
-                    freed += measure_tree(run.fd, "tree")
-                else:
-                    freed += remove_audit_tree(run)
-                removed.append("tree")
+                try:
+                    if stat.S_ISLNK(tree_st.st_mode):
+                        raise ValueError("unsafe audit tree target")
+                    if dry_run:
+                        freed += measure_tree(run.fd, "tree")
+                    else:
+                        freed += remove_audit_tree(run)
+                    removed.append("tree")
+                except Exception as exc:
+                    cleanup_errors.append(f"tree: {exc}")
 
-        cleanup_errors = []
+            try:
+                tar_st = os.stat("candidate.tar", dir_fd=run.fd, follow_symlinks=False)
+            except FileNotFoundError:
+                tar_st = None
+            except OSError as exc:
+                cleanup_errors.append(f"candidate.tar: {exc}")
+                tar_st = None
+            if tar_st is not None:
+                if dry_run:
+                    freed += _stat_bytes(tar_st)
+                    removed.append("candidate.tar")
+                else:
+                    try:
+                        os.unlink("candidate.tar", dir_fd=run.fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        cleanup_errors.append(f"candidate.tar: {exc}")
+                    else:
+                        freed += _stat_bytes(tar_st)
+                        removed.append("candidate.tar")
+
         for name in sorted(os.listdir(run.fd)):
             if is_local_temp_artifact(name):
                 try:
                     st = os.stat(name, dir_fd=run.fd, follow_symlinks=False)
                 except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    cleanup_errors.append(f"{name}: {exc}")
                     continue
                 if dry_run:
                     freed += _stat_bytes(st)
@@ -5677,29 +5785,7 @@ def gc_scratch_run(run, *, now_ts=None, older_than=None, dry_run=False, raise_on
                         freed += _stat_bytes(st)
                         removed.append(name)
 
-        if age_ts is not None and age_ts < now_ts - EVENTS_RETENTION_DAYS * 86400:
-            try:
-                ev_st = os.stat("events.jsonl", dir_fd=run.fd, follow_symlinks=False)
-            except FileNotFoundError:
-                ev_st = None
-            if ev_st is not None:
-                if dry_run:
-                    freed += _stat_bytes(ev_st)
-                    removed.append("events.jsonl")
-                else:
-                    try:
-                        os.unlink("events.jsonl", dir_fd=run.fd)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as exc:
-                        cleanup_errors.append(f"events.jsonl: {exc}")
-                    else:
-                        freed += _stat_bytes(ev_st)
-                        removed.append("events.jsonl")
-
-        if cleanup_errors:
-            raise RuntimeError(f"scratch cleanup failed: {'; '.join(cleanup_errors)}")
-        return removed, freed
+        return removed, freed, cleanup_errors
 
 
 def gc_dry_run(run, *, now_ts=None, older_than=None, skip_gc_at=False, raise_on_active=True):
@@ -5763,6 +5849,9 @@ def gc_dry_run(run, *, now_ts=None, older_than=None, skip_gc_at=False, raise_on_
                     raise ValueError("unsafe audit tree target")
                 freed += measure_tree(run.fd, "tree")
                 items.append("tree")
+            with contextlib.suppress(FileNotFoundError):
+                freed += _stat_bytes(os.stat("candidate.tar", dir_fd=run.fd, follow_symlinks=False))
+                items.append("candidate.tar")
         for name in sorted(os.listdir(run.fd)):
             if is_local_temp_artifact(name):
                 with contextlib.suppress(FileNotFoundError):
@@ -5814,7 +5903,11 @@ def gc_run(run, meta):
             meta["worktree_removed"] = now()
             atomic_json(run / "meta.json", meta)
         try:
-            remove_child_tmp(run)
+            manual_token = _MANUAL_GC.set(True)
+            try:
+                remove_child_tmp(run)
+            finally:
+                _MANUAL_GC.reset(manual_token)
         except Exception as exc:
             tmp_path = shlex.quote(str(run / "child/tmp"))
             recovery = ("on macOS a worker may leave ACLs or flags: "
@@ -5827,6 +5920,13 @@ def gc_run(run, meta):
         if meta.get("lane") == "audit":
             remove_audit_tree(run)
         cleanup_errors = []
+        if meta.get("lane") == "audit":
+            try:
+                os.unlink("candidate.tar", dir_fd=run.fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                cleanup_errors.append(f"candidate.tar: {exc}")
         for name in sorted(os.listdir(run.fd)):
             if is_local_temp_artifact(name):
                 try:
@@ -6170,10 +6270,14 @@ def management(args):
                 if not re.fullmatch(r"[A-Za-z0-9_-]+", args.run):
                     raise ValueError("invalid run id")
                 with root.open_dir(args.run) as run:
-                    removed, freed = gc_scratch_run(run, now_ts=now_ts, dry_run=args.dry_run, raise_on_active=True)
+                    removed, freed, errors = gc_scratch_run(
+                        run, now_ts=now_ts, dry_run=args.dry_run, raise_on_active=True,
+                    )
                 if removed:
                     print(f"gc {args.run}: {verb} {', '.join(removed)} ({_format_bytes(freed)})")
-                return 0
+                for err in errors:
+                    print(f"gc {args.run} failed: {err}", file=sys.stderr)
+                return 1 if errors else 0
             failed = False
             cleaned_runs = 0
             total_freed = 0
@@ -6188,7 +6292,7 @@ def management(args):
                     continue
                 try:
                     with root.open_dir(name) as run:
-                        removed, freed = gc_scratch_run(
+                        removed, freed, errors = gc_scratch_run(
                             run, now_ts=now_ts, older_than=args.older_than,
                             dry_run=args.dry_run, raise_on_active=False,
                         )
@@ -6196,6 +6300,10 @@ def management(args):
                         cleaned_runs += 1
                         total_freed += freed
                         print(f"gc {name}: {verb} {', '.join(removed)} ({_format_bytes(freed)})")
+                    if errors:
+                        failed = True
+                        for err in errors:
+                            print(f"gc {name} failed: {err}", file=sys.stderr)
                 except Exception as exc:
                     failed = True
                     print(f"gc {name} failed: {exc}", file=sys.stderr)
@@ -6323,7 +6431,7 @@ LANE_HELP = {
     "list": "recent runs and their states", "show": "one run's receipt and result path",
     "cancel": "stop a run",
     "gc": "remove a finished run's worktree and temporary files (receipts stay); "
-          "--scratch-only prunes only scratch (child/tmp, audit tree/, temp tars, and events.jsonl >14d old)",
+          "--scratch-only prunes only scratch (child/tmp, audit tree/ and candidate.tar, and local temp artifacts)",
     "accept": "stage a reviewed worker patch without committing, run repo-check, and gc on success",
 }
 DEFAULT_TIMEOUT = 1800
@@ -6384,8 +6492,8 @@ def main(argv=None):
             sub.add_argument("--older-than", type=nonnegative, metavar="DAYS",
                              help="every finished run older than DAYS")
             sub.add_argument("--scratch-only", action="store_true",
-                             help="remove only scratch (child/tmp, audit tree/, local temp artifacts, "
-                                  "and events.jsonl >14d old); never removes worktrees or receipts")
+                             help="remove only scratch (child/tmp, audit tree/ and candidate.tar, "
+                                  "and local temp artifacts); never removes worktrees, receipts, or events.jsonl")
             sub.add_argument("--dry-run", action="store_true",
                              help="report what would be removed and bytes freed without modifying anything")
         else:

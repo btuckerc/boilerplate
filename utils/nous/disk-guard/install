@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install nous root-level disk-guard drop-ins and updated nous-tmp-clean,
-# restart systemd-journald, and run one-time journal vacuum + apt cache clean.
+# and restart systemd-journald (journald enforces SystemMaxUse on restart).
 #
 # Note: rsyslog logrotate is intentionally not overridden here. /etc/logrotate.d/rsyslog
 # is distro-owned, and logrotate rejects a second drop-in matching /var/log/syslog with
@@ -17,7 +17,7 @@ usage() {
 Usage: install [--dry-run]
 
 Install journald and apt disk-guard drop-ins plus the updated nous-tmp-clean,
-restart systemd-journald, and run one-time journalctl vacuum + apt-get clean.
+and restart systemd-journald.
 
 Options:
   --dry-run, -n   Print every action without making changes.
@@ -109,11 +109,9 @@ install_file 0644 "$APT_SRC" "$APT_DST"
 install_file 0755 "$TMP_CLEAN_SRC" "$TMP_CLEAN_DST"
 
 run_cmd systemctl restart systemd-journald
-run_cmd journalctl --vacuum-size=1G
-run_cmd apt-get clean
 
 if [[ $DRY_RUN -eq 1 ]]; then
-    echo "summary: ${installed_count} to install, ${unchanged_count} unchanged (dry run)"
+    echo "summary: ${installed_count} to install, ${unchanged_count} unchanged; would restart systemd-journald (dry run)"
 else
-    echo "summary: ${installed_count} installed, ${unchanged_count} unchanged"
+    echo "summary: ${installed_count} installed, ${unchanged_count} unchanged; restarted systemd-journald"
 fi

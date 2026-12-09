@@ -22,9 +22,6 @@ COUNCIL_SKILL = REPO_ROOT / "home/dot_local/share/decent-angl/skills/council/SKI
 DAY = 86400
 NOW = 1_800_000_000.0
 
-SDK_CLI_LINE = (json.dumps({"type": "user", "entrypoint": "sdk-cli", "message": "hi"}) + "\n").encode()
-CLI_LINE = (json.dumps({"type": "user", "entrypoint": "cli", "message": "hi"}) + "\n").encode()
-
 
 def load_module():
     loader = importlib.machinery.SourceFileLoader("nous_disk_hygiene", str(SCRIPT))
@@ -79,7 +76,7 @@ def make_env(tmp_path: Path, bin_dir: Path, proc_dir: Path, **extra: str) -> dic
     return env
 
 
-def test_shebang_is_system_python3_and_removed_steps_are_absent():
+def test_shebang_is_system_python3_and_removed_steps_are_absent(tmp_path, monkeypatch):
     assert SCRIPT.read_text(encoding="utf-8").splitlines()[0] == "#!/usr/bin/python3"
     mod = load_module()
     for removed_attr in (
@@ -89,8 +86,39 @@ def test_shebang_is_system_python3_and_removed_steps_are_absent():
         "step_go_cache",
         "GO_CACHE_LIMIT_BYTES",
         "step_mise_prune",
+        "step_omp",
+        "OMP_MAX_AGE_DAYS",
+        "step_codex",
+        "CODEX_MAX_AGE_DAYS",
+        "CODEX_KEEP_NEWEST",
+        "step_claude",
+        "CLAUDE_MAX_AGE_DAYS",
+        "is_headless_claude_project",
+        "is_claude_sdk_cli_transcript",
+        "UUID_RE",
     ):
         assert not hasattr(mod, removed_attr), f"removed symbol still present: {removed_attr}"
+
+    # Harness transcripts under ~/.omp, ~/.codex/sessions, ~/.claude/projects are never touched.
+    home = tmp_path / "home"
+    proc = tmp_path / "proc"
+    empty_bin = tmp_path / "empty_bin"
+    proc.mkdir()
+    empty_bin.mkdir()
+    omp_old = touch(home / ".omp/agent/sessions/p/old.jsonl", b"a" * 512, age_days=90)
+    omp_blob = touch(home / ".omp/agent/blobs/aa/bb", b"b" * 512, age_days=90)
+    codex_old = touch(home / ".codex/sessions/2026/01/01/rollout-old.jsonl", b"c" * 512, age_days=90)
+    claude_old = touch(
+        home / ".claude/projects/-tmp-headless/11111111-1111-4111-8111-111111111111.jsonl",
+        b'{"entrypoint":"sdk-cli"}\n',
+        age_days=90,
+    )
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    results = mod.run_all(dry_run=False, home=home, now=NOW, proc_root=proc)
+    assert [r.name for r in results] == ["agent-run-gc", "council", "uv-cache"]
+    assert omp_old.exists() and omp_blob.exists() and codex_old.exists() and claude_old.exists()
 
 
 def test_agent_run_gc_invokes_scratch_only_and_continues_on_failure(tmp_path):
@@ -163,9 +191,11 @@ print(f"{{label}}: 1 run, 20.0 MiB ({gc_bytes} B) {{action}}")
 """,
     )
     home = tmp_path / "home"
-    omp_bytes = 1024**2  # 1.00 MiB
-    touch(home / ".omp/agent/blobs/old", b"x" * omp_bytes, age_days=40, now=time.time())
-    expected_total = mod.fmt_bytes(gc_bytes + omp_bytes)
+    council_bytes = 1024**2  # 1.00 MiB
+    old_tree = home / ".local/state/council/2026-10-01-summary/tree-r1"
+    touch(old_tree / "blob.bin", b"x" * council_bytes, age_days=10, now=time.time())
+    set_dir_age(old_tree, age_days=10, now=time.time())
+    expected_total = mod.fmt_bytes(gc_bytes + council_bytes)
     assert expected_total == "21.00 MiB"
 
     env = make_env(tmp_path, bin_dir, proc_dir)
@@ -178,285 +208,33 @@ print(f"{{label}}: 1 run, 20.0 MiB ({gc_bytes} B) {{action}}")
     assert f"[summary] 2 item(s), freed {expected_total}" in res_real.stdout
 
 
-def test_omp_prunes_old_sessions_and_blobs_only_and_never_rmdirs_dirs(tmp_path):
-    mod = load_module()
-    home = tmp_path / "home"
-    outside = tmp_path / "outside"
-    outside_file = touch(outside / "precious.txt", b"keep", age_days=90)
-    outside_dir = outside / "precious_dir"
-    outside_nested = touch(outside_dir / "inner.txt", b"keep", age_days=90)
-
-    agent = home / ".omp/agent"
-    old_sess = touch(agent / "sessions/proj-a/old.jsonl", b"x" * 2048, age_days=45)
-    new_sess = touch(agent / "sessions/proj-b/new.jsonl", b"y" * 1024, age_days=10)
-    old_blob = touch(agent / "blobs/aa/bb", b"z" * 4096, age_days=31)
-    new_blob = touch(agent / "blobs/cc/dd", b"w" * 512, age_days=29)
-    preexisting_empty = agent / "sessions/empty-dir"
-    preexisting_empty.mkdir(parents=True)
-
-    # Symlinks inside sessions/blobs pointing outside must never be followed.
-    (agent / "sessions/escape_dir").symlink_to(outside_dir)
-    (agent / "blobs/escape_file").symlink_to(outside_file)
-
-    # Sibling entries under ~/.omp/agent must never be touched regardless of age.
-    protected = [
-        touch(agent / "agent.db", b"db", age_days=120),
-        touch(agent / "auth.json", b"tok", age_days=120),
-        touch(agent / ".env", b"KEY=1", age_days=120),
-        touch(agent / "config.yml", b"cfg", age_days=120),
-        touch(agent / "agents/custom.md", b"a", age_days=120),
-        touch(agent / "extensions/ext.ts", b"e", age_days=120),
-        touch(agent / "skills/s/SKILL.md", b"s", age_days=120),
-    ]
-
-    in_use = mod.InUseIndex(set())
-    res = mod.step_omp(home, NOW, in_use, dry_run=False)
-    assert not res.failed
-    assert res.removed == 2
-    assert res.freed_bytes == 2048 + 4096
-    assert not old_sess.exists()
-    assert (agent / "sessions/proj-a").is_dir()  # OMP does not rmdir directories
-    assert preexisting_empty.is_dir()
-    assert new_sess.exists()
-    assert not old_blob.exists()
-    assert new_blob.exists()
-    assert outside_file.exists() and outside_nested.exists()
-    for p in protected:
-        assert p.exists(), f"protected path was touched: {p}"
-
-
-def test_codex_keeps_20_newest_and_prunes_only_date_dirs_emptied_by_run(tmp_path):
-    mod = load_module()
-    codex_home = tmp_path / "home/.codex"
-    sessions = codex_home / "sessions"
-    in_use = mod.InUseIndex(set())
-
-    # Create 25 rollout files all older than 14 days (ages 20..44 days).
-    files = []
-    for i in range(25):
-        day_dir = sessions / "2026" / "10" / f"{(i % 28) + 1:02d}"
-        p = touch(day_dir / f"rollout-2026-10-{i:02d}-uuid{i}.jsonl", b"r" * 1000, age_days=20 + i)
-        files.append(p)
-    # Pre-existing empty date dir (no file selected in this run) MUST stay.
-    preexisting_empty = sessions / "2026" / "08" / "01"
-    preexisting_empty.mkdir(parents=True)
-    # Non-rollout file and sibling auth.json must stay.
-    other = touch(sessions / "2026/09/01/notes.txt", b"note", age_days=60)
-    auth = touch(codex_home / "auth.json", b"secret", age_days=60)
-
-    res = mod.step_codex(codex_home, NOW, in_use, dry_run=False)
-    assert not res.failed
-    assert res.removed == 5
-    assert res.freed_bytes == 5000
-    # 20 newest kept (indices 0..19), 5 oldest deleted (indices 20..24).
-    for p in files[:20]:
-        assert p.exists()
-    for p in files[20:]:
-        assert not p.exists()
-        assert not p.parent.exists()  # date dirs emptied by this run were removed
-    assert preexisting_empty.is_dir()  # untouched empty dir was NOT rmdir'd
-    assert sessions.exists()
-    assert other.exists()
-    assert auth.exists()
-
-
-def test_codex_respects_14_day_threshold_when_many_young_files_exist(tmp_path):
-    mod = load_module()
-    codex_home = tmp_path / "home/.codex"
-    sessions = codex_home / "sessions"
-    in_use = mod.InUseIndex(set())
-
-    young = [
-        touch(sessions / "2026/12/08" / f"rollout-young-{i:02d}.jsonl", b"y" * 500, age_days=1 + i * 0.1)
-        for i in range(22)
-    ]
-    old = [
-        touch(sessions / "2026/11/01" / f"rollout-old-{i:02d}.jsonl", b"o" * 700, age_days=30 + i)
-        for i in range(3)
-    ]
-
-    res = mod.step_codex(codex_home, NOW, in_use, dry_run=False)
-    assert not res.failed
-    assert res.removed == 3
-    assert res.freed_bytes == 2100
-    assert all(p.exists() for p in young)
-    assert all(not p.exists() for p in old)
-    assert not (sessions / "2026/11").exists()
-
-
-def test_claude_prunes_only_sdk_cli_uuid_transcripts_and_exact_sibling_dirs(tmp_path):
-    mod = load_module()
-    claude_home = tmp_path / "home/.claude"
-    projects = claude_home / "projects"
-    in_use = mod.InUseIndex(set())
-
-    # Headless project dirs (all 4 matching patterns).
-    p1 = projects / "-home-tux--local-state-agent-runs-r1"
-    p2 = projects / "-tmp-scratch-123"
-    p3 = projects / "-var-custom-agent-runs-x"
-    p4 = projects / "-srv-workspaces-repos-worktrees-agent-w1"
-
-    # Interactive project dirs (must never be touched even with sdk-cli entrypoint).
-    interactive1 = projects / "-home-tux-hearth"
-    interactive2 = projects / "-srv-workspaces-repos-boilerplate"
-
-    u1 = "11111111-1111-4111-8111-111111111111"
-    u2 = "22222222-2222-4222-8222-222222222222"
-    u3 = "33333333-3333-4333-8333-333333333333"
-    u4 = "44444444-4444-4444-8444-444444444444"
-    u_active_sib = "55555555-5555-4555-8555-555555555555"
-    u_young = "66666666-6666-4666-8666-666666666666"
-    u_cli_ep = "77777777-7777-4777-8777-777777777777"
-    u_late_ep = "88888888-8888-4888-8888-888888888888"
-    u_no_ep = "99999999-9999-4999-8999-999999999999"
-    u_int = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-
-    # Eligible old sdk-cli transcript (line 1) + old exact-UUID sibling dir.
-    t1 = touch(p1 / f"{u1}.jsonl", SDK_CLI_LINE, age_days=10)
-    t1_sib = touch(p1 / u1 / "subagents/a.jsonl", b"b" * 2000, age_days=10)
-    set_dir_age(p1 / u1, age_days=10)
-
-    # Eligible old sdk-cli transcript where entrypoint appears on line 10.
-    prelude = b'{"type":"queue-operation"}\n' * 9 + SDK_CLI_LINE
-    t2_old = touch(p2 / f"{u2}.jsonl", prelude, age_days=8)
-    t3_old = touch(p3 / f"{u3}.jsonl", SDK_CLI_LINE, age_days=9)
-    t4_old = touch(p4 / f"{u4}.jsonl", SDK_CLI_LINE, age_days=12)
-
-    # Old sdk-cli transcript whose sibling dir has a RECENT file -> skip both.
-    t_active_sib = touch(p1 / f"{u_active_sib}.jsonl", SDK_CLI_LINE, age_days=10)
-    t_active_sib_file = touch(p1 / u_active_sib / "tool.txt", b"d" * 500, age_days=2)
-
-    # Young sdk-cli transcript + old sibling dir -> skip both.
-    t_young = touch(p2 / f"{u_young}.jsonl", SDK_CLI_LINE, age_days=3)
-    t_young_sib = touch(p2 / u_young / "old.txt", b"f" * 500, age_days=15)
-    set_dir_age(p2 / u_young, age_days=15)
-
-    # First record carrying "entrypoint" is "cli" (even if a later record says "sdk-cli") -> KEEP.
-    t_cli = touch(p1 / f"{u_cli_ep}.jsonl", CLI_LINE + SDK_CLI_LINE, age_days=20)
-    t_cli_sib = touch(p1 / u_cli_ep / "keep.txt", b"k" * 100, age_days=20)
-    set_dir_age(p1 / u_cli_ep, age_days=20)
-
-    # Entrypoint only appears on line 51 (full-file scan) with no other entrypoint -> PRUNE.
-    late_bytes = b'{"type":"note"}\n' * 50 + SDK_CLI_LINE
-    t_late = touch(p1 / f"{u_late_ep}.jsonl", late_bytes, age_days=20)
-
-    # Starts with sdk-cli then later records an interactive resume with entrypoint "cli" -> KEEP both.
-    u_resumed = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-    t_resumed = touch(
-        p1 / f"{u_resumed}.jsonl",
-        SDK_CLI_LINE + b'{"type":"note"}\n' * 60 + CLI_LINE,
-        age_days=20,
-    )
-    t_resumed_sib = touch(p1 / u_resumed / "keep.txt", b"r" * 100, age_days=20)
-    set_dir_age(p1 / u_resumed, age_days=20)
-
-    # Starts with sdk-cli then carries a non-sdk-cli entrypoint (e.g. null) -> KEEP.
-    u_other_ep = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
-    t_other_ep = touch(
-        p1 / f"{u_other_ep}.jsonl",
-        SDK_CLI_LINE + b'{"type":"user","entrypoint":null}\n',
-        age_days=20,
-    )
-
-    # No entrypoint field at all -> KEEP.
-    t_no_ep = touch(p1 / f"{u_no_ep}.jsonl", b'{"type":"summary"}\n', age_days=20)
-
-    # Non-UUID .jsonl files and unrelated dirs in headless project dirs MUST stay even with sdk-cli.
-    mem_jsonl = touch(p1 / "memory.jsonl", SDK_CLI_LINE, age_days=30)
-    non_uuid = touch(p1 / "sess-old.jsonl", SDK_CLI_LINE, age_days=30)
-    dot_jsonl = touch(p3 / "..jsonl", SDK_CLI_LINE, age_days=30)
-    dotdot_jsonl = touch(p3 / "...jsonl", SDK_CLI_LINE, age_days=30)
-    idx = touch(p1 / "sessions-index.json", b"{}", age_days=30)
-    mem_dir = touch(p1 / "memory/notes.md", b"m", age_days=30)
-    extra_dir = touch(p1 / f"{u1}-extra/keep.txt", b"e", age_days=30)
-    set_dir_age(p1 / f"{u1}-extra", age_days=30)
-
-    # Interactive transcripts stay even when UUID + sdk-cli + very old.
-    int1 = touch(interactive1 / f"{u_int}.jsonl", SDK_CLI_LINE, age_days=100)
-    int1_sib = touch(interactive1 / u_int / "data.txt", b"2" * 1000, age_days=100)
-    set_dir_age(interactive1 / u_int, age_days=100)
-    int2 = touch(interactive2 / f"{u_int}.jsonl", SDK_CLI_LINE, age_days=100)
-
-    assert not hasattr(mod, "CLAUDE_ENTRYPOINT_SCAN_LINES")
-    res = mod.step_claude(claude_home, NOW, in_use, dry_run=False)
-    assert not res.failed
-    assert not t1.exists() and not (p1 / u1).exists() and not t1_sib.exists()
-    assert not t2_old.exists() and not t3_old.exists() and not t4_old.exists()
-    assert not t_late.exists()
-
-    for kept in (
-        t_active_sib, t_active_sib_file, t_young, t_young_sib,
-        t_cli, t_cli_sib, t_resumed, t_resumed_sib, t_other_ep, t_no_ep,
-        mem_jsonl, non_uuid, dot_jsonl, dotdot_jsonl, idx, mem_dir, extra_dir,
-        int1, int1_sib, int2,
-    ):
-        assert kept.exists(), f"should have been kept: {kept}"
-    assert p3.exists() and projects.exists()
-    expected_bytes = len(SDK_CLI_LINE) * 3 + len(prelude) + len(late_bytes) + 2000
-    assert res.freed_bytes == expected_bytes
-
-
 def test_fd_relative_removals_and_swapped_parent_protection(tmp_path, monkeypatch):
     mod = load_module()
     home = tmp_path / "home"
     outside = tmp_path / "outside"
-    outside_rollout = touch(outside / "rollout-old.jsonl", b"keep-outside", age_days=60)
+    outside_secret = touch(outside / "tree-r1/secret.txt", b"keep-outside", age_days=60)
     in_use = mod.InUseIndex(set())
 
-    # Seed one eligible item in each of OMP, Codex, Claude, Council.
-    omp_file = touch(home / ".omp/agent/sessions/p/old.jsonl", b"a" * 100, age_days=45)
-    codex_dir = home / ".codex/sessions/2026/01/01"
-    codex_file = touch(codex_dir / "rollout-old.jsonl", b"b" * 100, age_days=30)
-    u = "12345678-1234-4123-8123-123456789abc"
-    claude_proj = home / ".claude/projects/-tmp-fdtest"
-    claude_file = touch(claude_proj / f"{u}.jsonl", SDK_CLI_LINE, age_days=10)
-    claude_sib = touch(claude_proj / u / "x.txt", b"c" * 100, age_days=10)
-    set_dir_age(claude_proj / u, age_days=10)
-    council_tree = home / ".local/state/council/2026-11-01-fd/tree-r1"
+    council_dir = home / ".local/state/council"
+    council_tree = council_dir / "2026-11-01-fd/tree-r1"
     touch(council_tree / "f.py", b"d" * 100, age_days=10)
     set_dir_age(council_tree, age_days=10)
 
-    unlink_fds: list[tuple[str, object]] = []
-    rmtree_fds: list[tuple[str, object]] = []
-    real_unlink = os.unlink
-    real_rmtree = shutil.rmtree
+    # A council run directory that is a symlink pointing outside must never be descended into.
+    (council_dir / "2026-11-02-symlink-run").symlink_to(outside)
 
-    def spy_unlink(path, *args, **kwargs):
-        unlink_fds.append((str(path), kwargs.get("dir_fd")))
-        return real_unlink(path, *args, **kwargs)
+    rmtree_fds: list[tuple[str, object]] = []
+    real_rmtree = shutil.rmtree
 
     def spy_rmtree(path, *args, **kwargs):
         rmtree_fds.append((str(path), kwargs.get("dir_fd")))
         return real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "unlink", spy_unlink)
     monkeypatch.setattr(shutil, "rmtree", spy_rmtree)
 
-    assert mod.step_omp(home, NOW, in_use, dry_run=False).removed == 1
-    assert mod.step_claude(home / ".claude", NOW, in_use, dry_run=False).removed == 2
-    assert mod.step_council(home / ".local/state/council", NOW, in_use, dry_run=False).removed == 1
-
-    # Also test Codex with 21 files where one parent date dir is swapped to a symlink before unlink.
-    for i in range(20):
-        touch(home / ".codex/sessions/2026/12/08" / f"rollout-new-{i:02d}.jsonl", b"n" * 50, age_days=1)
-
-    real_is_in_use = in_use.is_in_use
-
-    def swap_codex_parent(path):
-        if Path(path) == codex_file and codex_dir.is_dir() and not codex_dir.is_symlink():
-            real_rmtree(codex_dir)
-            codex_dir.symlink_to(outside)
-        return real_is_in_use(path)
-
-    monkeypatch.setattr(in_use, "is_in_use", swap_codex_parent)
-    codex_res = mod.step_codex(home / ".codex", NOW, in_use, dry_run=False)
-    assert codex_res.failed  # O_NOFOLLOW caught the swapped parent symlink
-    assert outside_rollout.exists() and outside_rollout.read_bytes() == b"keep-outside"
-
-    assert not omp_file.exists()
-    assert not claude_file.exists() and not claude_sib.exists()
+    assert mod.step_council(council_dir, NOW, in_use, dry_run=False).removed == 1
     assert not council_tree.exists()
-    assert unlink_fds and all(isinstance(fd, int) for _, fd in unlink_fds)
+    assert outside_secret.exists() and outside_secret.read_bytes() == b"keep-outside"
     assert rmtree_fds and all(isinstance(fd, int) for _, fd in rmtree_fds)
 
 
@@ -464,26 +242,16 @@ def test_symlinked_roots_are_never_traversed(tmp_path):
     mod = load_module()
     home = tmp_path / "home"
     outside = tmp_path / "outside"
-    target = touch(outside / "2026/01/01/rollout-old.jsonl", b"x" * 100, age_days=90)
     tree_target = outside / "2026-01-01-run/tree-r1"
     touch(tree_target / "a.txt", b"y" * 100, age_days=90)
     set_dir_age(tree_target, age_days=90)
 
-    (home / ".omp/agent").mkdir(parents=True)
-    (home / ".omp/agent/sessions").symlink_to(outside)
-    (home / ".codex").mkdir(parents=True)
-    (home / ".codex/sessions").symlink_to(outside)
-    (home / ".claude").mkdir(parents=True)
-    (home / ".claude/projects").symlink_to(outside)
     (home / ".local/state").mkdir(parents=True)
     (home / ".local/state/council").symlink_to(outside)
 
     in_use = mod.InUseIndex(set())
-    assert mod.step_omp(home, NOW, in_use, dry_run=False).removed == 0
-    assert mod.step_codex(home / ".codex", NOW, in_use, dry_run=False).removed == 0
-    assert mod.step_claude(home / ".claude", NOW, in_use, dry_run=False).removed == 0
     assert mod.step_council(home / ".local/state/council", NOW, in_use, dry_run=False).removed == 0
-    assert target.exists() and tree_target.exists()
+    assert tree_target.exists()
 
 
 def test_council_prunes_old_tree_exports_only_and_never_follows_symlinks(tmp_path):
@@ -537,41 +305,27 @@ def test_skip_if_open_protects_fd_and_cwd_targets(tmp_path):
     home = tmp_path / "home"
     proc = tmp_path / "proc"
 
-    # Seed old targets across OMP, council, and claude.
-    omp_open = touch(home / ".omp/agent/sessions/p/open.jsonl", b"1" * 100, age_days=60)
-    omp_free = touch(home / ".omp/agent/sessions/p/free.jsonl", b"2" * 200, age_days=60)
-
-    tree_open = home / ".local/state/council/2026-11-01-x/tree-r1"
-    touch(tree_open / "sub/file.py", b"3" * 300, age_days=10)
-    set_dir_age(tree_open, age_days=10)
-    tree_free = home / ".local/state/council/2026-11-01-x/tree-r2"
-    touch(tree_free / "a.py", b"4" * 400, age_days=10)
+    tree_open_cwd = home / ".local/state/council/2026-11-01-x/tree-r1"
+    touch(tree_open_cwd / "sub/file.py", b"3" * 300, age_days=10)
+    set_dir_age(tree_open_cwd, age_days=10)
+    tree_open_fd = home / ".local/state/council/2026-11-01-x/tree-r2"
+    open_file = touch(tree_open_fd / "sub/open.log", b"4" * 300, age_days=10)
+    set_dir_age(tree_open_fd, age_days=10)
+    tree_free = home / ".local/state/council/2026-11-01-x/tree-r3"
+    touch(tree_free / "a.py", b"5" * 400, age_days=10)
     set_dir_age(tree_free, age_days=10)
 
-    u_open = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-    claude_dir = home / ".claude/projects/-tmp-run"
-    cl_jsonl = touch(claude_dir / f"{u_open}.jsonl", SDK_CLI_LINE, age_days=20)
-    cl_sib_file = touch(claude_dir / u_open / "sub.log", b"6" * 100, age_days=20)
-    set_dir_age(claude_dir / u_open, age_days=20)
-
     # Populate fake /proc entries pointing to open files and cwds.
-    (proc / "100/fd").mkdir(parents=True)
-    (proc / "100/fd/3").symlink_to(omp_open)
     (proc / "101").mkdir(parents=True)
-    (proc / "101/cwd").symlink_to(tree_open / "sub")
+    (proc / "101/cwd").symlink_to(tree_open_cwd / "sub")
     (proc / "102/fd").mkdir(parents=True)
-    (proc / "102/fd/4").symlink_to(cl_sib_file)
+    (proc / "102/fd/4").symlink_to(open_file)
 
     in_use = mod.InUseIndex.scan(proc)
 
-    r_omp = mod.step_omp(home, NOW, in_use, dry_run=False)
-    assert omp_open.exists() and not omp_free.exists() and r_omp.skipped_open == 1
-
     r_council = mod.step_council(home / ".local/state/council", NOW, in_use, dry_run=False)
-    assert tree_open.exists() and not tree_free.exists() and r_council.skipped_open == 1
-
-    r_claude = mod.step_claude(home / ".claude", NOW, in_use, dry_run=False)
-    assert cl_jsonl.exists() and cl_sib_file.exists() and r_claude.skipped_open == 1
+    assert tree_open_cwd.exists() and tree_open_fd.exists() and not tree_free.exists()
+    assert r_council.skipped_open == 2 and r_council.removed == 1
 
 
 def test_uv_cache_weekly_stamp_and_missing_tools(tmp_path):
@@ -658,7 +412,7 @@ def test_dry_run_writes_nothing_and_idempotency(tmp_path):
     now = time.time()
     omp_old = touch(home / ".omp/agent/blobs/old", b"x" * 2048, age_days=40, now=now)
     council_old = home / ".local/state/council/2026-10-01-x/tree-r1"
-    touch(council_old / "f.txt", b"y" * 1024, age_days=10, now=now)
+    touch(council_old / "f.txt", b"y" * 3072, age_days=10, now=now)
     set_dir_age(council_old, age_days=10, now=now)
 
     def snapshot_tree(root: Path) -> set[str]:
@@ -676,10 +430,10 @@ def test_dry_run_writes_nothing_and_idempotency(tmp_path):
     assert not (home / ".local/state/nous-disk-hygiene").exists()
     assert calls.read_text().splitlines() == [json.dumps(["gc", "--scratch-only", "--older-than", "1", "--dry-run"])]
 
-    # Real run: removes old items and logs freed bytes.
+    # Real run: removes old council tree, leaves harness transcripts untouched, and logs freed bytes.
     r_real = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
     assert r_real.returncode == 0, r_real.stderr
-    assert not omp_old.exists() and not council_old.exists()
+    assert omp_old.exists() and not council_old.exists()
     assert "3.00 KiB" in r_real.stdout
 
     # Second run immediately: idempotent (0 items, 0 B freed).
@@ -759,17 +513,10 @@ def test_run_all_refreshes_proc_snapshot_per_step_and_rechecks_before_dir_remova
     touch(council_r1 / "scene.py", b"s" * 512, age_days=10)
     set_dir_age(council_r1, age_days=10)
 
-    # 2. A second council tree and a Claude sibling dir become live AFTER step start,
-    #    during tree_stats_fd, right before shutil.rmtree.
+    # 2. A second council tree becomes live AFTER step start, during tree_stats_fd, right before shutil.rmtree.
     council_r2 = home / ".local/state/council/2026-11-01-live/tree-r2"
     touch(council_r2 / "scene2.py", b"t" * 512, age_days=10)
     set_dir_age(council_r2, age_days=10)
-
-    u_raced = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
-    claude_proj = home / ".claude/projects/-tmp-race"
-    cl_jsonl = touch(claude_proj / f"{u_raced}.jsonl", SDK_CLI_LINE, age_days=20)
-    cl_sib_file = touch(claude_proj / u_raced / "work.log", b"w" * 256, age_days=20)
-    set_dir_age(claude_proj / u_raced, age_days=20)
 
     # 3. Also seed an unrelated non-UTF-8 fd symlink in /proc to confirm scan never aborts on it.
     (proc / "199/fd").mkdir(parents=True)
@@ -795,24 +542,18 @@ print("gc --scratch-only: 0 runs, 0 B freed")
         if name == "tree-r2" and not (proc / "9002").exists():
             (proc / "9002").mkdir(parents=True)
             os.symlink(str(council_r2), proc / "9002/cwd")
-        elif name == u_raced and not (proc / "9003").exists():
-            (proc / "9003/fd").mkdir(parents=True)
-            os.symlink(str(cl_sib_file), proc / "9003/fd/3")
         return res
 
     monkeypatch.setattr(mod, "tree_stats_fd", activate_during_walk)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
-    monkeypatch.delenv("CODEX_HOME", raising=False)
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
     results = {r.name: r for r in mod.run_all(dry_run=False, home=home, now=NOW, proc_root=proc)}
+    assert set(results) == {"agent-run-gc", "council", "uv-cache"}
     assert not any(r.failed for r in results.values())
     assert council_r1.exists() and council_r2.exists()
     assert results["council"].skipped_open == 2 and results["council"].removed == 0
-    assert cl_jsonl.exists() and cl_sib_file.exists()
-    assert results["claude"].skipped_open == 1 and results["claude"].removed == 0
 
 
 def test_agent_run_invoked_with_sys_executable_bypassing_path_shims(tmp_path):

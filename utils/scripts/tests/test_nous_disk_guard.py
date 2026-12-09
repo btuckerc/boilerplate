@@ -14,6 +14,7 @@ JOURNALD_DROPIN = DISK_GUARD / "journald.conf.d/99-nous-disk-guard.conf"
 APT_DROPIN = DISK_GUARD / "apt.conf.d/90-nous-disk-guard.conf"
 INSTALL_SCRIPT = DISK_GUARD / "install"
 TMP_CLEAN_SCRIPT = REPO_ROOT / "utils/nous/memory-guard/nous-tmp-clean"
+TMP_CLEAN_SERVICE = REPO_ROOT / "utils/nous/memory-guard/nous-tmp-clean.service"
 
 
 def test_dropin_configs_and_apt_override(tmp_path):
@@ -71,40 +72,50 @@ def test_install_dry_run_apply_and_idempotency(tmp_path):
         PATH=f"{stub_bin}{os.pathsep}{os.environ['PATH']}",
     )
 
-    # Dry run prints actions and changes nothing; never mentions journalctl vacuum or apt-get clean.
+    # Dry run prints actions and changes nothing; never mentions journalctl vacuum, apt-get clean, or nous-tmp-clean.
     dry = subprocess.run([str(INSTALL_SCRIPT), "--dry-run"], env=env, capture_output=True, text=True, check=True)
     assert "[dry-run] would run: install -D -m 0644" in dry.stdout
     assert "[dry-run] would run: systemctl restart systemd-journald" in dry.stdout
     assert "journalctl" not in dry.stdout
     assert "apt-get" not in dry.stdout
-    assert "summary: 3 to install, 0 unchanged; would restart systemd-journald (dry run)" in dry.stdout
+    assert "nous-tmp-clean" not in dry.stdout
+    assert "summary: 2 to install, 0 unchanged; would restart systemd-journald (dry run)" in dry.stdout
     assert not (root / "etc").exists()
     assert not (root / "usr").exists()
     assert not cmd_log.exists()
 
-    # Real install copies all 3 files with expected modes and only restarts systemd-journald.
+    # Real install copies only the 2 drop-ins with expected modes and restarts systemd-journald.
     run1 = subprocess.run([str(INSTALL_SCRIPT)], env=env, capture_output=True, text=True, check=True)
-    assert "summary: 3 installed, 0 unchanged; restarted systemd-journald" in run1.stdout
+    assert "summary: 2 installed, 0 unchanged; restarted systemd-journald" in run1.stdout
     j_dst = root / "etc/systemd/journald.conf.d/99-nous-disk-guard.conf"
     a_dst = root / "etc/apt/apt.conf.d/90-nous-disk-guard.conf"
-    t_dst = root / "usr/local/sbin/nous-tmp-clean"
     assert j_dst.read_bytes() == JOURNALD_DROPIN.read_bytes()
     assert a_dst.read_bytes() == APT_DROPIN.read_bytes()
-    assert t_dst.read_bytes() == TMP_CLEAN_SCRIPT.read_bytes()
+    assert not (root / "usr").exists()
     assert (j_dst.stat().st_mode & 0o777) == 0o644
     assert (a_dst.stat().st_mode & 0o777) == 0o644
-    assert (t_dst.stat().st_mode & 0o777) == 0o755
     assert cmd_log.read_text(encoding="utf-8").splitlines() == [
         "systemctl restart systemd-journald",
     ]
 
     # Second run is idempotent on all installed files and reports truthful summary.
     run2 = subprocess.run([str(INSTALL_SCRIPT)], env=env, capture_output=True, text=True, check=True)
-    assert "summary: 0 installed, 3 unchanged; restarted systemd-journald" in run2.stdout
+    assert "summary: 0 installed, 2 unchanged; restarted systemd-journald" in run2.stdout
     assert cmd_log.read_text(encoding="utf-8").splitlines() == [
         "systemctl restart systemd-journald",
         "systemctl restart systemd-journald",
     ]
+
+
+def test_nous_tmp_clean_docstring_and_service_reflect_ext4():
+    txt = TMP_CLEAN_SCRIPT.read_text(encoding="utf-8")
+    assert "RAM-backed /tmp" not in txt
+    assert "/tmp is tmpfs" not in txt
+    assert "tmpfs" not in txt
+    assert "ext4 on /" in txt
+    assert "tmp.mount" in txt
+    svc = TMP_CLEAN_SERVICE.read_text(encoding="utf-8")
+    assert "Description=Remove idle, unreferenced scratch from /tmp" in svc
 
 
 def test_install_requires_root_for_real_root():

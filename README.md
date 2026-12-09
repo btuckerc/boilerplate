@@ -82,19 +82,16 @@ workers exclude implicit `/tmp` and `$TMPDIR` writes; their only writable
 roots are the worktree and `RUN/child/tmp`, also their `TMPDIR`, `TMP` and
 `TEMP`; other lanes retain their temporary-directory environment, with local
 workers using private `/tmp`. Runs remove `RUN/child/tmp` (and audit `tree/` and leftover `candidate.tar`)
-automatically on finish before writing the finished receipt. `gc --scratch-only [--older-than DAYS] [--dry-run]`
+automatically on finish before writing the finished receipt (skipped if child stop is unconfirmed or any recorded child pid/pgid is alive). `gc --scratch-only [--older-than DAYS] [--dry-run]`
 prunes only scratch (`child/tmp`, audit `tree/` and `candidate.tar`, and local temp artifacts)
 without removing worktrees, receipts, or `events.jsonl` (`events.jsonl` is never pruned automatically; used daily by
-`nous-disk-hygiene.timer` on nous). Plain `gc` (a manual director action) removes
-the worker worktree and temporary files, keeping sessions and receipts.
+`nous-disk-hygiene.timer` on nous, while harness transcripts under `~/.omp`, `~/.codex/sessions`, `~/.claude/projects`, and `~/.gemini/antigravity-cli` are not pruned automatically). Plain `gc` (a manual director action) removes
+the worker worktree and temporary files, keeping sessions and receipts. Every `gc` mode refuses (`gc ID`) or skips (sweeps) runs with an unconfirmed stop whose recorded child pid/pgid is still alive or runs with live `/proc` cwd/root/fd references inside the run directory or worktree. `accept` takes `runner.lock` non-blocking before staging anything, refusing with `run still finishing; retry` if held.
 GC persists worktree-removal progress before temporary cleanup. If cleanup
 fails, `gc_tmp_error` records the error; rerun `agent-run gc ID` to retry
 without repeating worktree removal. Temporary cleanup walks relative to
 directory descriptors without recursion or following symlinks.
-BSD user flags are cleared on directories without following symlinks (non-directories are never chmodded or chflagged); the absolute-path
-fallback checks the entry's inode/device identity before changing flags.
-The `lchflags` fallback assumes no worker process survives during GC (one
-could race the identity check), and ACL entries are not cleared automatically.
+BSD user flags are cleared on directories via `dir_fd` where supported (non-directories are never chmodded or chflagged; there is no absolute-path `lchflags` fallback, and ACL entries are not cleared automatically). Any entry that cannot be removed is logged and cleanup continues with remaining entries.
 `gc --older-than 0` considers all finished runs without `gc_at`, continues after
 individual failures and exits 1 if any fail. A missing caller repository does not prevent
 removal of its safely named worktree; `worktree_removed_without_repo` records

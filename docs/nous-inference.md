@@ -611,10 +611,10 @@ moves memory pressure onto agents (Astra council review, 2026-09-28). The
 in its own scope with `MemoryMax` at about 2x its measured peak and no CPU quota
 or swap limit, so it swaps before llama is chosen:
 
-- `nous-tmp-clean` (timer, every 15 minutes) removes idle, unreferenced `/tmp`
-  entries owned by tux (including per-session dirs under `/tmp/claude-1000/` and
-  `/tmp/pytest-of-*/`) after 12 h unmodified, or 2 h when `MemAvailable < 25%`
-  or `/` is ≥ 85% full; see
+- `nous-tmp-clean` (timer, every 15 minutes) removes idle, unreferenced
+  top-level `/tmp` entries owned by tux after 12 h unmodified, or 2 h when
+  `MemAvailable < 25%`; `/tmp/claude-*` is aged out per file by
+  `systemd-tmpfiles` (10 d), not by `nous-tmp-clean`. See
   `home/dot_local/share/decent-angl/skills/platform-ops/references/nous.md` § Disk
   and retention for the full rules and `nous-tmp-clean --dry-run`.
 - `earlyoom` sends SIGTERM once available memory is at or below 5% and free
@@ -643,7 +643,8 @@ or swap limit, so it swaps before llama is chosen:
   Undo it live with `echo N | sudo tee /sys/module/zswap/parameters/enabled`.
 - `tmp.mount` is masked, so `/tmp` is ext4 on `/`: scratch is reclaimable page
   cache instead of RAM-only shmem. Verify with `findmnt -T /tmp`. Disk `/tmp`
-  persists across reboots; `nous-tmp-clean` and `tmpfiles` (10 d) age it.
+  persists across reboots; `nous-tmp-clean` (top-level entries) and
+  `systemd-tmpfiles` (10 d per file, including `/tmp/claude-*`) age it.
 
 swappiness stays 10. Since the 128 GB upgrade llama's prompt cache is 48 GiB
 (`cache-ram = 49152`, measured in the model evaluation, October 1).

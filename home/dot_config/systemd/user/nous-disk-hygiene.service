@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily root-filesystem hygiene on nous (agent scratch, transcripts, caches)
+Description=Daily root-filesystem hygiene on nous (agent scratch, council trees, uv cache)
 
 [Service]
 Type=oneshot

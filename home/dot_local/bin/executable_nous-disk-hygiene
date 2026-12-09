@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Daily root-filesystem hygiene for nous (agent scratch, transcripts, caches).
+"""Daily root-filesystem hygiene for nous (agent scratch, council trees, uv cache).
 
 Runs independent cleanup steps with --dry-run support, skip-if-open protection
 (via /proc/*/fd and /proc/*/cwd), fd-relative O_NOFOLLOW removal, and
@@ -13,7 +13,6 @@ import argparse
 import contextlib
 from dataclasses import dataclass, field
 import datetime as dt
-import json
 import os
 from pathlib import Path
 import re
@@ -24,16 +23,10 @@ import sys
 import time
 
 DAY = 86400
-OMP_MAX_AGE_DAYS = 30
-CODEX_MAX_AGE_DAYS = 14
-CODEX_KEEP_NEWEST = 20
-CLAUDE_MAX_AGE_DAYS = 7
 COUNCIL_TREE_MAX_AGE_DAYS = 3
 WEEKLY_DAYS = 7
 SUBPROCESS_TIMEOUT_SEC = 600
 MAX_ITEM_LOGS = 20
-
-UUID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z")
 
 
 def fmt_bytes(n: int) -> str:
@@ -269,49 +262,6 @@ def record_item(res: StepResult, label: str, size: int, dry_run: bool) -> None:
         res.items.append(f"{verb} {safe_label} ({fmt_bytes(size)})")
 
 
-def is_headless_claude_project(name: str) -> bool:
-    return (
-        name.startswith("-home-tux--local-state-")
-        or name.startswith("-tmp-")
-        or "agent-runs" in name
-        or "worktrees-agent" in name
-    )
-
-
-def is_claude_sdk_cli_transcript(parent_fd: int, name: str) -> bool:
-    """Return True iff at least one record carries 'entrypoint' and every such record says 'sdk-cli'."""
-    open_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(name, open_flags, dir_fd=parent_fd)
-    except OSError:
-        return False
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return False
-        seen_sdk_cli = False
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
-            fd = -1
-            for raw_line in handle:
-                text = raw_line.strip()
-                if not text:
-                    continue
-                try:
-                    obj = json.loads(text)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict) and "entrypoint" in obj:
-                    if obj["entrypoint"] != "sdk-cli":
-                        return False
-                    seen_sdk_cli = True
-        return seen_sdk_cli
-    except OSError:
-        return False
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
 def is_weekly_due(stamp_path: Path, now: float) -> bool:
     try:
         st = os.lstat(stamp_path)
@@ -397,271 +347,6 @@ def step_agent_run_gc(dry_run: bool) -> StepResult:
         body = lines[:-1]
         res.items.extend(body[:MAX_ITEM_LOGS])
         res.note = lines[-1]
-    return res
-
-
-def _rel_parts_from_walk(dirpath: str) -> tuple[str, ...]:
-    if dirpath in ("", "."):
-        return ()
-    return tuple(p for p in Path(dirpath).parts if p not in ("", "."))
-
-
-def step_omp(home: Path, now: float, in_use: InUseIndex, dry_run: bool) -> StepResult:
-    res = StepResult("omp")
-    cutoff = now - OMP_MAX_AGE_DAYS * DAY
-    roots = [home / ".omp" / "agent" / "sessions", home / ".omp" / "agent" / "blobs"]
-    any_root = False
-    for root in roots:
-        try:
-            ctx = open_dir_nofollow(root)
-            root_fd, root_dev = ctx.__enter__()
-        except OSError:
-            continue
-        any_root = True
-        try:
-            for dirpath, dirnames, filenames, dirfd in os.fwalk(
-                ".", dir_fd=root_fd, topdown=True, follow_symlinks=False
-            ):
-                try:
-                    dst = os.fstat(dirfd)
-                except OSError:
-                    dirnames[:] = []
-                    continue
-                if dst.st_dev != root_dev:
-                    dirnames[:] = []
-                    continue
-                kept_dirs: list[str] = []
-                for dname in dirnames:
-                    try:
-                        d_st = os.stat(dname, dir_fd=dirfd, follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if stat.S_ISDIR(d_st.st_mode) and d_st.st_dev == root_dev:
-                        kept_dirs.append(dname)
-                dirnames[:] = kept_dirs
-
-                rel_parts = _rel_parts_from_walk(dirpath)
-                cur_dir = root.joinpath(*rel_parts) if rel_parts else root
-                for fname in filenames:
-                    try:
-                        fst = os.stat(fname, dir_fd=dirfd, follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if not stat.S_ISREG(fst.st_mode) or fst.st_dev != root_dev:
-                        continue
-                    if fst.st_mtime >= cutoff:
-                        continue
-                    fpath = cur_dir / fname
-                    if in_use.is_in_use(fpath):
-                        res.skipped_open += 1
-                        continue
-                    if not dry_run:
-                        try:
-                            os.unlink(fname, dir_fd=dirfd)
-                        except OSError as exc:
-                            res.failed = True
-                            print(f"[omp] failed to remove {fpath}: {exc}", file=sys.stderr)
-                            continue
-                    record_item(res, str(fpath), fst.st_size, dry_run)
-        finally:
-            ctx.__exit__(None, None, None)
-    if not any_root:
-        res.note = "skipped (no ~/.omp/agent/{sessions,blobs})"
-    return res
-
-
-def step_codex(codex_home: Path, now: float, in_use: InUseIndex, dry_run: bool) -> StepResult:
-    res = StepResult("codex")
-    sessions = codex_home / "sessions"
-    try:
-        ctx = open_dir_nofollow(sessions)
-        root_fd, root_dev = ctx.__enter__()
-    except OSError:
-        res.note = "skipped (no sessions dir)"
-        return res
-
-    cutoff = now - CODEX_MAX_AGE_DAYS * DAY
-    candidates: list[tuple[float, tuple[str, ...], str, Path, int]] = []
-    try:
-        for dirpath, dirnames, filenames, dirfd in os.fwalk(
-            ".", dir_fd=root_fd, topdown=True, follow_symlinks=False
-        ):
-            try:
-                dst = os.fstat(dirfd)
-            except OSError:
-                dirnames[:] = []
-                continue
-            if dst.st_dev != root_dev:
-                dirnames[:] = []
-                continue
-            kept_dirs: list[str] = []
-            for dname in dirnames:
-                try:
-                    d_st = os.stat(dname, dir_fd=dirfd, follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISDIR(d_st.st_mode) and d_st.st_dev == root_dev:
-                    kept_dirs.append(dname)
-            dirnames[:] = kept_dirs
-
-            rel_parts = _rel_parts_from_walk(dirpath)
-            cur_dir = sessions.joinpath(*rel_parts) if rel_parts else sessions
-            for fname in filenames:
-                if not (fname.startswith("rollout-") and fname.endswith(".jsonl")):
-                    continue
-                try:
-                    fst = os.stat(fname, dir_fd=dirfd, follow_symlinks=False)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(fst.st_mode) or fst.st_dev != root_dev:
-                    continue
-                candidates.append((fst.st_mtime, rel_parts, fname, cur_dir / fname, fst.st_size))
-    finally:
-        ctx.__exit__(None, None, None)
-
-    candidates.sort(key=lambda item: (item[0], str(item[3])), reverse=True)
-    emptied_dirs: set[tuple[str, ...]] = set()
-    for mtime, rel_parts, fname, fpath, size in candidates[CODEX_KEEP_NEWEST:]:
-        if mtime >= cutoff:
-            continue
-        if in_use.is_in_use(fpath):
-            res.skipped_open += 1
-            continue
-        if not dry_run:
-            try:
-                with open_dir_nofollow(sessions, rel_parts, expected_dev=root_dev) as (pfd, _):
-                    fst = os.stat(fname, dir_fd=pfd, follow_symlinks=False)
-                    if not stat.S_ISREG(fst.st_mode) or fst.st_dev != root_dev:
-                        continue
-                    os.unlink(fname, dir_fd=pfd)
-            except OSError as exc:
-                res.failed = True
-                print(f"[codex] failed to remove {fpath}: {exc}", file=sys.stderr)
-                continue
-            for depth in range(1, len(rel_parts) + 1):
-                emptied_dirs.add(rel_parts[:depth])
-        record_item(res, str(fpath), size, dry_run)
-
-    if not dry_run and emptied_dirs:
-        for dir_parts in sorted(emptied_dirs, key=len, reverse=True):
-            dpath = sessions.joinpath(*dir_parts)
-            if in_use.is_in_use(dpath):
-                continue
-            try:
-                with open_dir_nofollow(sessions, dir_parts[:-1], expected_dev=root_dev) as (pfd, _):
-                    st = os.stat(dir_parts[-1], dir_fd=pfd, follow_symlinks=False)
-                    if stat.S_ISDIR(st.st_mode) and st.st_dev == root_dev:
-                        os.rmdir(dir_parts[-1], dir_fd=pfd)
-            except OSError:
-                pass
-
-    return res
-
-
-def step_claude(claude_home: Path, now: float, in_use: InUseIndex, dry_run: bool) -> StepResult:
-    res = StepResult("claude")
-    projects = claude_home / "projects"
-    try:
-        ctx = open_dir_nofollow(projects)
-        projects_fd, root_dev = ctx.__enter__()
-    except OSError:
-        res.note = "skipped (no projects dir)"
-        return res
-
-    cutoff = now - CLAUDE_MAX_AGE_DAYS * DAY
-    try:
-        try:
-            proj_names = sorted(os.listdir(projects_fd))
-        except OSError as exc:
-            res.failed = True
-            res.note = f"failed: {exc}"
-            return res
-
-        for proj_name in proj_names:
-            if not is_headless_claude_project(proj_name):
-                continue
-            try:
-                proj_fd = os.open(proj_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=projects_fd)
-            except OSError:
-                continue
-            try:
-                proj_st = os.fstat(proj_fd)
-                if proj_st.st_dev != root_dev:
-                    continue
-                proj_dir = projects / proj_name
-                try:
-                    entry_names = sorted(os.listdir(proj_fd))
-                except OSError as exc:
-                    res.failed = True
-                    print(f"[claude] failed to list {proj_dir}: {exc}", file=sys.stderr)
-                    continue
-
-                for entry_name in entry_names:
-                    if not entry_name.endswith(".jsonl"):
-                        continue
-                    stem = entry_name[:-6]
-                    if not UUID_RE.fullmatch(stem):
-                        continue
-                    try:
-                        fst = os.stat(entry_name, dir_fd=proj_fd, follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if not stat.S_ISREG(fst.st_mode) or fst.st_dev != root_dev:
-                        continue
-                    if fst.st_mtime >= cutoff:
-                        continue
-                    if not is_claude_sdk_cli_transcript(proj_fd, entry_name):
-                        continue
-                    fpath = proj_dir / entry_name
-                    if in_use.is_in_use(fpath):
-                        res.skipped_open += 1
-                        continue
-
-                    has_sibling = False
-                    sib_bytes = 0
-                    try:
-                        sib_st = os.stat(stem, dir_fd=proj_fd, follow_symlinks=False)
-                    except FileNotFoundError:
-                        sib_st = None
-                    except OSError:
-                        continue
-                    if sib_st is not None and stat.S_ISDIR(sib_st.st_mode):
-                        if sib_st.st_dev != root_dev:
-                            continue
-                        if in_use.is_in_use(proj_dir / stem):
-                            res.skipped_open += 1
-                            continue
-                        sib_newest, sib_bytes, sib_cross = tree_stats_fd(proj_fd, stem, root_dev)
-                        if sib_cross or sib_newest >= cutoff:
-                            continue
-                        has_sibling = True
-
-                    if has_sibling:
-                        if in_use.any_in_use_live(fpath, proj_dir / stem):
-                            res.skipped_open += 1
-                            continue
-                        if not dry_run:
-                            try:
-                                shutil.rmtree(stem, dir_fd=proj_fd)
-                            except OSError as exc:
-                                res.failed = True
-                                print(f"[claude] failed to remove {proj_dir / stem}: {exc}", file=sys.stderr)
-                                continue
-                        record_item(res, str(proj_dir / stem), sib_bytes, dry_run)
-
-                    if not dry_run:
-                        try:
-                            os.unlink(entry_name, dir_fd=proj_fd)
-                        except OSError as exc:
-                            res.failed = True
-                            print(f"[claude] failed to remove {fpath}: {exc}", file=sys.stderr)
-                            continue
-                    record_item(res, str(fpath), fst.st_size, dry_run)
-            finally:
-                os.close(proj_fd)
-    finally:
-        ctx.__exit__(None, None, None)
-
     return res
 
 
@@ -811,16 +496,11 @@ def run_all(
 
     state_home = Path(os.environ.get("XDG_STATE_HOME") or (home / ".local" / "state")).expanduser()
     cache_home = Path(os.environ.get("XDG_CACHE_HOME") or (home / ".cache")).expanduser()
-    codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
-    claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser()
     council_dir = state_home / "council"
     stamp_dir = state_home / "nous-disk-hygiene"
 
     steps = [
         ("agent-run-gc", lambda: step_agent_run_gc(dry_run)),
-        ("omp", lambda: step_omp(home, now, InUseIndex.scan(proc_root), dry_run)),
-        ("codex", lambda: step_codex(codex_home, now, InUseIndex.scan(proc_root), dry_run)),
-        ("claude", lambda: step_claude(claude_home, now, InUseIndex.scan(proc_root), dry_run)),
         ("council", lambda: step_council(council_dir, now, InUseIndex.scan(proc_root), dry_run)),
         ("uv-cache", lambda: step_uv_cache(home, cache_home, stamp_dir, now, dry_run)),
     ]

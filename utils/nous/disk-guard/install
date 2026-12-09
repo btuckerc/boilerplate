@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install nous root-level disk-guard drop-ins and updated nous-tmp-clean,
+# Install nous root-level disk-guard drop-ins (journald and apt),
 # and restart systemd-journald (journald enforces SystemMaxUse on restart).
 #
 # Note: rsyslog logrotate is intentionally not overridden here. /etc/logrotate.d/rsyslog
@@ -16,8 +16,7 @@ usage() {
     cat <<'EOF'
 Usage: install [--dry-run]
 
-Install journald and apt disk-guard drop-ins plus the updated nous-tmp-clean,
-and restart systemd-journald.
+Install journald and apt disk-guard drop-ins and restart systemd-journald.
 
 Options:
   --dry-run, -n   Print every action without making changes.
@@ -54,9 +53,8 @@ fi
 
 JOURNALD_SRC="$SCRIPT_DIR/journald.conf.d/99-nous-disk-guard.conf"
 APT_SRC="$SCRIPT_DIR/apt.conf.d/90-nous-disk-guard.conf"
-TMP_CLEAN_SRC="$SCRIPT_DIR/../memory-guard/nous-tmp-clean"
 
-for src in "$JOURNALD_SRC" "$APT_SRC" "$TMP_CLEAN_SRC"; do
+for src in "$JOURNALD_SRC" "$APT_SRC"; do
     if [[ ! -f "$src" ]]; then
         echo "install: missing source file: $src" >&2
         exit 1
@@ -65,7 +63,6 @@ done
 
 JOURNALD_DST="${PREFIX}/etc/systemd/journald.conf.d/99-nous-disk-guard.conf"
 APT_DST="${PREFIX}/etc/apt/apt.conf.d/90-nous-disk-guard.conf"
-TMP_CLEAN_DST="${PREFIX}/usr/local/sbin/nous-tmp-clean"
 
 installed_count=0
 unchanged_count=0
@@ -106,7 +103,6 @@ run_cmd() {
 
 install_file 0644 "$JOURNALD_SRC" "$JOURNALD_DST"
 install_file 0644 "$APT_SRC" "$APT_DST"
-install_file 0755 "$TMP_CLEAN_SRC" "$TMP_CLEAN_DST"
 
 run_cmd systemctl restart systemd-journald
 

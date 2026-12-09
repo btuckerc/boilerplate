@@ -5261,7 +5261,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         elif state == "timeout" and late and not meta.get("error"):
             meta["error"] = "Run deadline exceeded before finalization"
         try:
-            if not child_unstopped[0] and not meta.get("cancel_note"):
+            child_still_alive = child_unstopped[0] or _run_has_live_child(meta)
+            if not child_still_alive and not meta.get("cancel_note"):
                 try:
                     remove_child_tmp(run)
                 except Exception as exc:
@@ -5277,7 +5278,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         pass
                     except Exception as exc:
                         print(f"agent-run: scratch cleanup failed for {run_id} (candidate.tar): {exc}", file=sys.stderr)
-            if child_unstopped[0]:
+            if child_still_alive:
                 meta["child_unstopped"] = True
             meta.update(state=state, decided_at=decided_at, ended_at=decided_at, exit_code=child_code)
             if lane == "audit":
@@ -5398,8 +5399,8 @@ def get_run(root, run_id, *, persist=True, lock_accept=False):
         yield run, settle_abandoned(run, json.loads(read_bytes(run / "meta.json")), persist=persist)
 
 
-def clear_user_flags(directory_fd, name, absolute_root, relative="."):
-    """Clear BSD user flags on a directory without following symlinks; never touch non-directories."""
+def clear_user_flags(directory_fd, name):
+    """Clear BSD user flags on a directory via dir_fd without following symlinks; never touch non-directories."""
     entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
     if not stat.S_ISDIR(entry.st_mode):
         return
@@ -5407,23 +5408,8 @@ def clear_user_flags(directory_fd, name, absolute_root, relative="."):
     if chflags is not None and chflags in os.supports_dir_fd:
         try:
             chflags(name, 0, dir_fd=directory_fd, follow_symlinks=False)
-            return
-        except (TypeError, NotImplementedError):
+        except (TypeError, NotImplementedError, OSError):
             pass
-    # Darwin has no chflagsat. Avoid absolute-path I/O for unflagged entries;
-    # flagged directories may use lchflags only while both names identify one inode.
-    lchflags = getattr(os, "lchflags", None)
-    if lchflags is None:
-        return
-    if not getattr(entry, "st_flags", 0):
-        return
-    absolute_path = absolute_root / relative / name
-    try:
-        actual = os.lstat(absolute_path)
-    except OSError:
-        return
-    if stat.S_ISDIR(actual.st_mode) and os.path.samestat(actual, entry):
-        lchflags(absolute_path, 0)
 
 
 def _stat_bytes(st):
@@ -5509,6 +5495,88 @@ def _run_has_live_pid(meta):
     )
 
 
+PROC_ROOT = "/proc"
+
+
+def _normalize_proc_targets(paths):
+    targets = set()
+    for raw_path in paths:
+        if not raw_path:
+            continue
+        text = os.fspath(raw_path)
+        norm = os.path.normpath(os.path.abspath(text))
+        if norm != "/":
+            targets.add(norm)
+        parent, name = os.path.split(norm)
+        if parent and name:
+            canon = os.path.normpath(os.path.join(os.path.realpath(parent), name))
+            if canon != "/":
+                targets.add(canon)
+    return targets
+
+
+def _proc_references_paths(paths, *, proc_root=None, ignore_pid=None, ignore_fds=()):
+    """Return True if any live process (other than ignore_pid) has cwd, root or fd inside any path."""
+    proc_dir = PROC_ROOT if proc_root is None else str(proc_root)
+    targets = _normalize_proc_targets(paths)
+    if not targets:
+        return False
+    prefixes = tuple(t + "/" for t in targets)
+    ignored = _normalize_proc_targets(ignore_fds)
+
+    def matches(link_target, *, allow_ignored=False):
+        if not link_target.startswith("/"):
+            return False
+        if link_target.endswith(" (deleted)"):
+            link_target = link_target[:-len(" (deleted)")]
+        norm = os.path.normpath(link_target)
+        if allow_ignored and norm in ignored:
+            return False
+        return norm in targets or any(norm.startswith(prefix) for prefix in prefixes)
+
+    try:
+        entries = os.listdir(proc_dir)
+    except OSError:
+        return False
+    skip_pid = os.getpid() if ignore_pid is None else ignore_pid
+    for name in entries:
+        if not name.isdigit():
+            continue
+        if skip_pid is not None and int(name) == skip_pid:
+            continue
+        pid_dir = os.path.join(proc_dir, name)
+        for link_name in ("cwd", "root"):
+            try:
+                if matches(os.readlink(os.path.join(pid_dir, link_name))):
+                    return True
+            except OSError:
+                pass
+        fd_dir = os.path.join(pid_dir, "fd")
+        try:
+            fd_names = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd_name in fd_names:
+            try:
+                if matches(os.readlink(os.path.join(fd_dir, fd_name)), allow_ignored=True):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _run_has_proc_refs(run, meta, *, proc_root=None):
+    run_str = str(run)
+    targets = [run_str]
+    worktree = meta.get("worktree")
+    if isinstance(worktree, str) and worktree:
+        targets.append(worktree)
+    # runner.lock and accept.lock are advisory flock files never removed by gc;
+    # their liveness is enforced by flock, not by whether another process opened them.
+    ignore_fds = (os.path.join(run_str, "runner.lock"), os.path.join(run_str, "accept.lock"))
+    return _proc_references_paths(targets, proc_root=proc_root, ignore_fds=ignore_fds)
+
+
 def _run_is_active_for_gc(meta):
     if meta.get("state") in {"running", "abandoned"} and _run_has_live_pid(meta):
         return True
@@ -5561,24 +5629,51 @@ def remove_tree(parent_fd, root_name, absolute_parent):
     if not stat.S_ISDIR(entry.st_mode):
         os.unlink(root_name, dir_fd=parent_fd)
         return _stat_bytes(entry)
-    clear_user_flags(parent_fd, root_name, absolute_parent)
-    chmod_dir(parent_fd, root_name, 0o700)
-
-    def walk_error(exc):
-        raise exc
-
     freed = 0
     first_error = None
+
+    try:
+        clear_user_flags(parent_fd, root_name)
+        chmod_dir(parent_fd, root_name, 0o700)
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        print(f"agent-run: could not prepare {absolute_parent / root_name}: {exc}", file=sys.stderr)
+        first_error = exc
+
+    def walk_error(exc):
+        nonlocal first_error
+        target_name = exc.filename or str(absolute_parent / root_name)
+        print(f"agent-run: could not remove {target_name}: {exc}", file=sys.stderr)
+        if first_error is None:
+            first_error = exc
 
     # fwalk in Python 3.13 is iterative and opens each child relative to
     # its parent fd, avoiding recursion and reopen-from-root quadratic I/O.
     for relative, dirs, files, fd in os.fwalk(root_name, dir_fd=parent_fd, topdown=True,
                                              follow_symlinks=False, onerror=walk_error):
         for name in dirs[:]:
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                dirs.remove(name)
+                continue
+            except OSError as exc:
+                dirs.remove(name)
+                print(f"agent-run: could not remove {absolute_parent / relative / name}: {exc}", file=sys.stderr)
+                if first_error is None:
+                    first_error = exc
+                continue
             if stat.S_ISDIR(st.st_mode):
-                clear_user_flags(fd, name, absolute_parent, relative)
-                chmod_dir(fd, name, 0o700)
+                try:
+                    clear_user_flags(fd, name)
+                    chmod_dir(fd, name, 0o700)
+                except FileNotFoundError:
+                    dirs.remove(name)
+                except OSError as exc:
+                    print(f"agent-run: could not prepare {absolute_parent / relative / name}: {exc}", file=sys.stderr)
+                    if first_error is None:
+                        first_error = exc
             else:
                 # Prune directory symlinks before fwalk can open them.
                 dirs.remove(name)
@@ -5777,6 +5872,12 @@ def gc_scratch_run(run, *, now_ts=None, older_than=None, dry_run=False, raise_on
         if older_than is not None:
             if age_ts is None or age_ts >= now_ts - older_than * 86400:
                 return [], 0, []
+        if not _has_scratch_candidates(run, meta):
+            return [], 0, []
+        if _run_has_proc_refs(run, meta):
+            if raise_on_active:
+                raise ValueError("refusing to gc a run in use by a live process")
+            return [], 0, []
 
         removed = []
         freed = 0
@@ -5895,6 +5996,10 @@ def gc_dry_run(run, *, now_ts=None, older_than=None, skip_gc_at=False, raise_on_
         if older_than is not None:
             if age_ts is None or age_ts >= now_ts - older_than * 86400:
                 return False, [], 0
+        if _run_has_proc_refs(run, meta):
+            if raise_on_active:
+                raise ValueError("refusing to gc a run in use by a live process")
+            return False, [], 0
         items = []
         freed = 0
         if meta.get("worktree") and not meta.get("gc_at") and not meta.get("worktree_removed"):
@@ -5932,20 +6037,41 @@ def gc_dry_run(run, *, now_ts=None, older_than=None, skip_gc_at=False, raise_on_
         return True, items, freed
 
 
-def gc_run(run, meta):
-    meta.update(settle_abandoned(run, meta))
-    if meta["state"] == "running":
-        raise ValueError("refusing to gc a running worker")
+def gc_run(run, meta, *, raise_on_active=True, runner_locked=False):
     with contextlib.ExitStack() as locks:
-        try:
-            run_lock = locks.enter_context(open_lock(run / "runner.lock", create=False))
-        except FileNotFoundError:
-            run_lock = None
-        if run_lock is not None:
+        if not runner_locked:
             try:
-                fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ValueError("refusing to gc a running worker") from None
+                run_lock = locks.enter_context(open_lock(run / "runner.lock", create=False))
+            except FileNotFoundError:
+                run_lock = None
+            if run_lock is not None:
+                try:
+                    fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if raise_on_active:
+                        raise ValueError("refusing to gc a running worker") from None
+                    return False
+        if meta.get("state") == "running":
+            try:
+                disk_meta = json.loads(read_bytes(run / "meta.json"))
+            except FileNotFoundError:
+                disk_meta = None
+            if disk_meta is not None:
+                meta.update(disk_meta)
+            if _run_is_active_for_gc(meta):
+                if raise_on_active:
+                    raise ValueError("refusing to gc a running worker")
+                return False
+            if meta.get("state") == "running":
+                meta.update(_settle_locked_abandoned(run, meta))
+        if meta.get("state") == "running" or _run_is_active_for_gc(meta):
+            if raise_on_active:
+                raise ValueError("refusing to gc a running worker")
+            return False
+        if _run_has_proc_refs(run, meta):
+            if raise_on_active:
+                raise ValueError("refusing to gc a run in use by a live process")
+            return False
         if meta.get("worktree") and not meta.get("gc_at") and not meta.get("worktree_removed"):
             path = Path(meta["worktree"])
             root = Path(meta["worktree_root"])
@@ -6011,6 +6137,7 @@ def gc_run(run, meta):
         meta.pop("gc_artifact_error", None)
         meta["gc_at"] = now()
         atomic_json(run / "meta.json", meta)
+        return True
 
 
 def export_staged_tree(target, tree, destination):
@@ -6160,6 +6287,15 @@ def accept(args, root):
             raise ValueError(f"accept requires a finished sol, local or neon run in state ok or blockers "
                              f"(got {meta.get('lane')}/{meta.get('state')})")
         try:
+            run_lock = files.enter_context(open_lock(run / "runner.lock", create=False))
+        except FileNotFoundError:
+            run_lock = None
+        if run_lock is not None:
+            try:
+                fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("run still finishing; retry") from None
+        try:
             file = files.enter_context(open_read(run / "result.patch"))
         except FileNotFoundError as exc:
             raise ValueError("run has no result.patch") from exc
@@ -6295,7 +6431,7 @@ def accept(args, root):
                   file=sys.stderr)
             return 1
         if not args.keep:
-            gc_run(run, meta)
+            gc_run(run, meta, runner_locked=True)
         print(f"accepted {meta['run']} into {target}: check {verdict}; staged, not committed")
     return 0
 
@@ -6411,15 +6547,15 @@ def management(args):
                         continue
                     with root.open_dir(name) as peek_run:
                         peek_meta = json.loads(read_bytes(peek_run / "meta.json"))
-                    if peek_meta.get("gc_at"):
+                    if peek_meta.get("gc_at") or _run_is_active_for_gc(peek_meta):
                         continue
                     with get_run(root, name, lock_accept=True) as (run, meta):
                         if meta.get("gc_at"):
                             continue
                         stamp_ts = _run_age_timestamp(meta)
                         if meta["state"] != "running" and stamp_ts is not None and stamp_ts < cutoff:
-                            gc_run(run, meta)
-                            print(f"gc {meta['run']}")
+                            if gc_run(run, meta, raise_on_active=False):
+                                print(f"gc {meta['run']}")
                 except Exception as exc:
                     failed = True
                     print(f"gc {name} failed: {exc}", file=sys.stderr)

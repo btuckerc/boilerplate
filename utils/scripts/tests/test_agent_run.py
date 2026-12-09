@@ -4253,9 +4253,7 @@ def test_r8_gc_clears_supported_bsd_flags_fd_relative(tmp_path, monkeypatch):
     assert not (run / "child/tmp").exists()
 
 
-@pytest.mark.parametrize("flagged,identity,symlink", [
-    (True, True, False), (True, False, False), (False, True, False), (True, True, True)])
-def test_r8_gc_macos_lchflags_fallback_checks_flags_and_identity(tmp_path, monkeypatch, flagged, identity, symlink):
+def test_r8_gc_no_macos_lchflags_fallback_logs_and_continues(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
     run = tmp_path / "run"
     parent = run / "child/tmp/nested"
@@ -4263,62 +4261,54 @@ def test_r8_gc_macos_lchflags_fallback_checks_flags_and_identity(tmp_path, monke
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "keep").write_text("untouched")
-    entry = parent / "flagged"
-    if symlink:
-        entry.symlink_to(outside)
-    else:
-        entry.mkdir()
-    original_stat, original_lstat, original_rmdir, original_unlink = (
-        runner.os.stat, runner.os.lstat, runner.os.rmdir, runner.os.unlink
-    )
-    cleared = []
-    checked = []
+    flagged_dir = parent / "flagged"
+    flagged_dir.mkdir()
+    sibling_file = parent / "removable.txt"
+    sibling_file.write_text("bye")
+    sibling_dir = run / "child/tmp/other_dir"
+    sibling_dir.mkdir()
+    (sibling_dir / "f.txt").write_text("bye2")
+
+    original_stat, original_rmdir = runner.os.stat, runner.os.rmdir
+    lchflags_calls = []
+
     def flagged_stat(path, *args, **kwargs):
         result = original_stat(path, *args, **kwargs)
         if str(path) == "flagged" and kwargs.get("dir_fd") is not None and kwargs.get("follow_symlinks") is False:
             fields = {key: getattr(result, key) for key in dir(result) if key.startswith("st_")}
-            fields["st_flags"] = 2 if flagged and not cleared else 0
+            fields["st_flags"] = 2
             return SimpleNamespace(**fields)
         return result
-    def check_lstat(path, *args, **kwargs):
-        if Path(path) == entry:
-            checked.append(Path(path))
-            if not identity:
-                return original_lstat(outside)
-        return original_lstat(path, *args, **kwargs)
+
     def unsupported_chflags(*args, **kwargs):
         raise TypeError("macOS has no chflagsat")
+
     def lchflags(path, value):
-        assert Path(path) == entry and value == 0
-        cleared.append(Path(path))
+        lchflags_calls.append((str(path), value))
+
     def rmdir(path, *args, **kwargs):
-        if str(path) == "flagged" and flagged and not cleared:
+        if str(path) == "flagged":
             raise PermissionError("user-immutable flagged entry")
         return original_rmdir(path, *args, **kwargs)
-    def unlink(path, *args, **kwargs):
-        if str(path) == "flagged" and flagged and not cleared:
-            raise PermissionError("user-immutable flagged entry")
-        return original_unlink(path, *args, **kwargs)
+
     monkeypatch.setattr(runner.os, "stat", flagged_stat)
-    monkeypatch.setattr(runner.os, "lstat", check_lstat)
     monkeypatch.setattr(runner.os, "chflags", unsupported_chflags, raising=False)
     monkeypatch.setattr(runner.os, "lchflags", lchflags, raising=False)
     monkeypatch.setattr(runner.os, "rmdir", rmdir)
-    monkeypatch.setattr(runner.os, "unlink", unlink)
+
     with runner.pin_directory(run) as directory:
-        if symlink or (flagged and not identity):
-            with pytest.raises(RuntimeError, match="temporary cleanup"):
-                runner.gc_run(directory, {"state": "ok"})
-            meta = json.loads((run / "meta.json").read_text())
-            assert "user-immutable" in meta["gc_tmp_error"]
-            assert not meta.get("gc_at")
-            assert not cleared
-        else:
+        with pytest.raises(RuntimeError, match="temporary cleanup"):
             runner.gc_run(directory, {"state": "ok"})
-            assert not (run / "child/tmp").exists()
-            assert cleared == ([entry] if flagged else [])
+    err_text = capsys.readouterr().err
+    assert not lchflags_calls
+    assert "flagged" in err_text
+    assert not sibling_file.exists()
+    assert not sibling_dir.exists()
+    assert flagged_dir.exists()
+    meta = json.loads((run / "meta.json").read_text())
+    assert "user-immutable" in meta["gc_tmp_error"]
+    assert not meta.get("gc_at")
     assert (outside / "keep").read_text() == "untouched"
-    assert bool(checked) is (flagged and not symlink)
 
 
 @pytest.mark.parametrize("age", ["0", "1e-9"])
@@ -14404,3 +14394,211 @@ def test_finish_removes_scratch_before_publishing_finished_receipt(repo, environ
     assert (audit_run / "result.json").is_file()
     assert not (audit_run / "tree").exists()
     assert "scratch cleanup failed" in capsys.readouterr().err
+
+
+def test_plain_gc_refuses_and_sweep_skips_unconfirmed_stop_with_live_child(repo, environment):
+    import datetime as dt
+    env, brief = environment
+    env["FAKE_MODE"] = "edit"
+    env["FAKE_WRITE_TMP"] = "1"
+    # Launch a real worker run so we have a real registered worktree.
+    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "unstopped-plain-gc")
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_dir, meta = last_run(environment)
+    worktree = Path(meta["worktree"])
+    assert worktree.is_dir()
+    (run_dir / "child/tmp").mkdir(parents=True, exist_ok=True)
+    (run_dir / "child/tmp/scratch.bin").write_bytes(b"keep-while-alive" * 64)
+
+    # Also create a second settled run with child_unstopped marker and an old ended_at.
+    runs_root = Path(env["AGENT_RUN_HOME"])
+    r_marker, m_marker = _make_synthetic_run(
+        runs_root, "20261101T000001-sol-unstopped-marker", ended_days_ago=5, with_tmp=True
+    )
+
+    # Spawn a real sleeper in its own process group as the surviving child.
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    try:
+        start_token = runner.process_start(sleeper.pid)
+        old_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=5)).isoformat()
+        meta.update(
+            state="timeout",
+            ended_at=old_ts,
+            decided_at=old_ts,
+            pid=sleeper.pid,
+            pgid=sleeper.pid,
+            child_start=start_token,
+            cancel_note=f"child pid {sleeper.pid} unverified; stop it by hand",
+        )
+        (run_dir / "meta.json").write_text(json.dumps(meta))
+
+        m_marker.update(
+            state="timeout",
+            pid=sleeper.pid,
+            pgid=sleeper.pid,
+            child_start=start_token,
+            child_unstopped=True,
+        )
+        (r_marker / "meta.json").write_text(json.dumps(m_marker))
+
+        # Plain `gc ID` must refuse while child pid/pgid is alive, preserving worktree and child/tmp.
+        gc_id = invoke(environment, "gc", meta["run"])
+        assert gc_id.returncode != 0
+        assert "running worker" in gc_id.stderr.lower()
+        assert worktree.is_dir()
+        assert (run_dir / "child/tmp/scratch.bin").is_file()
+        assert not json.loads((run_dir / "meta.json").read_text()).get("gc_at")
+
+        # Plain `gc --older-than 1` sweep must skip both without failing, preserving worktree and scratch.
+        gc_sweep = invoke(environment, "gc", "--older-than", "1")
+        assert gc_sweep.returncode == 0, gc_sweep.stdout + gc_sweep.stderr
+        assert worktree.is_dir()
+        assert (run_dir / "child/tmp/scratch.bin").is_file()
+        assert (r_marker / "child/tmp").is_dir()
+        assert not json.loads((run_dir / "meta.json").read_text()).get("gc_at")
+        assert not json.loads((r_marker / "meta.json").read_text()).get("gc_at")
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=10)
+
+    # Once the child pid and process group are gone, plain `gc ID` succeeds and cleans up both.
+    gc_after = invoke(environment, "gc", meta["run"])
+    assert gc_after.returncode == 0, gc_after.stdout + gc_after.stderr
+    assert not worktree.exists()
+    assert not (run_dir / "child/tmp").exists()
+    assert json.loads((run_dir / "meta.json").read_text()).get("gc_at")
+
+    # Sweep also cleans up the child_unstopped run now that the child is dead.
+    gc_sweep_after = invoke(environment, "gc", "--older-than", "1")
+    assert gc_sweep_after.returncode == 0, gc_sweep_after.stdout + gc_sweep_after.stderr
+    assert not (r_marker / "child/tmp").exists()
+    assert json.loads((r_marker / "meta.json").read_text()).get("gc_at")
+
+
+def test_gc_modes_scan_proc_for_cwd_root_fd_in_run_and_worktree(repo, environment, tmp_path, monkeypatch):
+    import datetime as dt
+    env, brief = environment
+    env["FAKE_MODE"] = "edit"
+    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "proc-ref-guard")
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_dir, meta = last_run(environment)
+    worktree = Path(meta["worktree"])
+    old_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=5)).isoformat()
+    meta.update(ended_at=old_ts, decided_at=old_ts)
+    (run_dir / "meta.json").write_text(json.dumps(meta))
+    (run_dir / "child/tmp").mkdir(parents=True, exist_ok=True)
+    (run_dir / "child/tmp/data.txt").write_text("inspecting")
+
+    # 1. Real subprocess holding cwd inside child/tmp protects the run across ALL gc modes.
+    holder_cwd = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        cwd=str(run_dir / "child/tmp"),
+    )
+    try:
+        # gc --scratch-only ID refuses
+        r1 = invoke(environment, "gc", "--scratch-only", meta["run"])
+        assert r1.returncode != 0 and "live process" in r1.stderr.lower()
+        assert (run_dir / "child/tmp/data.txt").is_file()
+
+        # gc --scratch-only --older-than 1 sweep skips cleanly (exit 0)
+        r2 = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+        assert r2.returncode == 0, r2.stdout + r2.stderr
+        assert (run_dir / "child/tmp/data.txt").is_file()
+
+        # plain gc --dry-run ID refuses
+        r3 = invoke(environment, "gc", "--dry-run", meta["run"])
+        assert r3.returncode != 0 and "live process" in r3.stderr.lower()
+
+        # plain gc ID refuses and keeps worktree + scratch
+        r4 = invoke(environment, "gc", meta["run"])
+        assert r4.returncode != 0 and "live process" in r4.stderr.lower()
+        assert worktree.is_dir() and (run_dir / "child/tmp/data.txt").is_file()
+
+        # plain gc --older-than 1 sweep skips cleanly
+        r5 = invoke(environment, "gc", "--older-than", "1")
+        assert r5.returncode == 0, r5.stdout + r5.stderr
+        assert worktree.is_dir() and (run_dir / "child/tmp/data.txt").is_file()
+    finally:
+        holder_cwd.terminate()
+        holder_cwd.wait(timeout=10)
+
+    # 2. Real subprocess holding an open fd inside the worktree also blocks gc.
+    wt_file = worktree / "inspect.txt"
+    wt_file.write_text("open")
+    holder_fd = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); time.sleep(60)", str(wt_file)],
+    )
+    try:
+        # Wait briefly until the child opens the file.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if runner._run_has_proc_refs(run_dir, meta):
+                break
+            time.sleep(0.05)
+        assert runner._run_has_proc_refs(run_dir, meta)
+
+        r_wt = invoke(environment, "gc", meta["run"])
+        assert r_wt.returncode != 0 and "live process" in r_wt.stderr.lower()
+        assert worktree.is_dir() and (run_dir / "child/tmp/data.txt").is_file()
+
+        r_wt_scratch = invoke(environment, "gc", "--scratch-only", meta["run"])
+        assert r_wt_scratch.returncode != 0 and "live process" in r_wt_scratch.stderr.lower()
+        assert (run_dir / "child/tmp/data.txt").is_file()
+    finally:
+        holder_fd.terminate()
+        holder_fd.wait(timeout=10)
+
+    # 3. Synthetic /proc test verifies /proc/<pid>/root reference is also detected.
+    fake_proc = tmp_path / "fake-proc"
+    (fake_proc / "99999").mkdir(parents=True)
+    os.symlink(str(run_dir), fake_proc / "99999/root")
+    assert runner._run_has_proc_refs(run_dir, meta, proc_root=fake_proc) is True
+    os.unlink(fake_proc / "99999/root")
+    assert runner._run_has_proc_refs(run_dir, meta, proc_root=fake_proc) is False
+
+    # 4. Once no process references run_dir or worktree, plain gc succeeds.
+    r_ok = invoke(environment, "gc", meta["run"])
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    assert not worktree.exists() and not (run_dir / "child/tmp").exists()
+
+
+def test_accept_refuses_when_runner_lock_held_and_changes_nothing(repo, environment):
+    import fcntl
+    env, brief = environment
+    env["FAKE_MODE"] = "edit"
+    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "accept-finishing")
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_dir, meta = last_run(environment)
+    assert meta["state"] == "ok"
+    assert (run_dir / "runner.lock").exists()
+    meta_before = (run_dir / "meta.json").read_text()
+    status_before = git(repo, "status", "--porcelain")
+
+    # Hold runner.lock (simulating runner still finishing append_index after publishing state=ok).
+    with (run_dir / "runner.lock").open("r+b") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        acc = invoke(environment, "accept", meta["run"], "--no-check")
+        assert acc.returncode != 0
+        assert "run still finishing; retry" in acc.stderr
+        # Target repo index/worktree and run receipt must be completely untouched.
+        assert git(repo, "status", "--porcelain") == status_before
+        assert (run_dir / "meta.json").read_text() == meta_before
+        assert Path(meta["worktree"]).is_dir()
+
+        # Even --keep refuses while runner.lock is held.
+        acc_keep = invoke(environment, "accept", meta["run"], "--no-check", "--keep")
+        assert acc_keep.returncode != 0
+        assert "run still finishing; retry" in acc_keep.stderr
+        assert git(repo, "status", "--porcelain") == status_before
+        assert (run_dir / "meta.json").read_text() == meta_before
+
+    # Once runner.lock is released, accept succeeds cleanly (including default GC).
+    acc_ok = invoke(environment, "accept", meta["run"], "--no-check")
+    assert acc_ok.returncode == 0, acc_ok.stdout + acc_ok.stderr
+    assert not Path(meta["worktree"]).exists()
+    final_meta = json.loads((run_dir / "meta.json").read_text())
+    assert final_meta["accept"]["outcome"] == "accepted"
+    assert final_meta.get("gc_at")

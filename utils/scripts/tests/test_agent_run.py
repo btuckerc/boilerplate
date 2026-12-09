@@ -1257,7 +1257,7 @@ def test_legacy_cloud_lock_counts_against_codex_capacity(environment):
         assert time.monotonic() - start < 2
         assert not Path(env["FAKE_CALLED"]).exists()
         assert not list(root.glob("*/meta.json"))
-        for pool, size in (("claude", 2), ("agy", 6), ("local", 4)):
+        for pool, size in (("claude", 2), ("agy", 10), ("local", 4)):
             for i in range(size):
                 locks.enter_context(runner.acquire_slot(root, pool))
                 assert (slots / f"{pool}-{i}.lock").is_file()

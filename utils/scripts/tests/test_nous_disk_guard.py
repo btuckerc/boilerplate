@@ -134,13 +134,20 @@ def setup_fake_home(tmp_path):
     # Stale one-off state dirs.
     for rel, content in [
         (".local/state/winstream/results/run.dat", b"winstream-data"),
-        (".local/state/gsq-eval/scores.json", b'{"ok":true}'),
-        (".local/state/omp-audit/report.txt", b"audit-line"),
         (".local/state/council/2026-12-04-catan-video-v4/renders/out.mp4", b"render"),
         (".local/state/council/2026-12-04-catan-video-v4/v5/clip.mp4", b"v5"),
         (".local/state/council/2026-12-04-catan-video-v4/v6/clip.mp4", b"v6"),
         (".local/state/council/2026-12-04-catan-video-v4/audio/vo.wav", b"audio"),
         (".local/state/council/2026-12-04-catan-video-v4/frames/f001.png", b"frame"),
+    ]:
+        p = home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+
+    # Live state dirs that must stay untouched.
+    for rel, content in [
+        (".local/state/gsq-eval/scores.json", b'{"ok":true}'),
+        (".local/state/omp-audit/report.txt", b"audit-line"),
     ]:
         p = home / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -175,7 +182,7 @@ def test_relocate_once_dry_run_default_apply_and_idempotency(tmp_path):
 
     # --apply executes verified copies, symlink, removals, and MANIFEST.
     res = subprocess.run([str(RELOCATE_SCRIPT), "--apply"], env=env, capture_output=True, text=True, check=True)
-    assert "9 relocated, 0 already done, 0 absent" in res.stdout
+    assert "7 relocated, 0 already done, 0 absent" in res.stdout
 
     # HF hub symlinked, relative blob symlink preserved, token untouched.
     hf_src = home / ".cache/huggingface/hub"
@@ -198,30 +205,36 @@ def test_relocate_once_dry_run_default_apply_and_idempotency(tmp_path):
         assert (archive / f".local/state/council/2026-12-04-catan-video-v4/{sub}").is_dir()
     assert not (home / ".local/state/winstream/results").exists()
     assert (archive / ".local/state/winstream/results/run.dat").read_bytes() == b"winstream-data"
-    assert (archive / ".local/state/gsq-eval/scores.json").read_bytes() == b'{"ok":true}'
-    assert (archive / ".local/state/omp-audit/report.txt").read_bytes() == b"audit-line"
 
-    # MANIFEST lists all 8 archive entries with sizes.
+    # Live state dirs remain untouched in $HOME and are not archived.
+    assert (home / ".local/state/gsq-eval/scores.json").read_bytes() == b'{"ok":true}'
+    assert (home / ".local/state/omp-audit/report.txt").read_bytes() == b"audit-line"
+    assert not (archive / ".local/state/gsq-eval").exists()
+    assert not (archive / ".local/state/omp-audit").exists()
+
+    # MANIFEST lists all 6 archive entries with sizes.
     manifest = archive / "MANIFEST"
     assert manifest.is_file()
     data_lines = [l for l in manifest.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
-    assert len(data_lines) == 8
+    assert len(data_lines) == 6
     rels_in_manifest = [l.split("\t")[2] for l in data_lines]
     assert ".local/state/winstream/results" in rels_in_manifest
     assert ".local/state/council/2026-12-04-catan-video-v4/frames" in rels_in_manifest
+    assert ".local/state/gsq-eval" not in rels_in_manifest
+    assert ".local/state/omp-audit" not in rels_in_manifest
 
     # Re-running --apply is idempotent.
     res2 = subprocess.run([str(RELOCATE_SCRIPT), "--apply"], env=env, capture_output=True, text=True, check=True)
-    assert "0 relocated, 9 already done, 0 absent" in res2.stdout
+    assert "0 relocated, 7 already done, 0 absent" in res2.stdout
     data_lines2 = [l for l in manifest.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
-    assert len(data_lines2) == 8
+    assert len(data_lines2) == 6
 
 
 def test_relocate_once_refuses_different_target_content(tmp_path):
     home, models, archive, env = setup_fake_home(tmp_path)
-    conflict = archive / ".local/state/gsq-eval"
+    conflict = archive / ".local/state/winstream/results"
     conflict.mkdir(parents=True)
-    (conflict / "scores.json").write_text('{"ok":false}', encoding="utf-8")
+    (conflict / "run.dat").write_bytes(b"different-data")
 
     res = subprocess.run([str(RELOCATE_SCRIPT), "--apply"], env=env, capture_output=True, text=True)
     assert res.returncode != 0
@@ -229,24 +242,22 @@ def test_relocate_once_refuses_different_target_content(tmp_path):
     # Preflight aborted before modifying anything.
     assert not (home / ".cache/huggingface/hub").is_symlink()
     assert not (models / "hf-cache").exists()
-    assert (home / ".local/state/gsq-eval/scores.json").read_bytes() == b'{"ok":true}'
+    assert (home / ".local/state/winstream/results/run.dat").read_bytes() == b"winstream-data"
 
 
 def test_relocate_once_finalizes_identical_existing_target(tmp_path):
     home, models, archive, env = setup_fake_home(tmp_path)
-    # Remove other items so only omp-audit is active.
+    # Remove other archived items so only winstream/results is active.
     shutil.rmtree(home / ".cache")
-    shutil.rmtree(home / ".local/state/winstream")
-    shutil.rmtree(home / ".local/state/gsq-eval")
     shutil.rmtree(home / ".local/state/council")
 
-    dst = archive / ".local/state/omp-audit"
-    shutil.copytree(home / ".local/state/omp-audit", dst)
+    dst = archive / ".local/state/winstream/results"
+    shutil.copytree(home / ".local/state/winstream/results", dst)
 
     res = subprocess.run([str(RELOCATE_SCRIPT), "--apply"], env=env, capture_output=True, text=True, check=True)
     assert "finalized archive" in res.stdout
-    assert not (home / ".local/state/omp-audit").exists()
-    assert (dst / "report.txt").read_bytes() == b"audit-line"
+    assert not (home / ".local/state/winstream/results").exists()
+    assert (dst / "run.dat").read_bytes() == b"winstream-data"
     assert (archive / "MANIFEST").is_file()
 
 
@@ -407,8 +418,8 @@ def test_relocate_once_refuses_symlink_archive_source(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "keep.txt").write_text("safe", encoding="utf-8")
-    shutil.rmtree(home / ".local/state/omp-audit")
-    os.symlink(outside, home / ".local/state/omp-audit")
+    shutil.rmtree(home / ".local/state/winstream/results")
+    os.symlink(outside, home / ".local/state/winstream/results")
 
     res = subprocess.run([str(RELOCATE_SCRIPT), "--apply"], env=env, capture_output=True, text=True)
     assert res.returncode != 0

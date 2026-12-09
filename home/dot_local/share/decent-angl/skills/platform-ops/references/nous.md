@@ -239,8 +239,7 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     `~/.cache/huggingface/hub` (HF tools follow the symlink;
     `~/.cache/huggingface/token` and siblings stay on `/`).
   - Archived one-off state: `/srv/workspaces/archive/2026-12-09/` with `MANIFEST`
-    (`$HOME`-relative): `.local/state/winstream/results`, `.local/state/gsq-eval`,
-    `.local/state/omp-audit`,
+    (`$HOME`-relative): `.local/state/winstream/results`,
     `.local/state/council/2026-12-04-catan-video-v4/{renders,v5,v6,audio,frames}`.
 - **Install / enable / inspect** (from `~/src/boilerplate` on nous):
   ```sh

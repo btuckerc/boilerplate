@@ -6,8 +6,6 @@
 # - Moves stale one-off state to /srv/workspaces/archive/2026-12-09/ preserving
 #   relative paths under $HOME and writes a MANIFEST with sizes:
 #     .local/state/winstream/results
-#     .local/state/gsq-eval
-#     .local/state/omp-audit
 #     .local/state/council/2026-12-04-catan-video-v4/{renders,v5,v6,audio,frames}
 #
 # Safety:
@@ -95,8 +93,6 @@ HF_DST="${MODELS_ROOT}/hf-cache/hub"
 
 ARCHIVE_RELS=(
     ".local/state/winstream/results"
-    ".local/state/gsq-eval"
-    ".local/state/omp-audit"
     ".local/state/council/2026-12-04-catan-video-v4/renders"
     ".local/state/council/2026-12-04-catan-video-v4/v5"
     ".local/state/council/2026-12-04-catan-video-v4/v6"

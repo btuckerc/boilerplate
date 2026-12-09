@@ -1,6 +1,6 @@
 # Model preferences and capability checks
 
-Reviewed 2026-09-13. These are local starting preferences, not measured rankings.
+These are local starting preferences, not measured rankings.
 Keep model-specific choices here so adding models/providers does not require
 rewriting the drafting workflow. User choices override these defaults.
 
@@ -8,10 +8,10 @@ rewriting the drafting workflow. User choices override these defaults.
 
 | Candidate | Useful starting role | Effort guidance |
 | --- | --- | --- |
-| `gpt-5.6-luna` | Interactive drafting; bounded work with clear verification | medium for implementation (the OMP agent default); high for subtle logic, substantive review or after one failed check; max for hard debugging or on user request; low only for read-only exploration |
-| `gpt-5.6-terra` | Everyday coding with manageable ambiguity | medium initially; increase when the reasoning burden warrants it |
-| `gpt-5.6-sol` | Cross-cutting professional work and synthesis | medium initially; choose greater effort for interdependent reasoning |
-| `gpt-6-astra` | Difficult architecture, uncertain diagnosis, or integration with costly errors | medium or high based on uncertainty; xhigh/max when justified by depth or observed failures |
+| Luna | Interactive drafting; bounded work with clear verification | medium for implementation (the OMP agent default); high for subtle logic, substantive review or after one failed check; max for hard debugging or on user request; low only for read-only exploration |
+| Terra | Everyday coding with manageable ambiguity | medium initially; increase when the reasoning burden warrants it |
+| Sol | Cross-cutting professional work and synthesis | medium initially; choose greater effort for interdependent reasoning |
+| Astra | Difficult architecture, uncertain diagnosis, or integration with costly errors | medium or high based on uncertainty; xhigh/max when justified by depth or observed failures |
 
 There is no requirement to fail on medium before choosing high, or to escalate
 through every model. A missing tool, stale evidence, or bad task contract needs
@@ -21,12 +21,10 @@ its harness-specific behavior.
 
 Official [model descriptions](https://developers.openai.com/api/docs/models)
 describe Luna as cost-sensitive, Terra as balanced, and Astra as suited to complex
-work. [Luna documentation](https://developers.openai.com/api/docs/models/gpt-5.6-luna)
-supports max reasoning. These API facts do not establish subscription usage,
-GUI availability, or performance on this user's tasks. Earlier user feedback
-favored Luna max for implementation and review; the 2026-10-15 policy keeps
-medium as the default (RULES.md) and reserves max for hard debugging or an
-explicit request. Neither is an official claim that low always fails.
+work; Luna supports max reasoning. These API facts do not establish subscription
+usage, GUI availability, or performance on this user's tasks. Keep medium as the
+default (`local-workers`, OMP's `task` agent definition) and reserve max for hard
+debugging or an explicit request.
 
 ## Resolve capabilities, then map the role
 
@@ -47,7 +45,7 @@ differ between providers, use their real controls; do not translate max blindly.
 
 Use this compact contract when Luna implementation workers are appropriate:
 
-> Use Luna subagents (`gpt-5.6-luna`) at reasoning effort `medium` for
+> Use Luna subagents at reasoning effort `medium` for
 > implementation, `high` for subtle logic, substantive review or after one
 > failed check, and `max` only for hard debugging [or: the user's requested
 > effort, verbatim]. Use `low` only for explicitly read-only exploration. Set
@@ -63,17 +61,15 @@ Use this compact contract when Luna implementation workers are appropriate:
 
 Adapt to the actual receiving tool schema:
 
-- Codex `collaboration.spawn_agent`: set `model: "gpt-5.6-luna"` and
+- Codex `collaboration.spawn_agent`: set `model: "gpt-6-luna"` and
   `reasoning_effort` to the chosen effort (`"medium"` by default, `"max"` only
-  as above). In the observed harness, model overrides require
-  `fork_turns: "none"` or a positive turn count; `"all"` inherits the parent's
-  settings. Supply the task's necessary context explicitly with a fresh fork.
-  Recheck the tool schema if this changes. A task name such as `visual_review`
+  as above). Set `fork_turns: "none"` and supply the necessary context in the
+  brief. `"all"` inherits the parent's model. A task name such as `visual_review`
   is a label, not the model selector.
-- OMP: the task tool has no per-call model override (removed in 18.8.2). The
-  agent definition selects the model; the task `effort` field (`lo`/`med`/`hi`),
-  when the tool exposes it, selects effort: omit it for the medium default,
-  `med` gives high and `hi` gives max on cloud models. Agent role IDs such as `task`,
+- Default OMP profile: `task.perCallModel` is off. The agent definition selects
+  the model. Use the task `effort` field (`lo`/`med`/`hi`) when available.
+  Omit it for Luna's medium default. On cloud models `med` gives high and
+  `hi` gives max. Agent role IDs such as `task`,
   `scout`, and `reviewer` are not model IDs. Do not invent `agent: luna`, assume
   prose selects an effort, or retain an OMP-only role restriction in a Codex handoff.
   Pick an agent whose definition resolves to the wanted model or use the

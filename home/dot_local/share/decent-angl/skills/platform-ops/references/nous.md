@@ -41,10 +41,9 @@ installs only the agent toolchain there; the host-local
   to an ungranted local host, and the browser tool breaks Bridge startup.
   Peekaboo.app must be running (login item) for screenshots; if the bridge
   reports `bridge.sock` unavailable while the app runs, quit and reopen it.
-  Keep the entry's ssh `ConnectTimeout=3`: `omp -p` waits for MCP startup
-  before its first request, so a sleeping Mac cost every headless launch the
-  full timeout (10 s → 3.4 s to first request with 3). Claude Code registers
-  the same server at user scope in host-local `~/.claude.json`
+  Keep the entry's ssh `ConnectTimeout=3` because `omp -p` waits for MCP
+  startup before its first request, even when the Mac is asleep. Claude Code
+  registers the same server at user scope in host-local `~/.claude.json`
   (`claude mcp add-json -s user mac '{"type":"stdio","command":"ssh","args":[…]}'`
   with the `mcp.json` args); check with `claude mcp get mac`.
 - `xdg-desktop-portal{,-gtk}.service` are user-masked (host-local, not
@@ -76,33 +75,34 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
   `http://100.83.125.83:8080/v1`, configured in
   `~/.omp/agent/models.yml` and `~/.omp/agent/config.yml` (chezmoi sources
   `private_models.yml` and `private_config.yml` under
-  `home/private_dot_omp/private_agent/`). It serves only
-  `Qwen4-35B-A3B`: 262,144 context / 16,384 output, text and
-  image input, medium reasoning (mapped to Qwen4's `high`; `T=1.0`, `top_p=0.95`, `top_k=20` server defaults),
-  up to 4 requests batched (~600K-token fp8 KV pool). Served since 2026-12-04 evening by vLLM
-  "vllm-rdna4" through nous-serve (`utils/nous/serve/production.toml`): upstream PR #71659 with its
-  extensions rebuilt for gfx1201 plus the RDNA4 overlay in `/srv/workspaces/repos/vllm-rdna4` (its
-  README lists each `VLLM_RDNA4_*` knob, its test and its measurement); GPTQ INT4 dense checkpoint
-  `/srv/models/vllm/Qwen4-35B-A3B-W4A16-gptq`. ~137 tok/s decode (1 request), 218 aggregate (4).
-  Rollbacks, installed as `serve.toml` + restart: `utils/nous/serve/qwen4-llamacpp-1579b0254.toml`
-  (llama.cpp Qwen4, one slot; also disable `llama-speedcheck.timer`) or `daisyrose-1.13.4.toml`
-  (DaisyRose-27B on radiance; also revert the client rename).
+  `home/private_dot_omp/private_agent/`). It serves only `Qwen4-35B-A3B` on
+  vLLM (`vllm-rdna4`) through `nous-serve`. The model takes text and image
+  input and has a 262,144-token context. `utils/nous/serve/production.toml`
+  pins the rootfs, GPTQ INT4 dense checkpoint, cache home and sampling. The
+  build uses upstream PR #71659 with extensions rebuilt for gfx1201 and the
+  overlay in `/srv/workspaces/repos/vllm-rdna4`, which documents each
+  `VLLM_RDNA4_*` knob. To roll back, install the rollback spec as
+  `/etc/nous-inference/serve.toml` and restart. For a vLLM rollback, recalibrate
+  once the service has settled and is idle (`sudo -n llama-speedcheck --calibrate`).
+  For `utils/nous/serve/qwen4-llamacpp-1579b0254.toml` (llama.cpp Qwen4, one slot),
+  also disable `llama-speedcheck.timer`. For `utils/nous/serve/daisyrose-1.13.4.toml`
+  (DaisyRose-27B on radiance), also revert the client rename.
 - Service: `llama.service`; unit source `utils/nous/llama.service`; serve CLI
   source `utils/nous/serve/`, installed as `/usr/local/bin/nous-serve` and
-  configured by `/etc/nous-inference/serve.toml`. It launches the vLLM image
-  rootfs `/srv/models/engines/vllm-sly-radiance-1.13.4-rocm10.1`; model weights
-  are under `/srv/models/vllm`; compile caches under
-  `/srv/workspaces/vllm-cache/home-daisyrose-1.13.4`. Service configuration is machine-local
-  under `/etc/systemd/system`, not workstation chezmoi state. No Mesa drop-in
-  is used: vLLM runs ROCm/HIP.
-- vLLM batches up to 8 sequences with a shared 389,641-token VRAM KV pool (`--no-enable-extensible-kv-cache`);
-  there is no host prompt cache. `llama-speedcheck.timer` restarts production
-  when ROCm decode is stuck in its slow state (ROCm/ROCm#6347). A stop drains
-  in-flight replies for up to 120 s; new requests meanwhile get HTTP 500.
-- CPUs 8-11 belong to `llama.slice` (production llama only); `system.slice`
+  configured by `/etc/nous-inference/serve.toml` (synced from
+  `utils/nous/serve/production.toml`). Model weights live under
+  `/srv/models/vllm`. Service configuration is machine-local under
+  `/etc/systemd/system`, not workstation chezmoi state. No Mesa drop-in is
+  used: vLLM runs ROCm/HIP.
+- Run at most 4 local children at once (`--max-num-seqs 4` in
+  `utils/nous/serve/production.toml`). The spec enables prefix caching without
+  an extensible KV cache or host prompt cache. `llama-speedcheck.timer` restarts
+  production when ROCm decode is stuck in its slow state (ROCm/ROCm#6347). A stop
+  drains in-flight replies for up to 120 s. New requests meanwhile get HTTP 500.
+- CPUs 8-11 belong to `llama.slice` (the production service). `system.slice`
   and `user.slice`, including agents and GPU leases without `--slice`, run on
   0-7,12-31 (`utils/nous/cpu-reserve/`). Do not widen them without measuring decode under load.
-- Exclusive GPU experiments MUST use the root-owned helper (source and install
+- Exclusive GPU experiments must use the root-owned helper (source and install
   steps: `utils/nous/gpu-lease/`, `docs/nous-inference.md` § GPU lease):
   `llama-yield --runtime 3600 [--slice llama.slice] -- COMMAND [ARG...]` (from
   the desired working directory). It runs as `tux` in the singleton
@@ -137,7 +137,7 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
 - `llama-watchdog.timer` checks every two minutes; after more than
   five inactive minutes it starts enabled llama only without an active lease
   or active/transitioning Bonsai. Both lease cleanup and watchdog respect
-  disabled llama. Intentional long stops MUST use
+  disabled llama. Intentional long stops must use
   `sudo systemctl disable --now llama.service`; resume using
   `sudo systemctl enable --now llama.service`. Inspect
   `journalctl -u llama-watchdog.service -u llama-yield-gpu.service`.
@@ -152,16 +152,16 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
   `/etc/sysctl.d/90-nous-inference.conf`. OverDrive/undervolt is unavailable
   (ppfeaturemask bit 0x4000 clear); decode already runs at the 300 W cap.
 - NIC: onboard I226-V (`igc`, `eno2`, 0000:09:00.0) can stop receiving with
-  carrier and tx up (2026-10-30, 8 h outage; host alive, unreachable). udev
-  `81-nous-i226-aspm.rules` disables its PCIe ASPM L1; `nous-nic-watchdog.timer`
+  carrier and tx up. The `81-nous-i226-aspm.rules` udev rule disables its
+  PCIe ASPM L1. `nous-nic-watchdog.timer`
   (every minute) bounces `eno2` after 3 min of frozen `rx_packets` plus
   unreachable gateway, rebinds `igc` after 6. Unreachable nous: check sysstat
   `sar -n DEV` and `journalctl -u nous-nic-watchdog` before assuming a hang.
   Sources: `utils/nous/nic-guard/`, `docs/nous-inference.md` § NIC guard.
 - Docker is rootless only (user `docker.service`, context `rootless`, data
   `/srv/workspaces/docker`). Rootful docker/containerd are masked and `tux` is
-  not in the `docker` group: never unmask them, re-add the group or point
-  `data-root` at `/` (small, was 96% full). Containers cannot touch `eno2`,
+  not in the `docker` group. Never unmask them, re-add the group or point
+  `data-root` at the small `/` filesystem. Containers cannot touch `eno2`,
   host routes or firewall. § Rootless Docker in `docs/nous-inference.md`.
 - Memory (128 GB DDR5 since 2026-10-01; was 32 GB). Guard added after the
   2026-09-28 OOM freeze (then RAM-backed `/tmp` held ~10 GiB of agent scratch,
@@ -270,10 +270,9 @@ API and Tailscale Serve exposure boundary.
 
 
 The host manager is `/home/tux/ai-stack.sh`; `/usr/local/sbin/ai-stack` is a
-symlink to it (verified 2026-09-19). Use `ssh nous 'ai-stack status'` or
+symlink to it. Use `ssh nous 'ai-stack status'` or
 `doctor`, and `ssh -t nous ai-stack` for its menu. Edit the home script;
-do not install a second copy. The old installed script was backed up at
-`~/.local/state/ai-stack/backups/ai-stack-installed-20260919` on nous.
+do not install a second copy.
 
 Bonsai is retired from the active catalog and launcher. Historical weights and
 evaluation records remain on the host/repository, but ordinary clients must
@@ -285,9 +284,9 @@ requires the user. Preserve the existing manager rather than reinstalling it.
 
 The MacBook T3 Nous instance uses `~/.local/bin/opencode-baseline` (mise-pinned
 OpenCode) and managed `~/.config/opencode/opencode.json`. It targets the single
-Qwen4-35B-A3B model (256K context / 16K output / medium reasoning), with
-text and image input. These are small screening tests, not a sustained agent
-benchmark. Selecting a T3 model does not switch the host service.
+`Qwen4-35B-A3B` model with text and image input. See `opencode.json` for client
+limits and `utils/nous/serve/production.toml` for the server spec. Selecting a T3
+model does not switch the host service.
 
 For tested harness compatibility, measured tool calls, and the Pokémon
 experiment integration plan, read
@@ -299,9 +298,9 @@ Expanded results and established-benchmark research:
 is too large for practical local inference on this host. Keep the distinction
 between model screening and verified project performance.
 
-`omp-local` is the fully local OMP lane (profile `local`): every role on the
-promoted Qwen4-35B-A3B model, cloud providers disabled. It shares the built-in
-vLLM endpoint.
+`omp-local` (profile `local`) runs all model inference on local Qwen4-35B-A3B
+with cloud model providers disabled, while web search uses the profile's
+third-party web providers. It shares the built-in vLLM endpoint.
 
 Local models are opt-in: the managed OpenCode config does not force a model,
 restrict other providers or tune global build/plan agents. `nous-worker`
@@ -312,19 +311,6 @@ subprocess; it is not native Codex `spawn_agent` support. Read
 skill carries the concise cross-thread recommendation: use a bounded worker
 when useful. Do not change main-thread model defaults merely because local
 models are available.
-
-Worker readiness check: these results belong to the supervised OpenCode
-`nous-worker` harness and must not be conflated with native OMP task children.
-The native OMP Ornith child passed a corrective, precise-brief task in 21.6 s,
-followed by the parent’s C++ compile/run check. The direct original Ornith
-task failed a ceil-div/OR case, and native Gemma failed a `SIZE_MAX` overflow
-case. Those older results admitted only mechanical/extraction tasks. The current
-Qwen3.8 lane also admits director- or Sol-designed bounded implementation under the
-`local-workers` checks-and-one-repair protocol; design and review stay with
-the director/Sol. Bonsai separately passed
-native Chat Completions file-read and CSV-write validation with exact ordered
-values. Stock llama.cpp was restored after the Bonsai check. These are narrow
-behavioral checks, not a final routing policy or general coding guarantee.
 
 Laya has an isolated CPU evaluation environment at
 `~/.local/share/nous-triage-eval/` on nous. It is not a service or default

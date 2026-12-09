@@ -1,4 +1,4 @@
-# Managed by chezmoi. `omp-local` (omp --profile local): every role runs on
+# Managed by chezmoi. `omp-local` (omp --profile local): all inference runs on
 # the local Qwen4-35B-A3B model on nous. No cloud provider has
 # credentials or is enabled here, so nothing in this profile can reach paid inference.
 modelRoles:
@@ -10,9 +10,8 @@ modelRoles:
   commit: vllm/Qwen4-35B-A3B:low
   smol: vllm/Qwen4-35B-A3B:low
   tiny: vllm/Qwen4-35B-A3B:low
-  # Inference stays local, but web searches contact third parties: keyless
-  # APIs first (scrapers blocked as of 2026-10-14), Exa then the exact
-  # fallbacks under retry.fallbackChains.web. No search credentials.
+  # Web searches contact third parties, using keyless APIs rather than scrapers.
+  # Exa first, then the exact fallbacks under retry.fallbackChains.web.
   web: web/exa
 
 enabledModels:
@@ -59,13 +58,13 @@ retry:
     web: [web/firecrawl, web/parallel]
 
 task:
-  # vLLM batches up to 8 sequences; cap child concurrency at 4 to avoid
-  # exhausting the shared 399,968-token VRAM KV pool.
+  # At most 4 local children at once (matches --max-num-seqs 4 in
+  # utils/nous/serve/production.toml).
   maxConcurrency: 4
   maxRecursionDepth: 1
   eager: default
   enableLsp: false
-  # OMP 18.10.2+ defaults this off, dropping yield and output schemas (scout).
+  # Keep this on or OMP drops yield and output schemas (scout).
   structured: true
   enableEffort: false
   showResolvedModelBadge: true

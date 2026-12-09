@@ -22,7 +22,7 @@ from collections import Counter
 
 PREAMBLE = """# Exhaustive defect discovery
 
-You are one of several independent reviewers of one fixed candidate. Your job is
+You are an independent reviewer of one fixed candidate. Your job is
 discovery, not a verdict: find EVERY defect you can, not just enough to reject
 it. Do not stop after the first few; keep going until you have worked through
 every contract item below against every function and changed path. Read-only:

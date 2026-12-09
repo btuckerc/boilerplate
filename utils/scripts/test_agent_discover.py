@@ -49,6 +49,8 @@ class EstimateTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(module.main(["brief"]), 0)
+        self.assertIn("an independent reviewer", out.getvalue())
+        self.assertNotIn("several independent reviewers", out.getvalue())
         self.assertIn("EVERY defect", out.getvalue())
 
 

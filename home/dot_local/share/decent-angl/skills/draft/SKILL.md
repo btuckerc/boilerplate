@@ -53,10 +53,10 @@ and any material uncertainty; never claim an unmeasured choice is optimal.
 Choose direct execution, a lead with workers, or staged discovery/implementation
 according to the work. Do not add workers to a trivial task. When delegation is
 requested or appropriate under the receiving harness's rules, put the delegation
-instruction and explicit worker model AND effort inside the copyable prompt.
+instruction and explicit worker model and effort inside the copyable prompt.
 
-- Default Luna workers to `gpt-5.6-luna` at `medium` for implementation (the
-  OMP agent default, see RULES.md). Use `high` for subtle logic, substantial
+- Default Luna implementation workers to `medium` (the OMP `task` agent
+  default). Use `high` for subtle logic, substantial
   synthesis, correctness or visual review, or after one failed check, and `max`
   only for hard debugging or when the user asks for it. An explicit user model
   or effort request goes into the handoff verbatim and overrides these defaults.

@@ -1637,7 +1637,7 @@ upgrade() {
 
   rm -f "$UPSTREAM_MARKER"
   printf 'UPGRADE %s -> %s\n' "$pin" "$target"
-  printf 'NEXT    omp-baseline validate --strict, commit the two pin files, then decent-angl-sync reconcile\n'
+  printf 'NEXT    omp-baseline validate --strict; with commit authority, commit the two pin files; run decent-angl-sync reconcile only with publish authority (it publishes)\n'
   printf 'NEXT    other hosts converge through their own 15-minute guard. This process stays on the old binary until a new session.\n'
 }
 

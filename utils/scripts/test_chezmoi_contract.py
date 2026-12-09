@@ -189,6 +189,35 @@ class ChezmoiContract(unittest.TestCase):
         self.apply()
         self.assertEqual((self.dest / ".example").read_text(), "local edit\n")
 
+    def test_director_rules_render_scoped_for_gemini_and_claude(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        def render(rel):
+            cmd = [self.base[0], "--source", str(repo_root), "--destination", str(self.dest),
+                   "--config", str(self.root / "config.toml"), "--persistent-state", str(self.root / "state.db"),
+                   "execute-template", "--file", str(repo_root / rel)]
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        for rel, role, skill_line in (
+            ("home/private_dot_gemini/GEMINI.md.tmpl", "Gemini 4 Neon in Antigravity", True),
+            ("home/private_dot_claude/CLAUDE.md.tmpl", "Opus high", False),
+        ):
+            rendered = render(rel)
+            head, sep, body = rendered.partition("## When directing for Tucker")
+            self.assertTrue(sep, rel)
+            self.assertIn("Never force-push, rewrite published history, or commit secrets", head)
+            self.assertIn("Flag unverified claims in plain words", head)
+            self.assertNotIn("Commit and push verified work without asking.", head)
+            self.assertIn("an `agent-run` worker or consult follows its prompt's contract instead.", body)
+            self.assertIn("Commit and push verified work without asking.", body)
+            self.assertIn(f"You are the director ({role})", body)
+            self.assertIn("Hand over a viewable deliverable", body)
+            if skill_line:
+                self.assertIn("When Tucker names a skill", body)
+            else:
+                self.assertNotIn("When Tucker names a skill", body)
+
     def test_managed_directory_list_uses_nul_separator(self):
         (self.source / 'dot_nested').mkdir()
         (self.source / 'dot_nested/example').write_text('fixture\n')

@@ -4248,7 +4248,8 @@ def test_r8_gc_clears_supported_bsd_flags_fd_relative(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.os, "supports_dir_fd", runner.os.supports_dir_fd | {chflags})
     with runner.pin_directory(run) as directory:
         runner.gc_run(directory, {"state": "ok"})
-    assert {"tmp", "d", "output"} <= set(flags)
+    assert {"tmp", "d"} <= set(flags)
+    assert "output" not in flags
     assert not (run / "child/tmp").exists()
 
 
@@ -4260,13 +4261,16 @@ def test_r8_gc_macos_lchflags_fallback_checks_flags_and_identity(tmp_path, monke
     parent = run / "child/tmp/nested"
     parent.mkdir(parents=True)
     outside = tmp_path / "outside"
-    outside.write_text("untouched")
+    outside.mkdir()
+    (outside / "keep").write_text("untouched")
     entry = parent / "flagged"
     if symlink:
         entry.symlink_to(outside)
     else:
-        entry.write_text("temporary")
-    original_stat, original_lstat, original_unlink = runner.os.stat, runner.os.lstat, runner.os.unlink
+        entry.mkdir()
+    original_stat, original_lstat, original_rmdir, original_unlink = (
+        runner.os.stat, runner.os.lstat, runner.os.rmdir, runner.os.unlink
+    )
     cleared = []
     checked = []
     def flagged_stat(path, *args, **kwargs):
@@ -4287,6 +4291,10 @@ def test_r8_gc_macos_lchflags_fallback_checks_flags_and_identity(tmp_path, monke
     def lchflags(path, value):
         assert Path(path) == entry and value == 0
         cleared.append(Path(path))
+    def rmdir(path, *args, **kwargs):
+        if str(path) == "flagged" and flagged and not cleared:
+            raise PermissionError("user-immutable flagged entry")
+        return original_rmdir(path, *args, **kwargs)
     def unlink(path, *args, **kwargs):
         if str(path) == "flagged" and flagged and not cleared:
             raise PermissionError("user-immutable flagged entry")
@@ -4295,9 +4303,10 @@ def test_r8_gc_macos_lchflags_fallback_checks_flags_and_identity(tmp_path, monke
     monkeypatch.setattr(runner.os, "lstat", check_lstat)
     monkeypatch.setattr(runner.os, "chflags", unsupported_chflags, raising=False)
     monkeypatch.setattr(runner.os, "lchflags", lchflags, raising=False)
+    monkeypatch.setattr(runner.os, "rmdir", rmdir)
     monkeypatch.setattr(runner.os, "unlink", unlink)
     with runner.pin_directory(run) as directory:
-        if flagged and not identity:
+        if symlink or (flagged and not identity):
             with pytest.raises(RuntimeError, match="temporary cleanup"):
                 runner.gc_run(directory, {"state": "ok"})
             meta = json.loads((run / "meta.json").read_text())
@@ -4308,8 +4317,8 @@ def test_r8_gc_macos_lchflags_fallback_checks_flags_and_identity(tmp_path, monke
             runner.gc_run(directory, {"state": "ok"})
             assert not (run / "child/tmp").exists()
             assert cleared == ([entry] if flagged else [])
-    assert outside.read_text() == "untouched"
-    assert bool(checked) is flagged
+    assert (outside / "keep").read_text() == "untouched"
+    assert bool(checked) is (flagged and not symlink)
 
 
 @pytest.mark.parametrize("age", ["0", "1e-9"])
@@ -14204,3 +14213,194 @@ def test_gc_help_documents_scratch_only_and_dry_run(environment):
     assert "--dry-run" in gc_help.stdout
     assert "candidate.tar" in gc_help.stdout
     assert "14d" not in gc_help.stdout
+
+
+def test_gc_scratch_only_skips_settled_unconfirmed_stop_while_child_alive(environment):
+    env, _ = environment
+    runs_root = Path(env["AGENT_RUN_HOME"])
+    runs_root.mkdir(parents=True)
+
+    # Spawn two live child processes in their own process groups.
+    child1 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    child2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        r_cancel_note, meta1 = _make_synthetic_run(
+            runs_root, "20261101T000000-sol-timeout-unstopped", lane="sol", state="timeout",
+            ended_days_ago=5, with_tmp=True,
+            pid=child1.pid, child_start=runner.process_start(child1.pid),
+        )
+        meta1.update(pgid=child1.pid, cancel_note=f"child pid {child1.pid} unverified; stop it by hand")
+        (r_cancel_note / "meta.json").write_text(json.dumps(meta1))
+        (r_cancel_note / "runner.lock").write_text("")
+
+        r_unstopped_marker, meta2 = _make_synthetic_run(
+            runs_root, "20261102T000000-sol-cancelled-unstopped", lane="sol", state="cancelled",
+            ended_days_ago=5, with_tmp=True,
+            pid=999997, child_start=runner.process_start(child2.pid),
+        )
+        meta2.update(pgid=child2.pid, child_unstopped=True)
+        (r_unstopped_marker / "meta.json").write_text(json.dumps(meta2))
+        (r_unstopped_marker / "runner.lock").write_text("")
+
+        # Both dry-run and real sweep skip settled runs whose unconfirmed-stop child/pgid is still alive.
+        dry = invoke(environment, "gc", "--scratch-only", "--older-than", "1", "--dry-run")
+        assert dry.returncode == 0 and dry.stdout == ""
+        sweep = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+        assert sweep.returncode == 0 and sweep.stdout == ""
+        assert (r_cancel_note / "child/tmp").is_dir()
+        assert (r_unstopped_marker / "child/tmp").is_dir()
+
+        # Single-run --scratch-only refuses while the surviving child is alive.
+        single = invoke(environment, "gc", r_cancel_note.name, "--scratch-only")
+        assert single.returncode == 1 and "running worker" in single.stderr
+        assert (r_cancel_note / "child/tmp").is_dir()
+    finally:
+        for proc in (child1, child2):
+            proc.kill()
+            proc.wait(timeout=5)
+
+    # Once the children are dead, gc --scratch-only cleans both runs.
+    after = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+    assert after.returncode == 0, after.stdout + after.stderr
+    assert not (r_cancel_note / "child/tmp").exists()
+    assert not (r_unstopped_marker / "child/tmp").exists()
+
+
+def test_plain_gc_never_modifies_non_dirs_and_continues_on_unremovable_entry(environment, tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    env, _ = environment
+    runs_root = Path(env["AGENT_RUN_HOME"])
+    runs_root.mkdir(parents=True)
+
+    outside = tmp_path / "outside-flagged.txt"
+    outside.write_text("precious-external")
+    outside.chmod(0o444)
+
+    # Case 1: Hardlink to an external file with UF_NODUMP-style st_flags where unlink succeeds.
+    r1, _ = _make_synthetic_run(runs_root, "20261101T000000-sol-plain-hl1", ended_days_ago=5, with_tmp=False)
+    (r1 / "child/tmp/sub").mkdir(parents=True)
+    os.link(outside, r1 / "child/tmp/sub/hl.txt")
+
+    # Case 2: Hardlink whose unlink fails (e.g. UF_IMMUTABLE); sibling files must still be removed.
+    r2, _ = _make_synthetic_run(runs_root, "20261102T000000-sol-plain-hl2", ended_days_ago=5, with_tmp=False)
+    (r2 / "child/tmp/sub").mkdir(parents=True)
+    os.link(outside, r2 / "child/tmp/sub/stuck.txt")
+    (r2 / "child/tmp/sub/removable.txt").write_text("bye1")
+    (r2 / "child/tmp/other.txt").write_text("bye2")
+
+    chflags_calls = []
+    lchflags_calls = []
+    chmod_calls = []
+    orig_stat = runner.os.stat
+    orig_chmod = runner.os.chmod
+    orig_unlink = runner.os.unlink
+
+    def fake_stat(path, *args, **kwargs):
+        st = orig_stat(path, *args, **kwargs)
+        if str(path) in {"hl.txt", "stuck.txt"} and kwargs.get("dir_fd") is not None:
+            fields = {k: getattr(st, k) for k in dir(st) if k.startswith("st_")}
+            fields["st_flags"] = 2
+            return SimpleNamespace(**fields)
+        return st
+
+    def spy_chflags(name, value, **kwargs):
+        chflags_calls.append(str(name))
+        raise TypeError("simulate Darwin fallback")
+
+    def spy_lchflags(path, value):
+        lchflags_calls.append(str(path))
+
+    def spy_chmod(path, mode, *args, **kwargs):
+        chmod_calls.append(str(path))
+        return orig_chmod(path, mode, *args, **kwargs)
+
+    def fail_stuck_unlink(path, *args, **kwargs):
+        if str(path) == "stuck.txt":
+            raise PermissionError("immutable file")
+        return orig_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(runner.os, "stat", fake_stat)
+    monkeypatch.setattr(runner.os, "chflags", spy_chflags, raising=False)
+    monkeypatch.setattr(runner.os, "lchflags", spy_lchflags, raising=False)
+    monkeypatch.setattr(runner.os, "chmod", spy_chmod)
+    monkeypatch.setattr(runner.os, "unlink", fail_stuck_unlink)
+
+    with runner.pin_directory(r1) as pinned:
+        runner.gc_run(pinned, {"state": "ok", "run": r1.name})
+    assert not (r1 / "child/tmp").exists()
+
+    with runner.pin_directory(r2) as pinned:
+        with pytest.raises(RuntimeError, match="temporary cleanup"):
+            runner.gc_run(pinned, {"state": "ok", "run": r2.name})
+    err_text = capsys.readouterr().err
+    assert "stuck.txt" in err_text
+    assert not (r2 / "child/tmp/sub/removable.txt").exists()
+    assert not (r2 / "child/tmp/other.txt").exists()
+    assert (r2 / "child/tmp/sub/stuck.txt").exists()
+    assert not json.loads((r2 / "meta.json").read_text()).get("gc_at")
+
+    assert not any(name in {"hl.txt", "stuck.txt"} for name in chflags_calls)
+    assert not lchflags_calls
+    assert not any(Path(p).name in {"hl.txt", "stuck.txt"} for p in chmod_calls)
+    assert (outside.stat().st_mode & 0o777) == 0o444 and outside.read_text() == "precious-external"
+    outside.chmod(0o644)
+
+
+def test_finish_removes_scratch_before_publishing_finished_receipt(repo, environment, monkeypatch, capsys):
+    import fcntl
+    env, brief = environment
+    env["FAKE_MODE"] = "edit"
+    env["FAKE_WRITE_TMP"] = "1"
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    orig_remove_tmp = runner.remove_child_tmp
+    observed_states = []
+
+    def inspect_during_cleanup(run):
+        meta_on_disk = json.loads(runner.read_bytes(run / "meta.json"))
+        lock_fd = os.open(str(run / "runner.lock"), os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_held = False
+            except BlockingIOError:
+                lock_held = True
+        finally:
+            os.close(lock_fd)
+        observed_states.append((meta_on_disk["state"], lock_held, (run / "result.json").exists()))
+        return orig_remove_tmp(run)
+
+    monkeypatch.setattr(runner, "remove_child_tmp", inspect_during_cleanup)
+    rc = runner.main(["sol", "--repo", str(repo), "--brief", str(brief)])
+    assert rc == 0
+    assert observed_states == [("running", True, True)]
+    run, meta = last_run(environment)
+    assert meta["state"] == "ok" and not (run / "child/tmp").exists()
+
+    # After finish, accept --no-check succeeds cleanly (runner.lock is already released).
+    acc = invoke(environment, "accept", meta["run"], "--no-check")
+    assert acc.returncode == 0, acc.stdout + acc.stderr
+
+    # Audit lane: neither finished meta.json nor result.json is published during scratch cleanup,
+    # and a cleanup failure is logged without changing the final receipt.
+    observed_states.clear()
+    monkeypatch.setenv("FAKE_MODE", "ok")
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    brief.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic\n")
+
+    def fail_audit_tmp(run):
+        meta_on_disk = json.loads(runner.read_bytes(run / "meta.json"))
+        observed_states.append((meta_on_disk["state"], (run / "result.json").exists()))
+        raise PermissionError("simulated finish tmp failure")
+
+    monkeypatch.setattr(runner, "remove_child_tmp", fail_audit_tmp)
+    rc_audit = runner.main(["audit", "--packet", str(brief), "--candidate", candidate, "--repo", str(repo)])
+    assert rc_audit == 0
+    assert observed_states == [("running", False)]
+    audit_run = next(p.parent for p in Path(env["AGENT_RUN_HOME"]).glob("*-audit-*/meta.json"))
+    audit_meta = json.loads((audit_run / "meta.json").read_text())
+    assert audit_meta["state"] == "ok"
+    assert (audit_run / "result.json").is_file()
+    assert not (audit_run / "tree").exists()
+    assert "scratch cleanup failed" in capsys.readouterr().err

@@ -254,8 +254,7 @@ including the stock-trained DFlash drafter and the base vision projector. It
 replaced the stock worker on 2026-10-09 for every local role (`nous`, `scout`,
 `sonic`, smol/commit/tiny, `nous-worker`); the stock preset is the rollback.
 
-Gate through the production router (historical script archived under
-`/srv/workspaces/archive/2026-12-09/.local/state/gsq-eval/gate-rvn.sh`):
+Gate through the production router (`~/.local/state/gsq-eval/gate-rvn.sh`):
 
 | Check | RVN Heretic | Stock UD-Q4_K_XL |
 | --- | ---: | ---: |

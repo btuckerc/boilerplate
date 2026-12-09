@@ -5260,18 +5260,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["error"] = "run deadline exceeded; consistency not checked"
         elif state == "timeout" and late and not meta.get("error"):
             meta["error"] = "Run deadline exceeded before finalization"
-        meta.update(state=state, decided_at=decided_at, ended_at=decided_at, exit_code=child_code)
-        atomic_json(run / "meta.json", meta)
-        if lane == "audit":
-            if not isinstance(result, dict):
-                result = {"verdict": "UNVERIFIED", "release": True, "candidate": args.candidate,
-                          "packet_sha256": meta.get("packet_sha256"), "run": run_id, "findings": [],
-                          "missing_evidence": ["no audit result"], "summary": "Audit failed"}
-            result["model"] = meta["model"]
-            if meta["state"] not in {"ok", "blockers"}:
-                result.update(accepted=False, verdict="UNVERIFIED")
-            atomic_json(run / "result.json", result)
-        append_index(root, meta)
         try:
             if not child_unstopped[0] and not meta.get("cancel_note"):
                 try:
@@ -5289,6 +5277,20 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         pass
                     except Exception as exc:
                         print(f"agent-run: scratch cleanup failed for {run_id} (candidate.tar): {exc}", file=sys.stderr)
+            if child_unstopped[0]:
+                meta["child_unstopped"] = True
+            meta.update(state=state, decided_at=decided_at, ended_at=decided_at, exit_code=child_code)
+            if lane == "audit":
+                if not isinstance(result, dict):
+                    result = {"verdict": "UNVERIFIED", "release": True, "candidate": args.candidate,
+                              "packet_sha256": meta.get("packet_sha256"), "run": run_id, "findings": [],
+                              "missing_evidence": ["no audit result"], "summary": "Audit failed"}
+                result["model"] = meta["model"]
+                if meta["state"] not in {"ok", "blockers"}:
+                    result.update(accepted=False, verdict="UNVERIFIED")
+                atomic_json(run / "result.json", result)
+            atomic_json(run / "meta.json", meta)
+            append_index(root, meta)
         finally:
             for sig, handler in old_handlers.items():
                 signal.signal(sig, handler)
@@ -5396,11 +5398,11 @@ def get_run(root, run_id, *, persist=True, lock_accept=False):
         yield run, settle_abandoned(run, json.loads(read_bytes(run / "meta.json")), persist=persist)
 
 
-def clear_user_flags(directory_fd, name, absolute_root, relative=".", *, dirs_only=False):
-    if dirs_only:
-        entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-        if not stat.S_ISDIR(entry.st_mode):
-            return
+def clear_user_flags(directory_fd, name, absolute_root, relative="."):
+    """Clear BSD user flags on a directory without following symlinks; never touch non-directories."""
+    entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    if not stat.S_ISDIR(entry.st_mode):
+        return
     chflags = getattr(os, "chflags", None)
     if chflags is not None and chflags in os.supports_dir_fd:
         try:
@@ -5409,12 +5411,9 @@ def clear_user_flags(directory_fd, name, absolute_root, relative=".", *, dirs_on
         except (TypeError, NotImplementedError):
             pass
     # Darwin has no chflagsat. Avoid absolute-path I/O for unflagged entries;
-    # flagged entries may use lchflags only while both names identify one inode.
+    # flagged directories may use lchflags only while both names identify one inode.
     lchflags = getattr(os, "lchflags", None)
     if lchflags is None:
-        return
-    entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-    if dirs_only and not stat.S_ISDIR(entry.st_mode):
         return
     if not getattr(entry, "st_flags", 0):
         return
@@ -5423,7 +5422,7 @@ def clear_user_flags(directory_fd, name, absolute_root, relative=".", *, dirs_on
         actual = os.lstat(absolute_path)
     except OSError:
         return
-    if os.path.samestat(actual, entry):
+    if stat.S_ISDIR(actual.st_mode) and os.path.samestat(actual, entry):
         lchflags(absolute_path, 0)
 
 
@@ -5475,11 +5474,47 @@ def _pid_alive(pid, expected_start=None):
         return False
 
 
+def _has_unconfirmed_stop(meta):
+    return bool(meta.get("cancel_note") or meta.get("child_unstopped"))
+
+
+def _run_has_live_child(meta):
+    child_start = meta.get("child_start")
+    if _pid_alive(meta.get("pid"), child_start):
+        return True
+    pgid = meta.get("pgid")
+    if isinstance(pgid, int) and pgid > 0:
+        if child_start is not None:
+            cur = process_start(pgid)
+            if cur == child_start:
+                return True
+            if cur is not None:
+                return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    return False
+
+
 def _run_has_live_pid(meta):
     return (
         _pid_alive(meta.get("runner_pid"), meta.get("runner_start"))
-        or _pid_alive(meta.get("pid"), meta.get("child_start"))
+        or _run_has_live_child(meta)
     )
+
+
+def _run_is_active_for_gc(meta):
+    if meta.get("state") in {"running", "abandoned"} and _run_has_live_pid(meta):
+        return True
+    if _has_unconfirmed_stop(meta) and _run_has_live_child(meta):
+        return True
+    return False
 
 
 def measure_tree(parent_fd, root_name):
@@ -5511,61 +5546,101 @@ def measure_tree(parent_fd, root_name):
     return total
 
 
-def remove_tree(parent_fd, root_name, absolute_parent, *, touch_non_dirs=False):
-    """Remove one entry beneath a pinned parent without traversing symlinks; return disk bytes freed."""
+def remove_tree(parent_fd, root_name, absolute_parent):
+    """Remove one entry beneath a pinned parent without traversing symlinks; return disk bytes freed.
+
+    Never chmods or chflags non-directories. If an entry cannot be removed, logs and continues
+    removing remaining entries before raising the first error.
+    """
     if root_name in {"", ".", ".."} or "/" in root_name:
         raise ValueError("unsafe removal entry name")
     try:
         entry = os.stat(root_name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return 0
-    freed = _stat_bytes(entry)
     if not stat.S_ISDIR(entry.st_mode):
-        if touch_non_dirs:
-            clear_user_flags(parent_fd, root_name, absolute_parent)
         os.unlink(root_name, dir_fd=parent_fd)
-        return freed
-    clear_user_flags(parent_fd, root_name, absolute_parent, dirs_only=not touch_non_dirs)
+        return _stat_bytes(entry)
+    clear_user_flags(parent_fd, root_name, absolute_parent)
     chmod_dir(parent_fd, root_name, 0o700)
 
     def walk_error(exc):
         raise exc
 
+    freed = 0
+    first_error = None
+
     # fwalk in Python 3.13 is iterative and opens each child relative to
     # its parent fd, avoiding recursion and reopen-from-root quadratic I/O.
     for relative, dirs, files, fd in os.fwalk(root_name, dir_fd=parent_fd, topdown=True,
                                              follow_symlinks=False, onerror=walk_error):
-        if touch_non_dirs:
-            for name in files:
-                clear_user_flags(fd, name, absolute_parent, relative)
         for name in dirs[:]:
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if stat.S_ISDIR(st.st_mode):
-                clear_user_flags(fd, name, absolute_parent, relative, dirs_only=not touch_non_dirs)
+                clear_user_flags(fd, name, absolute_parent, relative)
                 chmod_dir(fd, name, 0o700)
             else:
-                if touch_non_dirs:
-                    clear_user_flags(fd, name, absolute_parent, relative)
                 # Prune directory symlinks before fwalk can open them.
-                freed += _stat_bytes(st)
                 dirs.remove(name)
-                os.unlink(name, dir_fd=fd)
+                try:
+                    os.unlink(name, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    print(f"agent-run: could not remove {absolute_parent / relative / name}: {exc}", file=sys.stderr)
+                    if first_error is None:
+                        first_error = exc
+                else:
+                    freed += _stat_bytes(st)
     for relative, dirs, files, fd in os.fwalk(root_name, dir_fd=parent_fd, topdown=False,
                                              follow_symlinks=False, onerror=walk_error):
         for name in files:
+            entry_bytes = 0
             with contextlib.suppress(OSError):
-                freed += _stat_bytes(os.stat(name, dir_fd=fd, follow_symlinks=False))
-            if touch_non_dirs:
-                clear_user_flags(fd, name, absolute_parent, relative)
-            os.unlink(name, dir_fd=fd)
-        for name in dirs:
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            freed += _stat_bytes(st)
-            if stat.S_ISDIR(st.st_mode):
-                os.rmdir(name, dir_fd=fd)
-            else:
+                entry_bytes = _stat_bytes(os.stat(name, dir_fd=fd, follow_symlinks=False))
+            try:
                 os.unlink(name, dir_fd=fd)
-    os.rmdir(root_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                print(f"agent-run: could not remove {absolute_parent / relative / name}: {exc}", file=sys.stderr)
+                if first_error is None:
+                    first_error = exc
+            else:
+                freed += entry_bytes
+        for name in dirs:
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            is_dir = stat.S_ISDIR(st.st_mode)
+            try:
+                if is_dir:
+                    os.rmdir(name, dir_fd=fd)
+                else:
+                    os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                if not (is_dir and first_error is not None and exc.errno in (errno.ENOTEMPTY, errno.EEXIST)):
+                    print(f"agent-run: could not remove {absolute_parent / relative / name}: {exc}", file=sys.stderr)
+                if first_error is None:
+                    first_error = exc
+            else:
+                freed += _stat_bytes(st)
+    try:
+        os.rmdir(root_name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if not (first_error is not None and exc.errno in (errno.ENOTEMPTY, errno.EEXIST)):
+            print(f"agent-run: could not remove {absolute_parent / root_name}: {exc}", file=sys.stderr)
+        if first_error is None:
+            first_error = exc
+    else:
+        freed += _stat_bytes(entry)
+    if first_error is not None:
+        raise first_error
     return freed
 
 
@@ -5587,14 +5662,11 @@ def measure_child_tmp(run):
         return measure_tree(child.fd, "tmp")
 
 
-_MANUAL_GC = contextvars.ContextVar("_manual_gc", default=False)
-
-
 def remove_child_tmp(run):
     if not (run / "child").exists():
         return 0
     with run.open_dir("child") as child:
-        return remove_tree(child.fd, "tmp", Path(str(run)).absolute() / "child", touch_non_dirs=_MANUAL_GC.get())
+        return remove_tree(child.fd, "tmp", Path(str(run)).absolute() / "child")
 
 
 def remove_audit_tree(run):
@@ -5604,7 +5676,7 @@ def remove_audit_tree(run):
         return 0
     if stat.S_ISLNK(entry.st_mode):
         raise ValueError("unsafe audit tree target")
-    return remove_tree(run.fd, "tree", Path(str(run)).absolute(), touch_non_dirs=False)
+    return remove_tree(run.fd, "tree", Path(str(run)).absolute())
 
 
 def _has_scratch_candidates(run, meta):
@@ -5632,7 +5704,7 @@ def gc_scratch_run(run, *, now_ts=None, older_than=None, dry_run=False, raise_on
     now_ts = time.time() if now_ts is None else now_ts
     meta = json.loads(read_bytes(run / "meta.json"))
     pre_state = meta.get("state")
-    if pre_state in {"running", "abandoned"} and _run_has_live_pid(meta):
+    if _run_is_active_for_gc(meta):
         if raise_on_active:
             raise ValueError("refusing to gc a running worker")
         return [], 0, []
@@ -5682,7 +5754,7 @@ def gc_scratch_run(run, *, now_ts=None, older_than=None, dry_run=False, raise_on
         # Re-read under lock so we observe any finalization that just completed.
         meta = json.loads(read_bytes(run / "meta.json"))
         state = meta.get("state")
-        if state in {"running", "abandoned"} and _run_has_live_pid(meta):
+        if _run_is_active_for_gc(meta):
             if raise_on_active:
                 raise ValueError("refusing to gc a running worker")
             return [], 0, []
@@ -5813,7 +5885,7 @@ def gc_dry_run(run, *, now_ts=None, older_than=None, skip_gc_at=False, raise_on_
         if skip_gc_at and meta.get("gc_at"):
             return False, [], 0
         state = meta.get("state")
-        if state in {"running", "abandoned"} and _run_has_live_pid(meta):
+        if _run_is_active_for_gc(meta):
             if raise_on_active:
                 raise ValueError("refusing to gc a running worker")
             return False, [], 0
@@ -5903,11 +5975,7 @@ def gc_run(run, meta):
             meta["worktree_removed"] = now()
             atomic_json(run / "meta.json", meta)
         try:
-            manual_token = _MANUAL_GC.set(True)
-            try:
-                remove_child_tmp(run)
-            finally:
-                _MANUAL_GC.reset(manual_token)
+            remove_child_tmp(run)
         except Exception as exc:
             tmp_path = shlex.quote(str(run / "child/tmp"))
             recovery = ("on macOS a worker may leave ACLs or flags: "

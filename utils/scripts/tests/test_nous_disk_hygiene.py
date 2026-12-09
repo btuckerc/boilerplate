@@ -316,7 +316,7 @@ def test_claude_prunes_only_sdk_cli_uuid_transcripts_and_exact_sibling_dirs(tmp_
     t1_sib = touch(p1 / u1 / "subagents/a.jsonl", b"b" * 2000, age_days=10)
     set_dir_age(p1 / u1, age_days=10)
 
-    # Eligible old sdk-cli transcript where entrypoint appears on line 10 (within first 50 lines).
+    # Eligible old sdk-cli transcript where entrypoint appears on line 10.
     prelude = b'{"type":"queue-operation"}\n' * 9 + SDK_CLI_LINE
     t2_old = touch(p2 / f"{u2}.jsonl", prelude, age_days=8)
     t3_old = touch(p3 / f"{u3}.jsonl", SDK_CLI_LINE, age_days=9)
@@ -336,8 +336,27 @@ def test_claude_prunes_only_sdk_cli_uuid_transcripts_and_exact_sibling_dirs(tmp_
     t_cli_sib = touch(p1 / u_cli_ep / "keep.txt", b"k" * 100, age_days=20)
     set_dir_age(p1 / u_cli_ep, age_days=20)
 
-    # Entrypoint only appears on line 51 (past the 50-line scan cap) -> KEEP.
-    t_late = touch(p1 / f"{u_late_ep}.jsonl", b'{"type":"note"}\n' * 50 + SDK_CLI_LINE, age_days=20)
+    # Entrypoint only appears on line 51 (full-file scan) with no other entrypoint -> PRUNE.
+    late_bytes = b'{"type":"note"}\n' * 50 + SDK_CLI_LINE
+    t_late = touch(p1 / f"{u_late_ep}.jsonl", late_bytes, age_days=20)
+
+    # Starts with sdk-cli then later records an interactive resume with entrypoint "cli" -> KEEP both.
+    u_resumed = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    t_resumed = touch(
+        p1 / f"{u_resumed}.jsonl",
+        SDK_CLI_LINE + b'{"type":"note"}\n' * 60 + CLI_LINE,
+        age_days=20,
+    )
+    t_resumed_sib = touch(p1 / u_resumed / "keep.txt", b"r" * 100, age_days=20)
+    set_dir_age(p1 / u_resumed, age_days=20)
+
+    # Starts with sdk-cli then carries a non-sdk-cli entrypoint (e.g. null) -> KEEP.
+    u_other_ep = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    t_other_ep = touch(
+        p1 / f"{u_other_ep}.jsonl",
+        SDK_CLI_LINE + b'{"type":"user","entrypoint":null}\n',
+        age_days=20,
+    )
 
     # No entrypoint field at all -> KEEP.
     t_no_ep = touch(p1 / f"{u_no_ep}.jsonl", b'{"type":"summary"}\n', age_days=20)
@@ -358,20 +377,22 @@ def test_claude_prunes_only_sdk_cli_uuid_transcripts_and_exact_sibling_dirs(tmp_
     set_dir_age(interactive1 / u_int, age_days=100)
     int2 = touch(interactive2 / f"{u_int}.jsonl", SDK_CLI_LINE, age_days=100)
 
+    assert not hasattr(mod, "CLAUDE_ENTRYPOINT_SCAN_LINES")
     res = mod.step_claude(claude_home, NOW, in_use, dry_run=False)
     assert not res.failed
     assert not t1.exists() and not (p1 / u1).exists() and not t1_sib.exists()
     assert not t2_old.exists() and not t3_old.exists() and not t4_old.exists()
+    assert not t_late.exists()
 
     for kept in (
         t_active_sib, t_active_sib_file, t_young, t_young_sib,
-        t_cli, t_cli_sib, t_late, t_no_ep,
+        t_cli, t_cli_sib, t_resumed, t_resumed_sib, t_other_ep, t_no_ep,
         mem_jsonl, non_uuid, dot_jsonl, dotdot_jsonl, idx, mem_dir, extra_dir,
         int1, int1_sib, int2,
     ):
         assert kept.exists(), f"should have been kept: {kept}"
     assert p3.exists() and projects.exists()
-    expected_bytes = len(SDK_CLI_LINE) * 3 + len(prelude) + 2000
+    expected_bytes = len(SDK_CLI_LINE) * 3 + len(prelude) + len(late_bytes) + 2000
     assert res.freed_bytes == expected_bytes
 
 
@@ -724,3 +745,118 @@ def test_systemd_units_council_skill_and_chezmoi_allowlist(tmp_path):
         ).stdout.splitlines()
     )
     assert expected.isdisjoint(ws_managed)
+
+
+def test_run_all_refreshes_proc_snapshot_per_step_and_rechecks_before_dir_removal(tmp_path, monkeypatch):
+    mod = load_module()
+    home = tmp_path / "home"
+    proc = tmp_path / "proc"
+    bin_dir = tmp_path / "bin"
+    proc.mkdir()
+
+    # 1. Process starts during step 1 (agent-run-gc) using an old council tree as cwd.
+    council_r1 = home / ".local/state/council/2026-11-01-live/tree-r1"
+    touch(council_r1 / "scene.py", b"s" * 512, age_days=10)
+    set_dir_age(council_r1, age_days=10)
+
+    # 2. A second council tree and a Claude sibling dir become live AFTER step start,
+    #    during tree_stats_fd, right before shutil.rmtree.
+    council_r2 = home / ".local/state/council/2026-11-01-live/tree-r2"
+    touch(council_r2 / "scene2.py", b"t" * 512, age_days=10)
+    set_dir_age(council_r2, age_days=10)
+
+    u_raced = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    claude_proj = home / ".claude/projects/-tmp-race"
+    cl_jsonl = touch(claude_proj / f"{u_raced}.jsonl", SDK_CLI_LINE, age_days=20)
+    cl_sib_file = touch(claude_proj / u_raced / "work.log", b"w" * 256, age_days=20)
+    set_dir_age(claude_proj / u_raced, age_days=20)
+
+    # 3. Also seed an unrelated non-UTF-8 fd symlink in /proc to confirm scan never aborts on it.
+    (proc / "199/fd").mkdir(parents=True)
+    os.symlink(os.fsdecode(b"/tmp/non-utf8-\xff\xfe-entry"), proc / "199/fd/5")
+
+    make_stub(
+        bin_dir,
+        "agent-run",
+        f"""
+import os
+from pathlib import Path
+p = Path({str(proc)!r}) / "9001"
+p.mkdir(parents=True, exist_ok=True)
+os.symlink({str(council_r1)!r}, p / "cwd")
+print("gc --scratch-only: 0 runs, 0 B freed")
+""",
+    )
+
+    real_tree_stats_fd = mod.tree_stats_fd
+
+    def activate_during_walk(parent_fd, name, root_dev):
+        res = real_tree_stats_fd(parent_fd, name, root_dev)
+        if name == "tree-r2" and not (proc / "9002").exists():
+            (proc / "9002").mkdir(parents=True)
+            os.symlink(str(council_r2), proc / "9002/cwd")
+        elif name == u_raced and not (proc / "9003").exists():
+            (proc / "9003/fd").mkdir(parents=True)
+            os.symlink(str(cl_sib_file), proc / "9003/fd/3")
+        return res
+
+    monkeypatch.setattr(mod, "tree_stats_fd", activate_during_walk)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+    results = {r.name: r for r in mod.run_all(dry_run=False, home=home, now=NOW, proc_root=proc)}
+    assert not any(r.failed for r in results.values())
+    assert council_r1.exists() and council_r2.exists()
+    assert results["council"].skipped_open == 2 and results["council"].removed == 0
+    assert cl_jsonl.exists() and cl_sib_file.exists()
+    assert results["claude"].skipped_open == 1 and results["claude"].removed == 0
+
+
+def test_agent_run_invoked_with_sys_executable_bypassing_path_shims(tmp_path):
+    shim_dir = tmp_path / "shims"
+    bin_dir = tmp_path / "bin"
+    proc_dir = tmp_path / "proc"
+    shim_dir.mkdir()
+    proc_dir.mkdir()
+    shim_marker = tmp_path / "shim-ran"
+    calls = tmp_path / "agent-run-calls.jsonl"
+
+    # A hostile python3 shim earlier in PATH must never be executed when launching agent-run.
+    bad_python = shim_dir / "python3"
+    bad_python.write_text(
+        f"#!/bin/sh\necho shim-invoked > {str(shim_marker)!r}\nexit 99\n",
+        encoding="utf-8",
+    )
+    bad_python.chmod(0o755)
+
+    make_stub(
+        bin_dir,
+        "agent-run",
+        f"""
+import json, sys
+with open({str(calls)!r}, "a") as f:
+    f.write(json.dumps({{"exe": sys.executable, "argv": sys.argv[1:]}}) + "\\n")
+print("gc --scratch-only (dry-run): 0 runs, 0 B would be freed")
+""",
+    )
+
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        "HOME": str(home),
+        "PATH": f"{shim_dir}{os.pathsep}{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "TMPDIR": os.environ.get("TMPDIR", str(tmp_path)),
+        "NOUS_DISK_HYGIENE_PROC": str(proc_dir),
+    }
+    res = subprocess.run([sys.executable, str(SCRIPT), "--dry-run"], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert not shim_marker.exists(), "PATH python3 shim was invoked instead of sys.executable"
+    recorded = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert recorded == [{
+        "exe": sys.executable,
+        "argv": ["gc", "--scratch-only", "--older-than", "1", "--dry-run"],
+    }]
+    assert list(home.rglob("*")) == []

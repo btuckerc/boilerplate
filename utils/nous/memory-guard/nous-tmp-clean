@@ -42,7 +42,7 @@ PYTEST_RUN_RE = re.compile(r"^pytest-\d+$")
 
 def meminfo(path=MEMINFO_PATH):
     info = {}
-    with open(path) as f:
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
         for line in f:
             key, value = line.split(":", 1)
             info[key] = int(value.split()[0])
@@ -85,7 +85,7 @@ def referenced_paths(proc_dir=PROC_DIR, tmp_root=TMP):
 
     def note_tokens(blob):
         for chunk in blob.split(b"\0"):
-            text = chunk.decode(errors="ignore").replace("=", " ").replace(":", " ")
+            text = os.fsdecode(chunk).replace("=", " ").replace(":", " ")
             for token in text.split():
                 note(token.strip("\"'"))
 
@@ -108,7 +108,11 @@ def referenced_paths(proc_dir=PROC_DIR, tmp_root=TMP):
         except OSError:
             pass
         try:
-            with open(os.path.join(base, "maps")) as f:
+            with open(
+                os.path.join(base, "maps"),
+                encoding=sys.getfilesystemencoding(),
+                errors="surrogateescape",
+            ) as f:
                 for line in f:
                     parts = line.split(maxsplit=5)
                     if len(parts) == 6:
@@ -240,16 +244,42 @@ def iter_candidates(tmp_root, owner_uid, tmp_dev):
         yield path, (name,)
 
 
-def tree_state(path, tmp_dev):
-    """Return (newest mtime/ctime, bytes, has_socket_or_foreign_mount).
+def _is_unsafe_pytest_dir(parent_name, cur_name, dirs, files):
+    if cur_name == "pytest-current" or "pytest-current" in dirs or "pytest-current" in files:
+        return True
+    if (
+        parent_name.startswith("pytest-of-")
+        and PYTEST_RUN_RE.match(cur_name)
+        and (".lock" in files or ".lock" in dirs)
+    ):
+        return True
+    return False
 
+
+def tree_state(path, tmp_dev):
+    """Return (newest mtime/ctime, bytes, unsafe).
+
+    unsafe is True when the tree crosses a mount boundary, fails to walk an
+    entry, contains a socket/FIFO, contains any entry named pytest-current, or
+    contains any pytest-of-*/pytest-N directory with a .lock entry.
     atime is ignored: recursive greps and this walk can refresh it, so it does
     not indicate use. Live use is caught by process references.
     """
     newest = 0.0
     size = 0
     unsafe = False
-    for root, dirs, files in os.walk(path):
+
+    def on_walk_error(exc):
+        nonlocal unsafe
+        if not isinstance(exc, FileNotFoundError):
+            unsafe = True
+
+    for root, dirs, files in os.walk(path, onerror=on_walk_error):
+        norm_root = os.path.normpath(root)
+        cur_name = os.path.basename(norm_root)
+        parent_name = os.path.basename(os.path.dirname(norm_root))
+        if _is_unsafe_pytest_dir(parent_name, cur_name, dirs, files):
+            unsafe = True
         try:
             st = os.lstat(root)
         except OSError:
@@ -262,6 +292,77 @@ def tree_state(path, tmp_dev):
                 st = os.lstat(os.path.join(root, name))
             except OSError:
                 continue
+            if stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
+                unsafe = True
+            newest = max(newest, st.st_mtime, st.st_ctime)
+            size += st.st_blocks * 512
+    return newest, size, unsafe
+
+
+def tree_state_fd(cand_fd, tmp_dev, *, parent_name="", root_name=""):
+    """Recompute (newest mtime/ctime, bytes, unsafe) fd-relatively on an opened directory fd."""
+    newest = 0.0
+    size = 0
+    unsafe = False
+
+    def on_walk_error(exc):
+        nonlocal unsafe
+        if not isinstance(exc, FileNotFoundError):
+            unsafe = True
+
+    for dirpath, dirs, files, dirfd in os.fwalk(
+        ".", dir_fd=cand_fd, topdown=True, follow_symlinks=False, onerror=on_walk_error
+    ):
+        if dirpath in ("", "."):
+            p_name, c_name = parent_name, root_name
+        else:
+            parts = [p for p in dirpath.split("/") if p and p != "."]
+            if len(parts) == 1:
+                p_name, c_name = root_name, parts[0]
+            else:
+                p_name, c_name = parts[-2], parts[-1]
+        if _is_unsafe_pytest_dir(p_name, c_name, dirs, files):
+            unsafe = True
+        try:
+            dst = os.fstat(dirfd)
+        except OSError:
+            unsafe = True
+            dirs[:] = []
+            continue
+        if dst.st_dev != tmp_dev:
+            return newest, size, True
+        newest = max(newest, dst.st_mtime, dst.st_ctime)
+
+        kept_dirs = []
+        for dname in dirs:
+            try:
+                st = os.stat(dname, dir_fd=dirfd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unsafe = True
+                continue
+            if st.st_dev != tmp_dev:
+                return newest, size, True
+            if stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
+                unsafe = True
+            newest = max(newest, st.st_mtime, st.st_ctime)
+            if stat.S_ISDIR(st.st_mode):
+                kept_dirs.append(dname)
+            else:
+                size += st.st_blocks * 512
+        dirs[:] = kept_dirs
+
+        for fname in files:
+            try:
+                st = os.stat(fname, dir_fd=dirfd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unsafe = True
+                continue
+            if st.st_dev != tmp_dev:
+                return newest, size, True
             if stat.S_ISSOCK(st.st_mode) or stat.S_ISFIFO(st.st_mode):
                 unsafe = True
             newest = max(newest, st.st_mtime, st.st_ctime)
@@ -295,21 +396,17 @@ def open_parent_dir(tmp_fd, parent_parts, owner_uid, tmp_dev):
         raise
 
 
-def dir_has_entry(parent_fd, dirname, entry_name):
-    """Return True if entry_name exists directly inside dirname relative to parent_fd."""
-    dfd = os.open(dirname, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+def pytest_current_matches_id(parent_fd, expected_id):
+    """Return True if pytest-current in parent_fd resolves to expected_id."""
     try:
-        try:
-            os.stat(entry_name, dir_fd=dfd, follow_symlinks=False)
-            return True
-        except FileNotFoundError:
-            return False
-    finally:
-        os.close(dfd)
+        target_st = os.stat("pytest-current", dir_fd=parent_fd, follow_symlinks=True)
+    except OSError:
+        return False
+    return (target_st.st_dev, target_st.st_ino) == expected_id
 
 
-def remove_candidate(tmp_fd, rel_parts, owner_uid, tmp_dev):
-    """Remove one candidate fd-relative from tmp_fd without following swapped parents."""
+def remove_candidate(tmp_fd, rel_parts, owner_uid, tmp_dev, expected_id, now, idle_seconds):
+    """Remove one candidate fd-relative from tmp_fd after re-verifying identity and tree safety."""
     parent_parts, name = rel_parts[:-1], rel_parts[-1]
     parent_fd, should_close = open_parent_dir(tmp_fd, parent_parts, owner_uid, tmp_dev)
     if parent_fd is None:
@@ -318,14 +415,35 @@ def remove_candidate(tmp_fd, rel_parts, owner_uid, tmp_dev):
         st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         if st.st_uid != owner_uid or st.st_dev != tmp_dev:
             return False
+        if (st.st_dev, st.st_ino) != expected_id:
+            return False
         if len(rel_parts) == 3 and not stat.S_ISDIR(st.st_mode):
             return False
         if len(rel_parts) == 2 and rel_parts[0].startswith("pytest-of-"):
-            if not stat.S_ISDIR(st.st_mode) or dir_has_entry(parent_fd, name, ".lock"):
+            if not stat.S_ISDIR(st.st_mode) or pytest_current_matches_id(parent_fd, expected_id):
                 return False
         if stat.S_ISDIR(st.st_mode):
+            cand_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+                cst = os.fstat(cand_fd)
+                if cst.st_uid != owner_uid or (cst.st_dev, cst.st_ino) != expected_id:
+                    return False
+                parent_name = parent_parts[-1] if parent_parts else ""
+                newest, _, unsafe = tree_state_fd(
+                    cand_fd, tmp_dev, parent_name=parent_name, root_name=name
+                )
+                if unsafe or now - newest < idle_seconds:
+                    return False
+            finally:
+                os.close(cand_fd)
+            st2 = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if st2.st_uid != owner_uid or (st2.st_dev, st2.st_ino) != expected_id:
+                return False
             shutil.rmtree(name, dir_fd=parent_fd)
         elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            newest = max(st.st_mtime, st.st_ctime)
+            if now - newest < idle_seconds:
+                return False
             os.unlink(name, dir_fd=parent_fd)
         else:
             return False
@@ -333,6 +451,10 @@ def remove_candidate(tmp_fd, rel_parts, owner_uid, tmp_dev):
     finally:
         if should_close:
             os.close(parent_fd)
+
+
+def _display_path(path):
+    return os.fsencode(path).decode("utf-8", errors="replace")
 
 
 def clean(
@@ -364,6 +486,8 @@ def clean(
         for path, rel_parts in iter_candidates(tmp_root, owner_uid, tmp_dev):
             if is_referenced(rel_parts, in_use):
                 continue
+            if rel_parts[-1] == "pytest-current":
+                continue
             try:
                 st = os.lstat(path)
             except OSError:
@@ -379,26 +503,28 @@ def clean(
                 continue
             if unsafe or now - newest < idle_seconds:
                 continue
-            eligible.append((path, rel_parts, size, newest))
+            eligible.append((path, rel_parts, size, newest, (st.st_dev, st.st_ino)))
 
         fresh_in_use = referenced_paths(proc_dir=proc_dir, tmp_root=tmp_root) if eligible else set()
         removed = 0
         freed = 0
 
-        for path, rel_parts, size, newest in eligible:
+        for path, rel_parts, size, newest, expected_id in eligible:
             if is_referenced(rel_parts, fresh_in_use):
                 continue
             if not dry_run:
                 try:
-                    if not remove_candidate(tmp_fd, rel_parts, owner_uid, tmp_dev):
+                    if not remove_candidate(
+                        tmp_fd, rel_parts, owner_uid, tmp_dev, expected_id, now, idle_seconds
+                    ):
                         continue
                 except OSError as exc:
-                    print(f"skip {path}: {exc}", file=err)
+                    print(f"skip {_display_path(path)}: {exc}", file=err)
                     continue
             removed += 1
             freed += size
             print(
-                f"{'would remove' if dry_run else 'removed'} {path} "
+                f"{'would remove' if dry_run else 'removed'} {_display_path(path)} "
                 f"({size / 2**20:.1f} MiB, idle {(now - newest) / 3600:.1f} h)",
                 file=out,
             )

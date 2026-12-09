@@ -68,8 +68,7 @@ description: Change the shared OMP baseline - upgrades, omp-baseline, provider/m
   model, so that serving check stays even with no reserve listed.
   `--agent-file`/`--model` runs are model-admission controls
   (`release: false`; see `model-eval`), never release verdicts.
-  Results stay under `~/.local/state/omp-audit/runs/` (pre-2026-12-09 runs on
-  nous were archived under `/srv/workspaces/archive/2026-12-09/.local/state/omp-audit/`).
+  Results stay under `~/.local/state/omp-audit/runs/`.
   Codex quota per xhigh
   decision is unmeasured.
 - Cloud inference is Codex-only; `cycleOrder` is default → task.

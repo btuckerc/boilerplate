@@ -28,7 +28,6 @@ OMP_MAX_AGE_DAYS = 30
 CODEX_MAX_AGE_DAYS = 14
 CODEX_KEEP_NEWEST = 20
 CLAUDE_MAX_AGE_DAYS = 7
-CLAUDE_ENTRYPOINT_SCAN_LINES = 50
 COUNCIL_TREE_MAX_AGE_DAYS = 3
 WEEKLY_DAYS = 7
 SUBPROCESS_TIMEOUT_SEC = 600
@@ -57,11 +56,59 @@ class StepResult:
     items: list[str] = field(default_factory=list)
 
 
+def paths_in_use_in_proc(paths: tuple[Path | str, ...], proc_root: Path | str = "/proc") -> bool:
+    """Fresh, snapshot-free /proc scan restricted to whether any path (or descendant) is open/cwd."""
+    targets: set[str] = set()
+    for path in paths:
+        raw = os.path.normpath(str(path))
+        targets.add(raw)
+        parent, name = os.path.split(raw)
+        if parent:
+            targets.add(os.path.join(os.path.realpath(parent), name))
+    if not targets:
+        return False
+    prefixes = tuple(t.rstrip("/") + "/" for t in targets)
+
+    def matches(target: str) -> bool:
+        if not target.startswith("/") or target.endswith(" (deleted)"):
+            return False
+        norm = os.path.normpath(target)
+        return norm in targets or any(norm.startswith(p) for p in prefixes)
+
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return False
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid_dir = entry.path
+        try:
+            if matches(os.readlink(os.path.join(pid_dir, "cwd"))):
+                return True
+        except OSError:
+            pass
+        fd_dir = os.path.join(pid_dir, "fd")
+        try:
+            with os.scandir(fd_dir) as fds:
+                for fd_entry in fds:
+                    try:
+                        if matches(os.readlink(fd_entry.path)):
+                            return True
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+    return False
+
+
 class InUseIndex:
     """Paths currently open or used as cwd by any live process."""
 
-    def __init__(self, ancestors: set[str]) -> None:
+    def __init__(self, ancestors: set[str], proc_root: Path | str | None = None) -> None:
         self._ancestors = ancestors
+        self._proc_root = proc_root
 
     @classmethod
     def scan(cls, proc_root: Path | str = "/proc") -> InUseIndex:
@@ -82,7 +129,7 @@ class InUseIndex:
         try:
             entries = list(os.scandir(root))
         except OSError:
-            return cls(ancestors)
+            return cls(ancestors, proc_root=proc_root)
 
         for entry in entries:
             if not entry.name.isdigit():
@@ -102,7 +149,7 @@ class InUseIndex:
                             continue
             except OSError:
                 pass
-        return cls(ancestors)
+        return cls(ancestors, proc_root=proc_root)
 
     def is_in_use(self, path: Path | str) -> bool:
         raw = os.path.normpath(str(path))
@@ -114,6 +161,13 @@ class InUseIndex:
             if canon in self._ancestors:
                 return True
         return False
+
+    def any_in_use_live(self, *paths: Path | str) -> bool:
+        if any(self.is_in_use(p) for p in paths):
+            return True
+        if self._proc_root is None:
+            return False
+        return paths_in_use_in_proc(paths, self._proc_root)
 
 
 @contextlib.contextmanager
@@ -211,7 +265,8 @@ def record_item(res: StepResult, label: str, size: int, dry_run: bool) -> None:
     res.freed_bytes += size
     if len(res.items) < MAX_ITEM_LOGS:
         verb = "would remove" if dry_run else "removed"
-        res.items.append(f"{verb} {label} ({fmt_bytes(size)})")
+        safe_label = os.fsencode(label).decode("utf-8", errors="replace")
+        res.items.append(f"{verb} {safe_label} ({fmt_bytes(size)})")
 
 
 def is_headless_claude_project(name: str) -> bool:
@@ -224,7 +279,7 @@ def is_headless_claude_project(name: str) -> bool:
 
 
 def is_claude_sdk_cli_transcript(parent_fd: int, name: str) -> bool:
-    """Return True iff the first record carrying 'entrypoint' (within 50 lines) has 'sdk-cli'."""
+    """Return True iff at least one record carries 'entrypoint' and every such record says 'sdk-cli'."""
     open_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(name, open_flags, dir_fd=parent_fd)
@@ -234,11 +289,10 @@ def is_claude_sdk_cli_transcript(parent_fd: int, name: str) -> bool:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return False
+        seen_sdk_cli = False
         with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
             fd = -1
-            for line_no, raw_line in enumerate(handle):
-                if line_no >= CLAUDE_ENTRYPOINT_SCAN_LINES:
-                    break
+            for raw_line in handle:
                 text = raw_line.strip()
                 if not text:
                     continue
@@ -247,8 +301,10 @@ def is_claude_sdk_cli_transcript(parent_fd: int, name: str) -> bool:
                 except ValueError:
                     continue
                 if isinstance(obj, dict) and "entrypoint" in obj:
-                    return obj["entrypoint"] == "sdk-cli"
-        return False
+                    if obj["entrypoint"] != "sdk-cli":
+                        return False
+                    seen_sdk_cli = True
+        return seen_sdk_cli
     except OSError:
         return False
     finally:
@@ -309,7 +365,7 @@ def step_agent_run_gc(dry_run: bool) -> StepResult:
     if not binary:
         res.note = "skipped (agent-run not installed)"
         return res
-    cmd = [binary, "gc", "--scratch-only", "--older-than", "1"]
+    cmd = [sys.executable, binary, "gc", "--scratch-only", "--older-than", "1"]
     if dry_run:
         cmd.append("--dry-run")
     try:
@@ -581,6 +637,9 @@ def step_claude(claude_home: Path, now: float, in_use: InUseIndex, dry_run: bool
                         has_sibling = True
 
                     if has_sibling:
+                        if in_use.any_in_use_live(fpath, proj_dir / stem):
+                            res.skipped_open += 1
+                            continue
                         if not dry_run:
                             try:
                                 shutil.rmtree(stem, dir_fd=proj_fd)
@@ -655,6 +714,9 @@ def step_council(council_dir: Path, now: float, in_use: InUseIndex, dry_run: boo
                         continue
                     newest, size, cross_dev = tree_stats_fd(run_fd, child_name, root_dev)
                     if cross_dev or newest >= cutoff:
+                        continue
+                    if in_use.any_in_use_live(tree_dir):
+                        res.skipped_open += 1
                         continue
                     if not dry_run:
                         try:
@@ -754,14 +816,12 @@ def run_all(
     council_dir = state_home / "council"
     stamp_dir = state_home / "nous-disk-hygiene"
 
-    in_use = InUseIndex.scan(proc_root)
-
     steps = [
         ("agent-run-gc", lambda: step_agent_run_gc(dry_run)),
-        ("omp", lambda: step_omp(home, now, in_use, dry_run)),
-        ("codex", lambda: step_codex(codex_home, now, in_use, dry_run)),
-        ("claude", lambda: step_claude(claude_home, now, in_use, dry_run)),
-        ("council", lambda: step_council(council_dir, now, in_use, dry_run)),
+        ("omp", lambda: step_omp(home, now, InUseIndex.scan(proc_root), dry_run)),
+        ("codex", lambda: step_codex(codex_home, now, InUseIndex.scan(proc_root), dry_run)),
+        ("claude", lambda: step_claude(claude_home, now, InUseIndex.scan(proc_root), dry_run)),
+        ("council", lambda: step_council(council_dir, now, InUseIndex.scan(proc_root), dry_run)),
         ("uv-cache", lambda: step_uv_cache(home, cache_home, stamp_dir, now, dry_run)),
     ]
 

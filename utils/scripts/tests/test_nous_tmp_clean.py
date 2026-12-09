@@ -701,3 +701,202 @@ def test_cli_dry_run_invocation():
     import subprocess
     res = subprocess.run([str(SCRIPT_PATH), "--dry-run"], capture_output=True, text=True, check=True)
     assert "(dry run)" in res.stdout
+
+
+def test_removal_binds_dev_ino_and_rechecks_tree_state(tmp_path, monkeypatch):
+    mod = load_module()
+    monkeypatch.setattr(os, "statvfs", make_fake_statvfs(0.40))
+
+    fake_tmp = tmp_path / "tmp"
+    fake_proc = tmp_path / "proc"
+    fake_tmp.mkdir()
+    fake_proc.mkdir()
+    mem = write_meminfo(tmp_path / "meminfo")
+    uid = os.getuid()
+
+    # 1. Replaced directory (different inode, same owner/dev) containing a socket/FIFO -> skipped.
+    swapped = fake_tmp / "swapped"
+    swapped.mkdir()
+    (swapped / "old").write_bytes(b"a" * 4096)
+
+    # 2. Same directory inode, but a FIFO/socket is created inside before removal -> skipped.
+    mutated_sock = fake_tmp / "mutated-sock"
+    mutated_sock.mkdir()
+    (mutated_sock / "old").write_bytes(b"b" * 4096)
+
+    # 3. Same directory inode, but a fresh file is written inside before removal -> skipped.
+    mutated_fresh = fake_tmp / "mutated-fresh"
+    mutated_fresh.mkdir()
+    (mutated_fresh / "old").write_bytes(b"c" * 4096)
+
+    # 4. Control directory remains untouched and idle -> removed.
+    control = fake_tmp / "control"
+    control.mkdir()
+    (control / "old").write_bytes(b"d" * 4096)
+
+    now = os.lstat(control).st_ctime + 24 * 3600
+    real_refs = mod.referenced_paths
+    calls = []
+    parked = tmp_path / "parked-swapped"
+
+    def race_before_removal(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            # Replace swapped with a brand-new same-owner, same-dev dir holding a FIFO.
+            swapped.rename(parked)
+            swapped.mkdir()
+            os.mkfifo(swapped / "live.sock")
+            touch_tree(swapped, now - 48 * 3600)
+
+            # Mutate mutated_sock in place (same dev/ino) to add a FIFO with old timestamps.
+            os.mkfifo(mutated_sock / "live.fifo")
+            os.utime(mutated_sock / "live.fifo", (now - 48 * 3600, now - 48 * 3600), follow_symlinks=False)
+            os.utime(mutated_sock, (now - 48 * 3600, now - 48 * 3600))
+
+            # Mutate mutated_fresh in place (same dev/ino) with a fresh mtime.
+            fresh_file = mutated_fresh / "fresh.txt"
+            fresh_file.write_text("active")
+            os.utime(fresh_file, (now - 60, now - 60))
+        return real_refs(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "referenced_paths", race_before_removal)
+
+    removed, _ = mod.clean(
+        dry_run=False,
+        tmp_root=str(fake_tmp),
+        disk_check_path=str(fake_tmp),
+        proc_dir=str(fake_proc),
+        meminfo_path=str(mem),
+        owner_uid=uid,
+        now=now,
+        out=io.StringIO(),
+    )
+    assert len(calls) == 2
+    assert removed == 1
+    assert not control.exists()
+    assert (swapped / "live.sock").exists()
+    assert (mutated_sock / "live.fifo").exists()
+    assert (mutated_fresh / "fresh.txt").exists()
+
+
+def test_nested_pytest_current_and_locked_pytest_run_are_unsafe(tmp_path, monkeypatch):
+    mod = load_module()
+    monkeypatch.setattr(os, "statvfs", make_fake_statvfs(0.40))
+
+    fake_tmp = tmp_path / "tmp"
+    fake_proc = tmp_path / "proc"
+    fake_tmp.mkdir()
+    fake_proc.mkdir()
+    mem = write_meminfo(tmp_path / "meminfo")
+    uid = os.getuid()
+
+    # Nested workspace containing pytest-of-tux/pytest-current -> pytest-42: entire tree is unsafe.
+    ws_cur = fake_tmp / "test-workspace"
+    pt_cur = ws_cur / "pytest-of-tux"
+    (pt_cur / "pytest-42").mkdir(parents=True)
+    (pt_cur / "pytest-42" / "data").write_bytes(b"a" * 4096)
+    os.symlink("pytest-42", pt_cur / "pytest-current")
+
+    # Nested workspace containing pytest-of-tux/pytest-9/.lock (no pytest-current): unsafe.
+    ws_lock = fake_tmp / "test-workspace-locked"
+    pt_lock = ws_lock / "pytest-of-tux" / "pytest-9"
+    pt_lock.mkdir(parents=True)
+    (pt_lock / ".lock").write_text("12345")
+    (pt_lock / "data").write_bytes(b"b" * 4096)
+
+    # Nested workspace containing pytest-of-tux/pytest-7 with NO pytest-current and NO .lock: safe to remove.
+    ws_clean = fake_tmp / "test-workspace-clean"
+    pt_clean = ws_clean / "pytest-of-tux" / "pytest-7"
+    pt_clean.mkdir(parents=True)
+    (pt_clean / "data").write_bytes(b"c" * 4096)
+
+    # Nested workspace where .lock appears between scan and removal -> recheck catches it.
+    ws_raced = fake_tmp / "test-workspace-raced"
+    pt_raced = ws_raced / "pytest-of-tux" / "pytest-8"
+    pt_raced.mkdir(parents=True)
+    (pt_raced / "data").write_bytes(b"d" * 4096)
+
+    now = os.lstat(ws_raced).st_ctime + 24 * 3600
+    real_refs = mod.referenced_paths
+    calls = []
+
+    def plant_lock_before_removal(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            lock_file = pt_raced / ".lock"
+            lock_file.write_text("54321")
+            os.utime(lock_file, (now - 48 * 3600, now - 48 * 3600))
+            os.utime(pt_raced, (now - 48 * 3600, now - 48 * 3600))
+        return real_refs(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "referenced_paths", plant_lock_before_removal)
+
+    removed, _ = mod.clean(
+        dry_run=False,
+        tmp_root=str(fake_tmp),
+        disk_check_path=str(fake_tmp),
+        proc_dir=str(fake_proc),
+        meminfo_path=str(mem),
+        owner_uid=uid,
+        now=now,
+        out=io.StringIO(),
+    )
+    assert removed == 1
+    assert not ws_clean.exists()
+    assert (pt_cur / "pytest-42" / "data").exists()
+    assert (pt_cur / "pytest-current").is_symlink()
+    assert (pt_lock / ".lock").exists()
+    assert (pt_raced / ".lock").exists()
+
+
+def test_non_utf8_maps_path_does_not_abort_sweep(tmp_path, monkeypatch):
+    mod = load_module()
+    monkeypatch.setattr(os, "statvfs", make_fake_statvfs(0.40))
+
+    fake_tmp = tmp_path / "tmp"
+    fake_proc = tmp_path / "proc"
+    fake_tmp.mkdir()
+    fake_proc.mkdir()
+    mem = write_meminfo(tmp_path / "meminfo")
+    uid = os.getuid()
+
+    idle_dir = fake_tmp / "idle-clean"
+    idle_dir.mkdir()
+    (idle_dir / "f").write_bytes(b"a" * 4096)
+
+    raw_name_bytes = b"mapped-\xff\xfe-dir"
+    mapped_dir = os.path.join(str(fake_tmp), os.fsdecode(raw_name_bytes))
+    os.mkdir(mapped_dir)
+    mapped_file = os.path.join(mapped_dir, "buf.bin")
+    with open(mapped_file, "wb") as f:
+        f.write(b"m" * 4096)
+
+    unmapped_raw = os.path.join(str(fake_tmp), os.fsdecode(b"orphan-\xff-file"))
+    with open(unmapped_raw, "wb") as f:
+        f.write(b"u" * 4096)
+
+    pdir = fake_proc / "5001"
+    pdir.mkdir()
+    (pdir / "maps").write_bytes(
+        b"7f000000-7f001000 r--p 00000000 08:01 1234 /var/tmp/unrelated-\xfe\xff.so\n"
+        + b"7f001000-7f002000 rw-p 00000000 08:01 5678 "
+        + os.fsencode(mapped_file)
+        + b"\n"
+    )
+
+    now = os.lstat(idle_dir).st_ctime + 24 * 3600
+    out = io.StringIO()
+    removed, _ = mod.clean(
+        dry_run=False,
+        tmp_root=str(fake_tmp),
+        disk_check_path=str(fake_tmp),
+        proc_dir=str(fake_proc),
+        meminfo_path=str(mem),
+        owner_uid=uid,
+        now=now,
+        out=out,
+    )
+    assert removed == 2
+    assert not idle_dir.exists()
+    assert not os.path.lexists(unmapped_raw)
+    assert os.path.exists(mapped_file)

@@ -199,12 +199,15 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     or `/` ≥ 85% full). Descends into `/tmp/claude-1000/-<project>/<uuid>`
     (leaves runtime dirs like `bundled-skills/` and `bash-edit-diff/` untouched)
     and `/tmp/pytest-of-*/pytest-N` (never `pytest-current`, its target, or runs
-    containing `.lock`); re-scans `/proc` immediately before removal, removes
+    containing `.lock`, and skips any subtree containing `pytest-current` or a
+    locked `pytest-of-*/pytest-N`); re-scans `/proc`, re-verifies `(st_dev, st_ino)`
+    and tree safety immediately before removal, removes
     fd-relative via `O_NOFOLLOW`, and skips live process refs, sockets/FIFOs,
     foreign mounts, and `.`/`tmux-`/`ssh-`/`systemd-private-`/`snap-private-tmp`.
     Fallback: `systemd-tmpfiles-clean.timer` (10 d).
   - `agent-run`: removes `child/tmp`, audit `tree/`, and leftover `candidate.tar`
-    on run finish (all lanes; skipped if child process group stop is unconfirmed).
+    on run finish before writing the finished receipt (all lanes; skipped if child
+    process group stop is unconfirmed).
     `agent-run gc --scratch-only [--older-than DAYS] [--dry-run]` removes
     `child/tmp`, audit `tree/` and `candidate.tar`, and local temp artifacts on
     finished/unlocked (and dead abandoned) runs, taking `accept.lock` and
@@ -220,8 +223,8 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
        (`agent-quota` reads them), then rmdir date dirs emptied by the run
     4. `~/.claude/projects`: `<uuid>.jsonl` >7 d in headless project dirs only
        (`-home-tux--local-state-*`, `-tmp-*`, `*agent-runs*`, `*worktrees-agent*`)
-       whose first record carrying `"entrypoint"` (first 50 lines) has
-       `entrypoint == "sdk-cli"`, plus only the matching `<uuid>` sibling dir when
+       where every record carrying `"entrypoint"` has `entrypoint == "sdk-cli"`
+       (at least one required; full-file scan), plus only the matching `<uuid>` sibling dir when
        idle (never other files/dirs like `memory/` or `memory.jsonl`)
     5. `~/.local/state/council/*/tree-r*`: export dirs >3 d (put renders/media
        in `/srv/workspaces/media`, not council state)

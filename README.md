@@ -81,17 +81,17 @@ hidden directory directly under it other than `~/.local/state/{council,model-eva
 workers exclude implicit `/tmp` and `$TMPDIR` writes; their only writable
 roots are the worktree and `RUN/child/tmp`, also their `TMPDIR`, `TMP` and
 `TEMP`; other lanes retain their temporary-directory environment, with local
-workers using private `/tmp`. Runs remove `RUN/child/tmp` (and audit `tree/`)
-automatically on finish. `gc --scratch-only [--older-than DAYS] [--dry-run]`
-prunes only scratch (`child/tmp`, audit `tree/`, local temp tars, and
-`events.jsonl` >14 d old) without removing worktrees or receipts (used daily by
+workers using private `/tmp`. Runs remove `RUN/child/tmp` (and audit `tree/` and leftover `candidate.tar`)
+automatically on finish before writing the finished receipt. `gc --scratch-only [--older-than DAYS] [--dry-run]`
+prunes only scratch (`child/tmp`, audit `tree/` and `candidate.tar`, and local temp artifacts)
+without removing worktrees, receipts, or `events.jsonl` (`events.jsonl` is never pruned automatically; used daily by
 `nous-disk-hygiene.timer` on nous). Plain `gc` (a manual director action) removes
 the worker worktree and temporary files, keeping sessions and receipts.
 GC persists worktree-removal progress before temporary cleanup. If cleanup
 fails, `gc_tmp_error` records the error; rerun `agent-run gc ID` to retry
 without repeating worktree removal. Temporary cleanup walks relative to
 directory descriptors without recursion or following symlinks.
-BSD user flags are cleared without following symlinks; the absolute-path
+BSD user flags are cleared on directories without following symlinks (non-directories are never chmodded or chflagged); the absolute-path
 fallback checks the entry's inode/device identity before changing flags.
 The `lchflags` fallback assumes no worker process survives during GC (one
 could race the identity check), and ACL entries are not cleared automatically.

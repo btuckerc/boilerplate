@@ -14,6 +14,6 @@ printf '%s' "$prompt" | nano-banana -o out.png -
 - Flags: `-o OUT`, `-i IMAGE` (repeatable, max 14; png/jpg/webp/gif), `--aspect RATIO`, `--size 1K|2K|4K` (default `1K`), `--model MODEL` (default `gemini-nano-banana-3`), `--force` to overwrite.
 - Stdout prints each written absolute path (the extension follows the returned format, usually JPEG, whatever `-o` says); stderr prints model text, `modelVersion`, and token usage.
 - View the PNG it prints before using it. Prefer `1K` drafts before `2K` or `4K`.
-- Cost (Gemini API list price): ~$0.034/1K, ~$0.05/2K, ~$0.11/4K, billed to the `angl-imagegen` GCP project's prepaid credits (funded by Google AI Ultra monthly developer credits).
+- Cost (Gemini API list price): ~$0.034/1K, ~$0.05/2K, ~$0.11/4K, billed to AI Studio project "angl imagegen" (`gen-lang-client-0148815246`), drawing on the shared billing account's prepay and Google AI Ultra monthly developer credits.
 - Key: `GEMINI_API_KEY` env, else `~/.local/share/decent-angl/secrets/imagegen.env` (`op-secret write-env gemini-imagegen password GEMINI_API_KEY ~/.local/share/decent-angl/secrets/imagegen.env`).
-- HTTP `402` means credits are empty: claim the Google AI Ultra monthly API credits in AI Studio (`https://aistudio.google.com`) for `angl-imagegen`.
+- HTTP `402` means the prepay balance is empty: claim the Google AI Ultra monthly API credits or top up prepay in AI Studio (`https://aistudio.google.com`) on the billing account of "angl imagegen".

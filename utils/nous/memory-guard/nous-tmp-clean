@@ -1,74 +1,111 @@
 #!/usr/bin/python3
-"""Remove idle, unreferenced agent scratch from RAM-backed /tmp.
+"""Remove idle, unreferenced agent scratch from /tmp.
 
-/tmp is tmpfs on nous, so every leftover scratch tree holds RAM until
-systemd-tmpfiles' 10-day sweep. This removes top-level entries owned by
-OWNER_UID whose whole tree has not been modified for IDLE_HOURS
-(LOW_MEM_IDLE_HOURS while MemAvailable is below LOW_MEM_FRACTION of MemTotal)
-and that no running process references via cwd, root, exe, open fds,
-mappings, argv or environ. Trees containing sockets and session/runtime names
-are never touched.
+/tmp is ext4 on / on nous (tmp.mount is masked), so leftover scratch consumes
+root filesystem space until systemd-tmpfiles' 10-day sweep. This removes
+entries owned by OWNER_UID whose whole tree has not been modified for
+IDLE_HOURS (LOW_MEM_IDLE_HOURS while MemAvailable is below LOW_MEM_FRACTION
+of MemTotal or / is at or above HIGH_DISK_FRACTION full) and that no running
+process references via cwd, root, exe, open fds, mappings, argv or environ.
+
+Per-user container directories (claude-<uid>/<project>/<session> and
+pytest-of-<user>/pytest-N, never pytest-current or its target) are descended
+into so one live session or test run does not pin the entire container. Trees
+containing sockets/FIFOs or foreign mounts and session/runtime names are never
+touched.
 
 Usage: nous-tmp-clean [--dry-run]
 """
 
 import os
+import re
 import shutil
 import stat
 import sys
 import time
 
 TMP = "/tmp"
+DISK_CHECK_PATH = "/"
+PROC_DIR = "/proc"
+MEMINFO_PATH = "/proc/meminfo"
 OWNER_UID = 1000
 IDLE_HOURS = 12
 LOW_MEM_IDLE_HOURS = 2
 LOW_MEM_FRACTION = 0.25
+HIGH_DISK_FRACTION = 0.85
 SKIP_PREFIXES = (".", "tmux-", "ssh-", "systemd-private-", "snap-private-tmp")
+PYTEST_RUN_RE = re.compile(r"^pytest-\d+$")
 
 
-def meminfo():
+def meminfo(path=MEMINFO_PATH):
     info = {}
-    with open("/proc/meminfo") as f:
+    with open(path) as f:
         for line in f:
             key, value = line.split(":", 1)
             info[key] = int(value.split()[0])
     return info
 
 
-def referenced_entries():
-    """Top-level /tmp names referenced by any live process."""
-    names = set()
+def disk_used_fraction(path=DISK_CHECK_PATH):
+    """Return filesystem utilization matching df's used / (used + avail)."""
+    st = os.statvfs(path)
+    used = st.f_blocks - st.f_bfree
+    total = used + st.f_bavail
+    if total <= 0:
+        return 0.0
+    return used / total
+
+
+def referenced_paths(proc_dir=PROC_DIR, tmp_root=TMP):
+    """Normalized relative path tuples under tmp_root referenced by live processes."""
+    refs = set()
+    prefixes = {
+        os.path.normpath(tmp_root).rstrip("/") + "/",
+        os.path.realpath(tmp_root).rstrip("/") + "/",
+    }
 
     def note(path):
-        if path.startswith("/tmp/"):
-            name = path[5:].split("/", 1)[0]
-            if name:
-                names.add(name)
+        if not path:
+            return
+        if path.endswith(" (deleted)"):
+            path = path[:-10]
+        if not path.startswith("/"):
+            return
+        norm = os.path.normpath(path)
+        for prefix in prefixes:
+            if norm.startswith(prefix):
+                rel = norm[len(prefix):]
+                parts = tuple(p for p in rel.split("/") if p)
+                if parts:
+                    refs.add(parts)
+                return
 
     def note_tokens(blob):
         for chunk in blob.split(b"\0"):
-            for token in chunk.decode(errors="ignore").replace("=", " ").replace(":", " ").split():
-                note(token)
+            text = chunk.decode(errors="ignore").replace("=", " ").replace(":", " ")
+            for token in text.split():
+                note(token.strip("\"'"))
 
-    for pid in os.listdir("/proc"):
+    for pid in os.listdir(proc_dir):
         if not pid.isdigit():
             continue
-        base = f"/proc/{pid}"
+        base = os.path.join(proc_dir, pid)
         for link in ("cwd", "root", "exe"):
             try:
-                note(os.readlink(f"{base}/{link}"))
+                note(os.readlink(os.path.join(base, link)))
             except OSError:
                 pass
         try:
-            for fd in os.listdir(f"{base}/fd"):
+            fd_dir = os.path.join(base, "fd")
+            for fd in os.listdir(fd_dir):
                 try:
-                    note(os.readlink(f"{base}/fd/{fd}"))
+                    note(os.readlink(os.path.join(fd_dir, fd)))
                 except OSError:
                     pass
         except OSError:
             pass
         try:
-            with open(f"{base}/maps") as f:
+            with open(os.path.join(base, "maps")) as f:
                 for line in f:
                     parts = line.split(maxsplit=5)
                     if len(parts) == 6:
@@ -77,18 +114,111 @@ def referenced_entries():
             pass
         for blob_name in ("cmdline", "environ"):
             try:
-                with open(f"{base}/{blob_name}", "rb") as f:
+                with open(os.path.join(base, blob_name), "rb") as f:
                     note_tokens(f.read())
             except OSError:
                 pass
-    return names
+    return refs
+
+
+def is_referenced(cand_parts, refs):
+    """Return True if any live reference pins cand_parts."""
+    depth = len(cand_parts)
+    for ref in refs:
+        if len(ref) >= depth and ref[:depth] == cand_parts:
+            return True
+        if depth == 3 and len(ref) == 2 and ref == cand_parts[:2]:
+            return True
+    return False
+
+
+def pytest_current_targets(container_path):
+    """Return normalized paths targeted by pytest-current symlink."""
+    protected = set()
+    link = os.path.join(container_path, "pytest-current")
+    try:
+        raw = os.readlink(link)
+    except OSError:
+        return protected
+    protected.add(os.path.normpath(os.path.join(container_path, raw)))
+    try:
+        protected.add(os.path.realpath(link))
+    except OSError:
+        pass
+    return protected
+
+
+def iter_candidates(tmp_root, owner_uid, tmp_dev):
+    """Yield (path, rel_parts) candidates to evaluate independently."""
+    claude_dir = f"claude-{owner_uid}"
+    for name in sorted(os.listdir(tmp_root)):
+        if name.startswith(SKIP_PREFIXES):
+            continue
+        path = os.path.join(tmp_root, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if st.st_uid != owner_uid or st.st_dev != tmp_dev:
+            continue
+
+        if name == claude_dir and stat.S_ISDIR(st.st_mode):
+            try:
+                projects = sorted(os.listdir(path))
+            except OSError:
+                continue
+            for proj in projects:
+                if proj.startswith("."):
+                    continue
+                proj_path = os.path.join(path, proj)
+                try:
+                    proj_st = os.lstat(proj_path)
+                except OSError:
+                    continue
+                if (
+                    not stat.S_ISDIR(proj_st.st_mode)
+                    or proj_st.st_uid != owner_uid
+                    or proj_st.st_dev != tmp_dev
+                ):
+                    continue
+                try:
+                    sessions = sorted(os.listdir(proj_path))
+                except OSError:
+                    continue
+                for sess in sessions:
+                    if sess.startswith("."):
+                        continue
+                    yield os.path.join(proj_path, sess), (name, proj, sess)
+            continue
+
+        if name.startswith("pytest-of-") and stat.S_ISDIR(st.st_mode):
+            protected = pytest_current_targets(path)
+            try:
+                runs = sorted(os.listdir(path))
+            except OSError:
+                continue
+            for run in runs:
+                if not PYTEST_RUN_RE.match(run):
+                    continue
+                run_path = os.path.join(path, run)
+                if os.path.normpath(run_path) in protected:
+                    continue
+                try:
+                    if os.path.realpath(run_path) in protected:
+                        continue
+                except OSError:
+                    pass
+                yield run_path, (name, run)
+            continue
+
+        yield path, (name,)
 
 
 def tree_state(path, tmp_dev):
     """Return (newest mtime/ctime, bytes, has_socket_or_foreign_mount).
 
-    atime is ignored: recursive greps and this walk refresh it on strictatime
-    tmpfs, so it does not indicate use. Live use is caught by process references.
+    atime is ignored: recursive greps and this walk can refresh it, so it does
+    not indicate use. Live use is caught by process references.
     """
     newest = 0.0
     size = 0
@@ -113,26 +243,39 @@ def tree_state(path, tmp_dev):
     return newest, size, unsafe
 
 
-def main():
-    dry_run = "--dry-run" in sys.argv[1:]
-    mem = meminfo()
+def clean(
+    *,
+    dry_run=False,
+    tmp_root=TMP,
+    disk_check_path=DISK_CHECK_PATH,
+    proc_dir=PROC_DIR,
+    meminfo_path=MEMINFO_PATH,
+    owner_uid=OWNER_UID,
+    now=None,
+    out=None,
+    err=None,
+):
+    out = sys.stdout if out is None else out
+    err = sys.stderr if err is None else err
+    mem = meminfo(meminfo_path)
     low_mem = mem["MemAvailable"] < LOW_MEM_FRACTION * mem["MemTotal"]
-    idle_seconds = (LOW_MEM_IDLE_HOURS if low_mem else IDLE_HOURS) * 3600
-    now = time.time()
-    tmp_dev = os.lstat(TMP).st_dev
-    in_use = referenced_entries()
+    disk_used = disk_used_fraction(disk_check_path)
+    high_disk = disk_used >= HIGH_DISK_FRACTION
+    idle_seconds = (LOW_MEM_IDLE_HOURS if (low_mem or high_disk) else IDLE_HOURS) * 3600
+    now = time.time() if now is None else now
+    tmp_dev = os.lstat(tmp_root).st_dev
+    in_use = referenced_paths(proc_dir=proc_dir, tmp_root=tmp_root)
     removed = 0
     freed = 0
 
-    for name in os.listdir(TMP):
-        if name.startswith(SKIP_PREFIXES) or name in in_use:
+    for path, rel_parts in iter_candidates(tmp_root, owner_uid, tmp_dev):
+        if is_referenced(rel_parts, in_use):
             continue
-        path = os.path.join(TMP, name)
         try:
             st = os.lstat(path)
         except OSError:
             continue
-        if st.st_uid != OWNER_UID or st.st_dev != tmp_dev:
+        if st.st_uid != owner_uid or st.st_dev != tmp_dev:
             continue
         if stat.S_ISDIR(st.st_mode):
             newest, size, unsafe = tree_state(path, tmp_dev)
@@ -150,15 +293,43 @@ def main():
                 else:
                     os.unlink(path)
             except OSError as exc:
-                print(f"skip {path}: {exc}", file=sys.stderr)
+                print(f"skip {path}: {exc}", file=err)
                 continue
         removed += 1
         freed += size
-        print(f"{'would remove' if dry_run else 'removed'} {path} ({size / 2**20:.1f} MiB, idle {(now - newest) / 3600:.1f} h)")
+        print(
+            f"{'would remove' if dry_run else 'removed'} {path} "
+            f"({size / 2**20:.1f} MiB, idle {(now - newest) / 3600:.1f} h)",
+            file=out,
+        )
 
-    mode = "low-memory" if low_mem else "normal"
-    print(f"{mode} threshold {idle_seconds // 3600} h: {removed} entries, {freed / 2**30:.2f} GiB{' (dry run)' if dry_run else ''}")
+    reasons = []
+    if low_mem:
+        reasons.append("low-memory")
+    if high_disk:
+        reasons.append(f"high-disk({disk_used * 100:.0f}%)")
+    mode = "+".join(reasons) if reasons else "normal"
+    print(
+        f"{mode} threshold {idle_seconds // 3600} h: {removed} entries, "
+        f"{freed / 2**30:.2f} GiB{' (dry run)' if dry_run else ''}",
+        file=out,
+    )
+    return removed, freed
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if "-h" in args or "--help" in args:
+        print(__doc__.strip())
+        return 0
+    unknown = [a for a in args if a != "--dry-run"]
+    if unknown:
+        print(f"nous-tmp-clean: unknown option: {unknown[0]}", file=sys.stderr)
+        return 2
+    dry_run = "--dry-run" in args
+    clean(dry_run=dry_run)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

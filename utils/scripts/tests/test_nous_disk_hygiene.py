@@ -601,3 +601,73 @@ print("gc --scratch-only (dry-run): 0 runs, 0 B would be freed")
         "argv": ["gc", "--scratch-only", "--older-than", "1", "--dry-run"],
     }]
     assert list(home.rglob("*")) == []
+
+
+def test_council_proc_scan_protects_exe_and_maps(tmp_path, monkeypatch):
+    mod = load_module()
+    home = tmp_path / "home"
+    proc = tmp_path / "proc"
+    council = home / ".local/state/council"
+    run_dir = council / "2026-11-01-render"
+
+    tree_exe = run_dir / "tree-r1"
+    renderer = touch(tree_exe / "bin/renderer", b"e" * 512, age_days=10)
+    set_dir_age(tree_exe, age_days=10)
+
+    tree_maps = run_dir / "tree-r2"
+    lib_file = touch(tree_maps / "lib/my lib.so", b"m" * 512, age_days=10)
+    set_dir_age(tree_maps, age_days=10)
+
+    tree_late_exe = run_dir / "tree-r3"
+    late_bin = touch(tree_late_exe / "bin/late-runner", b"l" * 512, age_days=10)
+    set_dir_age(tree_late_exe, age_days=10)
+
+    tree_free = run_dir / "tree-r4"
+    touch(tree_free / "unused.txt", b"u" * 512, age_days=10)
+    set_dir_age(tree_free, age_days=10)
+
+    # Process 201 runs renderer from tree-r1 with cwd/fds outside the export: only /proc/201/exe points in.
+    (proc / "201").mkdir(parents=True)
+    (proc / "201/cwd").symlink_to(tmp_path)
+    (proc / "201/exe").symlink_to(renderer)
+
+    # Process 202 maps a library from tree-r2 (path with spaces); deleted mapping in tree-r4 must NOT pin tree-r4.
+    (proc / "202").mkdir(parents=True)
+    (proc / "202/cwd").symlink_to(tmp_path)
+    (proc / "202/maps").write_text(
+        f"7f000000-7f001000 r-xp 00000000 fd:01 12345   {lib_file}\n"
+        f"7f002000-7f003000 r--p 00000000 fd:01 12346   {tree_free / 'unused.txt'} (deleted)\n"
+        "7f004000-7f005000 rw-p 00000000 00:00 0       [heap]\n",
+        encoding="utf-8",
+    )
+
+    # Verify both InUseIndex.scan and fresh paths_in_use_in_proc detect exe and maps.
+    in_use = mod.InUseIndex.scan(proc)
+    assert in_use.is_in_use(tree_exe) is True
+    assert in_use.is_in_use(tree_maps) is True
+    assert in_use.is_in_use(tree_late_exe) is False
+    assert in_use.is_in_use(tree_free) is False
+    assert mod.paths_in_use_in_proc((tree_exe,), proc) is True
+    assert mod.paths_in_use_in_proc((tree_maps,), proc) is True
+    assert mod.paths_in_use_in_proc((tree_free,), proc) is False
+
+    # Process 203 launches from tree-r3 AFTER scan(), during tree_stats_fd, right before shutil.rmtree.
+    real_tree_stats_fd = mod.tree_stats_fd
+
+    def activate_late_exe(parent_fd, name, root_dev):
+        res = real_tree_stats_fd(parent_fd, name, root_dev)
+        if name == "tree-r3" and not (proc / "203").exists():
+            (proc / "203").mkdir(parents=True)
+            (proc / "203/exe").symlink_to(late_bin)
+        return res
+
+    monkeypatch.setattr(mod, "tree_stats_fd", activate_late_exe)
+
+    res = mod.step_council(council, NOW, in_use, dry_run=False)
+    assert not res.failed
+    assert res.skipped_open == 3
+    assert res.removed == 1
+    assert tree_exe.exists()
+    assert tree_maps.exists()
+    assert tree_late_exe.exists()
+    assert not tree_free.exists()

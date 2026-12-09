@@ -204,19 +204,23 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     on run finish before writing the finished receipt (all lanes; skipped if child
     process group stop is unconfirmed or any recorded child pid/pgid is alive).
     `agent-run gc --scratch-only [--older-than DAYS] [--dry-run]` removes
-    `child/tmp`, audit `tree/` and `candidate.tar`, and local temp artifacts on
-    finished/unlocked (and dead abandoned) runs, taking `accept.lock` and
-    `runner.lock` non-blocking, and skipping/refusing runs whose unconfirmed-stop
-    child pid/pgid is still alive or whose run dir/worktree has live `/proc`
-    cwd/root/fd references (plain `gc` applies the same checks). `accept` takes
-    `runner.lock` non-blocking before staging anything (refusing with "run still
-    finishing; retry" if held). `events.jsonl` is kept (never pruned;
-    `council-yield` reads cost from it).
+    `child/tmp`, audit `tree/` and `candidate.tar`, local temp artifacts, and
+    (for verified finished runs ended >7 d ago) that run's own child harness
+    artifacts (Codex rollout, Claude `<uuid>.jsonl` + `<uuid>/`, Antigravity
+    `conversations/<uuid>.db*` + `brain/<uuid>`), recording
+    `transcripts_pruned_at` in `meta.json` and skipping pre-upgrade runs lacking
+    the verified field. Every `gc` mode checks liveness (any run's recorded child
+    pid/pgid) and `/proc` references (`cwd`/`root`/`exe`/`fd`/`maps`; unavailable
+    `/proc` reports unknown and skips/refuses) before settling or rewriting any
+    receipt. `accept` checks `runner.lock` and all `gc` preconditions up front
+    before staging (unless `--keep`). `events.jsonl` is kept (`council-yield`
+    reads cost from it).
   - `nous-disk-hygiene.timer` (chezmoi user timer on `agent-host`, daily `03:30`
     + up to 30 min jitter, `Persistent=true`, `Nice=19`, `IOSchedulingClass=idle`;
-    `~/.local/bin/nous-disk-hygiene`, skips open/cwd paths via `/proc`, removes
-    fd-relative via `O_NOFOLLOW`):
-    1. `agent-run gc --scratch-only --older-than 1`
+    `~/.local/bin/nous-disk-hygiene`, skips open/cwd/exe/mapped paths via `/proc`,
+    removes fd-relative via `O_NOFOLLOW`):
+    1. `agent-run gc --scratch-only --older-than 1` (scratch >1 d; verified
+       run-owned child transcripts >7 d)
     2. `~/.local/state/council/*/tree-r*`: export dirs >3 d (put renders/media
        in `/srv/workspaces/media`, not council state)
     3. Caches: `uv cache prune` weekly (never `--force`, stamp in
@@ -226,13 +230,15 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
   - apt (`/etc/apt/apt.conf.d/90-nous-disk-guard.conf`):
     `APT::Periodic::AutocleanInterval "7"`, `MaxAge "14"`, `MaxSize "300"`
     (rsyslog logrotate stays distro-owned).
-- **Never auto-removed**: harness transcripts (`~/.omp`, `~/.codex/sessions`,
-  `~/.claude/projects`, `~/.gemini/antigravity-cli`) are not pruned
-  automatically (`cleanupPeriodDays` 3650 stays); `agent-run` receipts
-  (`meta.json`, `result.json`, `result.patch`, `brief.md`, `packet.md`,
+- **Never auto-removed (and remaining manual items)**: interactive harness
+  sessions (`~/.omp`, `~/.codex/sessions`, `~/.claude/projects`,
+  `~/.gemini/antigravity-cli`, `cleanupPeriodDays` 3650 stays) and top-level
+  harness files (tokens, settings, non-conversation DBs, history); pre-upgrade
+  `agent-run` transcript backlog without `transcript_verified`; `agent-run`
+  receipts (`meta.json`, `result.json`, `result.patch`, `brief.md`, `packet.md`,
   `prompt.md`, `schema.json`, `events.jsonl`); agent worktrees (`agent-run gc ID`
-  / `agent-run gc --older-than DAYS` stays a manual director action);
-  credentials, auth tokens, configs, DBs.
+  / `agent-run gc --older-than DAYS` stays a manual director action); credentials
+  and archives.
 - **One-time actions done 2026-12-09**:
   - Hugging Face hub cache relocated to `/srv/models/hf-cache/hub`, symlinked
     from `~/.cache/huggingface/hub` (HF tools follow the symlink;

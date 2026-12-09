@@ -83,10 +83,8 @@ roots are the worktree and `RUN/child/tmp`, also their `TMPDIR`, `TMP` and
 `TEMP`; other lanes retain their temporary-directory environment, with local
 workers using private `/tmp`. Runs remove `RUN/child/tmp` (and audit `tree/` and leftover `candidate.tar`)
 automatically on finish before writing the finished receipt (skipped if child stop is unconfirmed or any recorded child pid/pgid is alive). `gc --scratch-only [--older-than DAYS] [--dry-run]`
-prunes only scratch (`child/tmp`, audit `tree/` and `candidate.tar`, and local temp artifacts)
-without removing worktrees, receipts, or `events.jsonl` (`events.jsonl` is never pruned automatically; used daily by
-`nous-disk-hygiene.timer` on nous, while harness transcripts under `~/.omp`, `~/.codex/sessions`, `~/.claude/projects`, and `~/.gemini/antigravity-cli` are not pruned automatically). Plain `gc` (a manual director action) removes
-the worker worktree and temporary files, keeping sessions and receipts. Every `gc` mode refuses (`gc ID`) or skips (sweeps) runs with an unconfirmed stop whose recorded child pid/pgid is still alive or runs with live `/proc` cwd/root/fd references inside the run directory or worktree. `accept` takes `runner.lock` non-blocking before staging anything, refusing with `run still finishing; retry` if held.
+prunes scratch (`child/tmp`, audit `tree/` and `candidate.tar`, local temp artifacts) and, for verified finished runs ended >7 days ago, that run's own child harness artifacts (Codex rollout, Claude `<uuid>.jsonl` + `<uuid>/`, Antigravity `conversations/<uuid>.db*` + `brain/<uuid>`, recording `transcripts_pruned_at`); it never removes interactive harness sessions, `~/.omp`, pre-upgrade runs lacking `transcript_verified`, top-level harness files, worktrees, receipts, or `events.jsonl` (used daily by `nous-disk-hygiene.timer` on nous). Plain `gc` (a manual director action) removes
+the worker worktree and temporary files, keeping sessions and receipts. Every `gc` mode checks recorded child pid/pgid liveness (for any run) and `/proc` references (`cwd`/`root`/`exe`/`fd`/`maps`; unavailable `/proc` reports unknown and skips/refuses) before settling or rewriting any receipt. `accept` checks `runner.lock` and all `gc` preconditions up front before staging (unless `--keep`).
 GC persists worktree-removal progress before temporary cleanup. If cleanup
 fails, `gc_tmp_error` records the error; rerun `agent-run gc ID` to retry
 without repeating worktree removal. Temporary cleanup walks relative to

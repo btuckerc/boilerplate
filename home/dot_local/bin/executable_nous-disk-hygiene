@@ -2,8 +2,8 @@
 """Daily root-filesystem hygiene for nous (agent scratch, council trees, uv cache).
 
 Runs independent cleanup steps with --dry-run support, skip-if-open protection
-(via /proc/*/fd and /proc/*/cwd), fd-relative O_NOFOLLOW removal, and
-bytes-freed logging.
+(via /proc/*/fd, /proc/*/cwd, /proc/*/exe, /proc/*/root, and /proc/*/maps),
+fd-relative O_NOFOLLOW removal, and bytes-freed logging.
 
 Usage: nous-disk-hygiene [--dry-run]
 """
@@ -50,7 +50,7 @@ class StepResult:
 
 
 def paths_in_use_in_proc(paths: tuple[Path | str, ...], proc_root: Path | str = "/proc") -> bool:
-    """Fresh, snapshot-free /proc scan restricted to whether any path (or descendant) is open/cwd."""
+    """Fresh, snapshot-free /proc scan restricted to whether any path (or descendant) is open/cwd/exe/mapped."""
     targets: set[str] = set()
     for path in paths:
         raw = os.path.normpath(str(path))
@@ -77,11 +77,12 @@ def paths_in_use_in_proc(paths: tuple[Path | str, ...], proc_root: Path | str = 
         if not entry.name.isdigit():
             continue
         pid_dir = entry.path
-        try:
-            if matches(os.readlink(os.path.join(pid_dir, "cwd"))):
-                return True
-        except OSError:
-            pass
+        for link_name in ("cwd", "exe", "root"):
+            try:
+                if matches(os.readlink(os.path.join(pid_dir, link_name))):
+                    return True
+            except OSError:
+                pass
         fd_dir = os.path.join(pid_dir, "fd")
         try:
             with os.scandir(fd_dir) as fds:
@@ -93,11 +94,20 @@ def paths_in_use_in_proc(paths: tuple[Path | str, ...], proc_root: Path | str = 
                         continue
         except OSError:
             pass
+        maps_path = os.path.join(pid_dir, "maps")
+        try:
+            with open(maps_path, "r", encoding="utf-8", errors="surrogateescape") as maps_file:
+                for line in maps_file:
+                    parts = line.rstrip("\r\n").split(None, 5)
+                    if len(parts) == 6 and matches(parts[5]):
+                        return True
+        except OSError:
+            pass
     return False
 
 
 class InUseIndex:
-    """Paths currently open or used as cwd by any live process."""
+    """Paths currently open, executed, mapped, or used as cwd/root by any live process."""
 
     def __init__(self, ancestors: set[str], proc_root: Path | str | None = None) -> None:
         self._ancestors = ancestors
@@ -128,10 +138,11 @@ class InUseIndex:
             if not entry.name.isdigit():
                 continue
             pid_dir = entry.path
-            try:
-                record(os.readlink(os.path.join(pid_dir, "cwd")))
-            except OSError:
-                pass
+            for link_name in ("cwd", "exe", "root"):
+                try:
+                    record(os.readlink(os.path.join(pid_dir, link_name)))
+                except OSError:
+                    pass
             fd_dir = os.path.join(pid_dir, "fd")
             try:
                 with os.scandir(fd_dir) as fds:
@@ -140,6 +151,15 @@ class InUseIndex:
                             record(os.readlink(fd_entry.path))
                         except OSError:
                             continue
+            except OSError:
+                pass
+            maps_path = os.path.join(pid_dir, "maps")
+            try:
+                with open(maps_path, "r", encoding="utf-8", errors="surrogateescape") as maps_file:
+                    for line in maps_file:
+                        parts = line.rstrip("\r\n").split(None, 5)
+                        if len(parts) == 6:
+                            record(parts[5])
             except OSError:
                 pass
         return cls(ancestors, proc_root=proc_root)

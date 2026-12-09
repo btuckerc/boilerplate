@@ -14602,3 +14602,538 @@ def test_accept_refuses_when_runner_lock_held_and_changes_nothing(repo, environm
     final_meta = json.loads((run_dir / "meta.json").read_text())
     assert final_meta["accept"]["outcome"] == "accepted"
     assert final_meta.get("gc_at")
+
+
+def test_verify_sets_transcript_verified_only_on_verified_runs(repo, environment):
+    env, brief = environment
+    runs_root = Path(env["AGENT_RUN_HOME"])
+
+    def meta_by_name(suffix):
+        matches = list(runs_root.glob(f"*-{suffix}/meta.json"))
+        assert len(matches) == 1
+        return json.loads(matches[0].read_text())
+
+    # Verified Codex worker -> transcript_verified is True.
+    env["FAKE_MODE"] = "ok"
+    p_codex = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "tv-codex-ok")
+    assert p_codex.returncode == 0, p_codex.stdout + p_codex.stderr
+    m_codex = meta_by_name("tv-codex-ok")
+    assert m_codex["state"] == "ok" and m_codex["child"]["transcript_verified"] is True
+
+    # Failed Codex worker (turn-failed) -> transcript_verified is False.
+    env["FAKE_MODE"] = "turn-failed"
+    p_codex_fail = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "tv-codex-fail")
+    assert p_codex_fail.returncode == 1
+    m_codex_fail = meta_by_name("tv-codex-fail")
+    assert m_codex_fail["child"]["transcript_verified"] is False
+
+    # Unverified Codex worker (wrong-turn) -> transcript_verified is False.
+    env["FAKE_MODE"] = "wrong-turn"
+    p_codex_unv = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "tv-codex-unv")
+    assert p_codex_unv.returncode == 1
+    m_codex_unv = meta_by_name("tv-codex-unv")
+    assert m_codex_unv["state"] == "unverified" and m_codex_unv["child"]["transcript_verified"] is False
+
+    # Verified Claude consult -> transcript_verified is True.
+    env["FAKE_MODE"] = "ok"
+    p_claude = invoke(environment, "ask", "--model", "opus", "--brief", brief, "--name", "tv-claude-ok")
+    assert p_claude.returncode == 0, p_claude.stdout + p_claude.stderr
+    m_claude = meta_by_name("tv-claude-ok")
+    assert m_claude["state"] == "ok" and m_claude["child"]["transcript_verified"] is True
+
+    # Verified Antigravity worker -> transcript_verified is True.
+    p_agy = invoke(environment, "neon", "--repo", repo, "--brief", brief, "--name", "tv-agy-ok")
+    assert p_agy.returncode == 0, p_agy.stdout + p_agy.stderr
+    m_agy = meta_by_name("tv-agy-ok")
+    assert m_agy["state"] == "ok" and m_agy["child"]["transcript_verified"] is True
+
+    # Failed Antigravity worker (agy-error) -> transcript_verified is False.
+    env["FAKE_MODE"] = "agy-error"
+    p_agy_fail = invoke(environment, "neon", "--repo", repo, "--brief", brief, "--name", "tv-agy-fail")
+    assert p_agy_fail.returncode == 1
+    m_agy_fail = meta_by_name("tv-agy-fail")
+    assert m_agy_fail["child"]["transcript_verified"] is False
+
+    # Unverified Antigravity worker (agy-wrong-model) -> transcript_verified is False.
+    env["FAKE_MODE"] = "agy-wrong-model"
+    p_agy_unv = invoke(environment, "neon", "--repo", repo, "--brief", brief, "--name", "tv-agy-unv")
+    assert p_agy_unv.returncode == 1
+    m_agy_unv = meta_by_name("tv-agy-unv")
+    assert m_agy_unv["state"] == "unverified" and m_agy_unv["child"]["transcript_verified"] is False
+
+
+def test_gc_scratch_only_prunes_verified_run_owned_transcripts_after_7d(environment):
+    env, _ = environment
+    runs_root = Path(env["AGENT_RUN_HOME"])
+    runs_root.mkdir(parents=True)
+    codex_home = Path(env["CODEX_HOME"])
+    claude_home = Path(env["CLAUDE_CONFIG_DIR"])
+    agy_dir = Path(env["AGENT_RUN_AGY_HOME"])
+
+    # --- Harness top-level and interactive files that must NEVER be touched ---
+    codex_auth = codex_home / "auth.json"
+    codex_auth.parent.mkdir(parents=True, exist_ok=True)
+    codex_auth.write_text('{"token":"keep"}\n')
+    codex_interactive = codex_home / "sessions/2026/11/01/rollout-2026-11-01T00-00-00-99999999-9999-4999-8999-999999999999.jsonl"
+    codex_interactive.parent.mkdir(parents=True, exist_ok=True)
+    codex_interactive.write_bytes(b"interactive-codex" * 200)
+
+    claude_settings = claude_home / "settings.json"
+    claude_settings.parent.mkdir(parents=True, exist_ok=True)
+    claude_settings.write_text('{"theme":"keep"}\n')
+    claude_proj = claude_home / "projects/-srv-repo"
+    claude_proj.mkdir(parents=True, exist_ok=True)
+    claude_idx = claude_proj / "sessions-index.json"
+    claude_idx.write_text("{}\n")
+    claude_int_id = "88888888-8888-4888-8888-888888888888"
+    claude_int_jsonl = claude_proj / f"{claude_int_id}.jsonl"
+    claude_int_jsonl.write_bytes(b"interactive-claude" * 200)
+    claude_int_dir = claude_proj / claude_int_id
+    claude_int_dir.mkdir()
+    (claude_int_dir / "note.txt").write_text("keep")
+
+    agy_dir.mkdir(parents=True, exist_ok=True)
+    agy_token = agy_dir / "antigravity-oauth-token"
+    agy_token.write_text("secret-token\n")
+    agy_settings = agy_dir / "settings.json"
+    agy_settings.write_text("{}\n")
+    agy_summaries = agy_dir / "conversation_summaries.db"
+    agy_summaries.write_bytes(b"summaries" * 100)
+    agy_history = agy_dir / "history.jsonl"
+    agy_history.write_text("{}\n")
+    agy_int_id = "77777777-7777-4777-8777-777777777777"
+    agy_int_db = agy_dir / "conversations" / f"{agy_int_id}.db"
+    agy_int_db.parent.mkdir(parents=True, exist_ok=True)
+    agy_int_db.write_bytes(b"interactive-db" * 200)
+    agy_int_brain = agy_dir / "brain" / agy_int_id
+    agy_int_brain.mkdir(parents=True, exist_ok=True)
+    (agy_int_brain / "plan.md").write_text("keep")
+
+    # --- 1. Verified >7d Codex run ---
+    cid_codex = "11111111-1111-4111-8111-111111111111"
+    codex_rollout = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T01-00-00-{cid_codex}.jsonl"
+    codex_rollout.write_bytes(b"c" * 16384)
+    r_codex, m_codex = _make_synthetic_run(runs_root, "20261101T010000-sol-old", lane="sol", state="ok", ended_days_ago=10)
+    m_codex["child"] = {"harness": "codex", "session_id": cid_codex,
+                        "transcript_path": str(codex_rollout.resolve()), "transcript_verified": True}
+    (r_codex / "meta.json").write_text(json.dumps(m_codex))
+
+    # --- 2. Verified >7d Claude run (jsonl + sibling <uuid> dir) ---
+    cid_claude = "22222222-2222-4222-8222-222222222222"
+    claude_jsonl = claude_proj / f"{cid_claude}.jsonl"
+    claude_jsonl.write_bytes(b"l" * 16384)
+    claude_sib = claude_proj / cid_claude
+    claude_sib.mkdir()
+    (claude_sib / "tool-results.txt").write_bytes(b"s" * 8192)
+    r_claude, m_claude = _make_synthetic_run(runs_root, "20261101T020000-ask-old", lane="ask", state="blockers", ended_days_ago=10)
+    m_claude["child"] = {"harness": "claude", "session_id": cid_claude,
+                         "transcript_path": str(claude_jsonl.resolve()), "transcript_verified": True}
+    (r_claude / "meta.json").write_text(json.dumps(m_claude))
+
+    # --- 3. Verified >7d Antigravity run (brain/<uuid> + conversations/<uuid>.db + -wal/-shm) ---
+    cid_agy = "33333333-3333-4333-8333-333333333333"
+    agy_brain = agy_dir / "brain" / cid_agy
+    agy_log = agy_brain / ".system_generated/logs/transcript.jsonl"
+    agy_log.parent.mkdir(parents=True, exist_ok=True)
+    agy_log.write_bytes(b"a" * 16384)
+    agy_db = agy_dir / "conversations" / f"{cid_agy}.db"
+    agy_wal = agy_dir / "conversations" / f"{cid_agy}.db-wal"
+    agy_shm = agy_dir / "conversations" / f"{cid_agy}.db-shm"
+    for p in (agy_db, agy_wal, agy_shm):
+        p.write_bytes(b"d" * 8192)
+    r_agy, m_agy = _make_synthetic_run(runs_root, "20261101T030000-neon-old", lane="neon", state="ok", ended_days_ago=10)
+    m_agy["child"] = {"harness": "agy", "session_id": cid_agy,
+                      "transcript_path": str(agy_log.resolve()), "transcript_verified": True}
+    (r_agy / "meta.json").write_text(json.dumps(m_agy))
+
+    # --- 4. Verified 5d (<7d) run: scratch pruned (>1d), transcript kept (<7d) ---
+    cid_young = "44444444-4444-4444-8444-444444444444"
+    codex_young = codex_home / "sessions/2026/12/04" / f"rollout-2026-12-04T00-00-00-{cid_young}.jsonl"
+    codex_young.parent.mkdir(parents=True, exist_ok=True)
+    codex_young.write_bytes(b"y" * 8192)
+    r_young, m_young = _make_synthetic_run(
+        runs_root, "20261204T000000-sol-young5d", lane="sol", state="ok", ended_days_ago=5, with_tmp=True,
+    )
+    m_young["child"] = {"harness": "codex", "session_id": cid_young,
+                        "transcript_path": str(codex_young.resolve()), "transcript_verified": True}
+    (r_young / "meta.json").write_text(json.dumps(m_young))
+
+    # --- 5. Pre-upgrade backlog run (>7d, state=ok, lacks transcript_verified field) -> skipped ---
+    cid_backlog = "55555555-5555-4555-8555-555555555555"
+    codex_backlog = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T05-00-00-{cid_backlog}.jsonl"
+    codex_backlog.write_bytes(b"b" * 8192)
+    r_backlog, m_backlog = _make_synthetic_run(runs_root, "20261101T050000-sol-backlog", lane="sol", state="ok", ended_days_ago=20)
+    m_backlog["child"] = {"harness": "codex", "session_id": cid_backlog,
+                          "transcript_path": str(codex_backlog.resolve())}
+    (r_backlog / "meta.json").write_text(json.dumps(m_backlog))
+    backlog_mtime = (r_backlog / "meta.json").stat().st_mtime_ns
+
+    # --- 6. Failed/unverified run (>7d) -> skipped even if transcript_path recorded ---
+    cid_failed = "66666666-6666-4666-8666-666666666666"
+    codex_failed = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T06-00-00-{cid_failed}.jsonl"
+    codex_failed.write_bytes(b"f" * 8192)
+    r_failed, m_failed = _make_synthetic_run(runs_root, "20261101T060000-sol-failed", lane="sol", state="unverified", ended_days_ago=20)
+    m_failed["child"] = {"harness": "codex", "session_id": cid_failed,
+                         "transcript_path": str(codex_failed.resolve()), "transcript_verified": False}
+    (r_failed / "meta.json").write_text(json.dumps(m_failed))
+
+    # Dry-run writes nothing (no deletions, no meta rewrites, no accept.lock) and reports bytes.
+    dry_mtimes = {r: (r / "meta.json").stat().st_mtime_ns for r in (r_codex, r_claude, r_agy, r_young, r_backlog, r_failed)}
+    dry = invoke(environment, "gc", "--scratch-only", "--older-than", "1", "--dry-run")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert f"codex:{codex_rollout.name}" in dry.stdout
+    assert f"claude:{cid_claude}.jsonl" in dry.stdout and f"claude:{cid_claude}" in dry.stdout
+    assert f"agy:brain/{cid_agy}" in dry.stdout and f"agy:conversations/{cid_agy}.db" in dry.stdout
+    assert "20261101T050000-sol-backlog" not in dry.stdout
+    assert "20261101T060000-sol-failed" not in dry.stdout
+    assert "would be freed" in dry.stdout
+    assert codex_rollout.is_file() and claude_jsonl.is_file() and claude_sib.is_dir()
+    assert agy_brain.is_dir() and agy_db.is_file() and agy_wal.is_file() and agy_shm.is_file()
+    for r, before in dry_mtimes.items():
+        assert (r / "meta.json").stat().st_mtime_ns == before
+        assert not (r / "accept.lock").exists()
+
+    # Real sweep deletes ONLY verified >7d run-owned transcripts and >1d scratch.
+    real = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+    assert real.returncode == 0, real.stdout + real.stderr
+    assert "gc --scratch-only: 4 runs," in real.stdout
+
+    assert not codex_rollout.exists()
+    assert not claude_jsonl.exists() and not claude_sib.exists()
+    assert not agy_brain.exists() and not agy_db.exists() and not agy_wal.exists() and not agy_shm.exists()
+    assert not (r_young / "child/tmp").exists() and codex_young.is_file()
+
+    # Pruned runs record transcripts_pruned_at; unpruned runs do not.
+    for r in (r_codex, r_claude, r_agy):
+        data = json.loads((r / "meta.json").read_text())
+        assert data.get("transcripts_pruned_at")
+        assert (r / "events.jsonl").is_file()
+    assert not json.loads((r_young / "meta.json").read_text()).get("transcripts_pruned_at")
+    assert not json.loads((r_backlog / "meta.json").read_text()).get("transcripts_pruned_at")
+    assert (r_backlog / "meta.json").stat().st_mtime_ns == backlog_mtime
+
+    # Interactive sessions, top-level harness files, backlog, and failed transcripts are untouched.
+    for kept in (
+        codex_auth, codex_interactive, codex_backlog, codex_failed,
+        claude_settings, claude_idx, claude_int_jsonl, claude_int_dir / "note.txt",
+        agy_token, agy_settings, agy_summaries, agy_history, agy_int_db, agy_int_brain / "plan.md",
+    ):
+        assert kept.exists(), f"should never be pruned: {kept}"
+
+    # Second sweep is strictly idempotent: zero output, zero meta rewrites.
+    after_mtimes = {r: (r / "meta.json").stat().st_mtime_ns for r in (r_codex, r_claude, r_agy, r_young, r_backlog, r_failed)}
+    again = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert again.stdout == "" and again.stderr == ""
+    for r, before in after_mtimes.items():
+        assert (r / "meta.json").stat().st_mtime_ns == before
+
+
+def test_gc_scratch_only_transcripts_refuses_symlinks_and_skips_proc_refs_and_missing_proc(
+    environment, tmp_path, monkeypatch,
+):
+    env, _ = environment
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    runs_root = Path(env["AGENT_RUN_HOME"])
+    runs_root.mkdir(parents=True)
+    codex_home = Path(env["CODEX_HOME"])
+    agy_dir = Path(env["AGENT_RUN_AGY_HOME"])
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_secret = outside / "secret.txt"
+    outside_secret.write_text("precious")
+
+    # 1. Symlinked Codex rollout file -> refused, outside target untouched, transcripts_pruned_at NOT set.
+    cid_sym = "12121212-1212-4212-8212-121212121212"
+    sym_rollout = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T00-00-00-{cid_sym}.jsonl"
+    sym_rollout.parent.mkdir(parents=True, exist_ok=True)
+    sym_rollout.symlink_to(outside_secret)
+    r_sym, m_sym = _make_synthetic_run(runs_root, "20261101T000000-sol-sym", state="ok", ended_days_ago=10)
+    m_sym["child"] = {"harness": "codex", "session_id": cid_sym,
+                      "transcript_path": str(sym_rollout.parent.resolve() / sym_rollout.name),
+                      "transcript_verified": True}
+    (r_sym / "meta.json").write_text(json.dumps(m_sym))
+
+    # 2. Symlinked Agy brain/<uuid> dir -> refused, outside target untouched.
+    cid_asym = "13131313-1313-4313-8313-131313131313"
+    (agy_dir / "brain").mkdir(parents=True, exist_ok=True)
+    (agy_dir / "brain" / cid_asym).symlink_to(outside, target_is_directory=True)
+    r_asym, m_asym = _make_synthetic_run(runs_root, "20261101T000001-neon-asym", lane="neon", state="ok", ended_days_ago=10)
+    m_asym["child"] = {
+        "harness": "agy", "session_id": cid_asym,
+        "transcript_path": str(agy_dir.resolve() / "brain" / cid_asym / ".system_generated/logs/transcript.jsonl"),
+        "transcript_verified": True,
+    }
+    (r_asym / "meta.json").write_text(json.dumps(m_asym))
+
+    # 3. Valid Codex rollout held open by a live process -> skipped, NOT deleted, transcripts_pruned_at NOT set.
+    cid_open = "14141414-1414-4414-8414-141414141414"
+    open_rollout = codex_home / "sessions/2026/11/01" / f"rollout-2026-11-01T00-00-00-{cid_open}.jsonl"
+    open_rollout.write_bytes(b"open-rollout" * 200)
+    r_open, m_open = _make_synthetic_run(runs_root, "20261101T000002-sol-open", state="ok", ended_days_ago=10)
+    m_open["child"] = {"harness": "codex", "session_id": cid_open,
+                       "transcript_path": str(open_rollout.resolve()), "transcript_verified": True}
+    (r_open / "meta.json").write_text(json.dumps(m_open))
+
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); time.sleep(60)", str(open_rollout)],
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if runner._proc_references_paths([open_rollout]) is True:
+                break
+            time.sleep(0.05)
+        assert runner._proc_references_paths([open_rollout]) is True
+
+        rc = runner.main(["gc", "--scratch-only", "--older-than", "1"])
+        assert rc == 1  # symlink errors reported
+        assert outside_secret.is_file() and outside_secret.read_text() == "precious"
+        assert sym_rollout.is_symlink()
+        assert (agy_dir / "brain" / cid_asym).is_symlink()
+        assert open_rollout.is_file()
+        for r in (r_sym, r_asym, r_open):
+            assert not json.loads((r / "meta.json").read_text()).get("transcripts_pruned_at")
+    finally:
+        holder.terminate()
+        holder.wait(timeout=10)
+
+    # 4. With /proc unavailable, open_rollout is still skipped cleanly and transcripts_pruned_at stays unset.
+    monkeypatch.setattr(runner, "PROC_ROOT", str(tmp_path / "missing-proc"))
+    with runner.pin_directory(r_open) as pinned:
+        removed, freed, errors = runner.gc_scratch_run(pinned, older_than=1, raise_on_active=False)
+    assert removed == [] and freed == 0 and errors == []
+    assert open_rollout.is_file()
+    assert not json.loads((r_open / "meta.json").read_text()).get("transcripts_pruned_at")
+
+
+def test_gc_unavailable_proc_reports_unknown_and_skips_or_refuses(repo, environment, tmp_path, monkeypatch, capsys):
+    env, brief = environment
+    env["FAKE_MODE"] = "edit"
+    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "no-proc-guard")
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_dir, meta = last_run(environment)
+    worktree = Path(meta["worktree"])
+    old_ts = _iso_days_ago(10)
+    meta.update(ended_at=old_ts, decided_at=old_ts)
+    (run_dir / "meta.json").write_text(json.dumps(meta))
+    (run_dir / "child/tmp").mkdir(parents=True, exist_ok=True)
+    (run_dir / "child/tmp/blob.bin").write_bytes(b"k" * 4096)
+    meta_before = (run_dir / "meta.json").read_text()
+
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    missing_proc = tmp_path / "nonexistent-proc"
+    empty_proc = tmp_path / "empty-proc"
+    empty_proc.mkdir()
+
+    for bad_proc in (missing_proc, empty_proc):
+        monkeypatch.setattr(runner, "PROC_ROOT", str(bad_proc))
+        assert runner._proc_references_paths([run_dir]) == "unknown"
+        assert runner._run_has_proc_refs(run_dir, meta) == "unknown"
+
+        # Single-run GC modes refuse when /proc is unavailable.
+        for argv in (
+            ["gc", meta["run"]],
+            ["gc", "--dry-run", meta["run"]],
+            ["gc", "--scratch-only", meta["run"]],
+        ):
+            rc = runner.main(argv)
+            err = capsys.readouterr().err.lower()
+            assert rc != 0 and "unknown" in err
+            assert worktree.is_dir() and (run_dir / "child/tmp/blob.bin").is_file()
+            assert (run_dir / "meta.json").read_text() == meta_before
+
+        # Sweep GC modes skip cleanly (exit 0) without changing anything.
+        for argv in (
+            ["gc", "--older-than", "1"],
+            ["gc", "--older-than", "1", "--dry-run"],
+            ["gc", "--scratch-only", "--older-than", "1"],
+            ["gc", "--scratch-only", "--older-than", "1", "--dry-run"],
+        ):
+            rc = runner.main(argv)
+            out = capsys.readouterr()
+            assert rc == 0 and out.out == "" and out.err == ""
+            assert worktree.is_dir() and (run_dir / "child/tmp/blob.bin").is_file()
+            assert (run_dir / "meta.json").read_text() == meta_before
+
+
+def test_gc_modes_check_liveness_and_proc_refs_before_settling_running_run(repo, environment):
+    env, brief = environment
+    env["FAKE_MODE"] = "edit"
+    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "running-ref-settle")
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_dir, meta = last_run(environment)
+    worktree = Path(meta["worktree"])
+    # Simulate a 2-day-old crashed runner: state=running, unlocked runner.lock, dead pid, edited worktree + child/tmp.
+    old_ts = _iso_days_ago(2)
+    meta.update(
+        state="running", started_at=old_ts, decided_at=None, ended_at=None,
+        runner_pid=999999, runner_start="dead:1", pid=999998, pgid=999998, child_start="dead:2",
+    )
+    (run_dir / "meta.json").write_text(json.dumps(meta))
+    (run_dir / "child/tmp").mkdir(parents=True, exist_ok=True)
+    (run_dir / "child/tmp/scratch.txt").write_text("busy")
+    (worktree / "extra-dirty.txt").write_text("would change result.patch if settled\n")
+    sentinel_patch = "sentinel patch before settlement\n"
+    (run_dir / "result.patch").write_text(sentinel_patch)
+    meta_before = (run_dir / "meta.json").read_text()
+
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        cwd=str(run_dir / "child/tmp"),
+    )
+    try:
+        # Every GC mode must detect the live ref BEFORE settling meta.json or replacing result.patch.
+        r_scratch_sweep = invoke(environment, "gc", "--scratch-only", "--older-than", "1")
+        assert r_scratch_sweep.returncode == 0 and r_scratch_sweep.stdout == ""
+        assert (run_dir / "meta.json").read_text() == meta_before
+        assert (run_dir / "result.patch").read_text() == sentinel_patch
+
+        r_scratch_id = invoke(environment, "gc", "--scratch-only", meta["run"])
+        assert r_scratch_id.returncode != 0 and "live process" in r_scratch_id.stderr.lower()
+        assert (run_dir / "meta.json").read_text() == meta_before
+        assert (run_dir / "result.patch").read_text() == sentinel_patch
+
+        r_plain_sweep = invoke(environment, "gc", "--older-than", "1")
+        assert r_plain_sweep.returncode == 0 and r_plain_sweep.stdout == ""
+        assert (run_dir / "meta.json").read_text() == meta_before
+        assert (run_dir / "result.patch").read_text() == sentinel_patch
+
+        r_plain_id = invoke(environment, "gc", meta["run"])
+        assert r_plain_id.returncode != 0 and "live process" in r_plain_id.stderr.lower()
+        assert (run_dir / "meta.json").read_text() == meta_before
+        assert (run_dir / "result.patch").read_text() == sentinel_patch
+        assert worktree.is_dir() and (run_dir / "child/tmp/scratch.txt").is_file()
+    finally:
+        holder.terminate()
+        holder.wait(timeout=10)
+
+    # Once the live reference exits, plain gc settles abandoned and removes worktree + scratch.
+    r_after = invoke(environment, "gc", meta["run"])
+    assert r_after.returncode == 0, r_after.stdout + r_after.stderr
+    assert not worktree.exists() and not (run_dir / "child/tmp").exists()
+    settled = json.loads((run_dir / "meta.json").read_text())
+    assert settled["state"] == "abandoned" and settled.get("gc_at")
+
+
+def test_gc_checks_live_child_and_pgid_on_any_run_without_stop_marker(repo, environment, tmp_path):
+    env, brief = environment
+    env["FAKE_MODE"] = "edit"
+    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "pre-upgrade-pgid")
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_dir, meta = last_run(environment)
+    worktree = Path(meta["worktree"])
+    (run_dir / "child/tmp").mkdir(parents=True, exist_ok=True)
+    (run_dir / "child/tmp/data.bin").write_bytes(b"h" * 4096)
+
+    # Spawn a subreaper wrapper -> session leader -> helper in leader's pgid (cwd=/, no open run paths);
+    # leader exits and is reaped while helper stays alive in leader's pgid.
+    info_file = tmp_path / "pgid-info.json"
+    reaper = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            "import ctypes, json, os, subprocess, sys; "
+            "ctypes.CDLL(None).prctl(36, 1, 0, 0, 0); "
+            "child_code = ("
+            "  'import subprocess, sys; '"
+            "  'h = subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(60)\"], '"
+            "  'cwd=\"/\", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); '"
+            "  'print(h.pid, flush=True)'"
+            "); "
+            "leader = subprocess.Popen([sys.executable, '-c', child_code], cwd='/', "
+            "  start_new_session=True, stdout=subprocess.PIPE, text=True); "
+            "helper_pid = int(leader.stdout.readline().strip()); "
+            "pgid = leader.pid; "
+            "leader.wait(); "
+            "open(sys.argv[1], 'w').write(json.dumps({'pgid': pgid, 'helper': helper_pid})); "
+            "os.waitpid(helper_pid, 0)",
+            str(info_file),
+        ],
+        cwd="/",
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not info_file.exists():
+        time.sleep(0.05)
+    info = json.loads(info_file.read_text())
+    leader_pgid = info["pgid"]
+    helper_pid = info["helper"]
+    try:
+        # Leader is dead and reaped; helper is alive in leader_pgid with no open run paths.
+        # Receipt is a pre-upgrade state=ok with NO cancel_note and NO child_unstopped marker.
+        old_ts = _iso_days_ago(5)
+        meta.pop("cancel_note", None)
+        meta.pop("child_unstopped", None)
+        meta.update(
+            state="ok", ended_at=old_ts, decided_at=old_ts,
+            pid=leader_pgid, pgid=leader_pgid, child_start=None,
+        )
+        (run_dir / "meta.json").write_text(json.dumps(meta))
+        meta_before = (run_dir / "meta.json").read_text()
+
+        # All GC modes must refuse/skip while any process in the recorded pgid is alive.
+        assert invoke(environment, "gc", meta["run"]).returncode != 0
+        assert invoke(environment, "gc", "--dry-run", meta["run"]).returncode != 0
+        assert invoke(environment, "gc", "--scratch-only", meta["run"]).returncode != 0
+        assert invoke(environment, "gc", "--older-than", "1").stdout == ""
+        assert invoke(environment, "gc", "--scratch-only", "--older-than", "1").stdout == ""
+        assert worktree.is_dir() and (run_dir / "child/tmp/data.bin").is_file()
+        assert (run_dir / "meta.json").read_text() == meta_before
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(helper_pid, signal.SIGKILL)
+        reaper.wait(timeout=10)
+
+    # Once the helper exits, gc succeeds.
+    done = invoke(environment, "gc", meta["run"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not worktree.exists() and not (run_dir / "child/tmp").exists()
+
+
+def test_accept_checks_gc_preconditions_before_staging(repo, environment, tmp_path, monkeypatch, capsys):
+    env, brief = environment
+    env["FAKE_MODE"] = "edit"
+    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "accept-precheck")
+    assert res.returncode == 0, res.stdout + res.stderr
+    run_dir, meta = last_run(environment)
+    worktree = Path(meta["worktree"])
+    meta_before = (run_dir / "meta.json").read_text()
+    status_before = git(repo, "status", "--porcelain")
+
+    # 1. Live process holding cwd in the worker worktree: accept refuses up front without staging or writing meta.
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        cwd=str(worktree),
+    )
+    try:
+        acc_refused = invoke(environment, "accept", meta["run"], "--no-check")
+        assert acc_refused.returncode != 0
+        assert "live process" in acc_refused.stderr.lower()
+        assert git(repo, "status", "--porcelain") == status_before
+        assert (run_dir / "meta.json").read_text() == meta_before
+        assert worktree.is_dir()
+
+        # 2. Unavailable /proc also refuses accept up front without staging or writing meta.
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.setattr(runner, "PROC_ROOT", str(tmp_path / "no-proc"))
+        rc_noproc = runner.main(["accept", meta["run"], "--no-check"])
+        err_noproc = capsys.readouterr().err.lower()
+        assert rc_noproc != 0 and "unknown" in err_noproc
+        assert git(repo, "status", "--porcelain") == status_before
+        assert (run_dir / "meta.json").read_text() == meta_before
+        assert worktree.is_dir()
+
+        # 3. With --keep, accept skips GC and succeeds even while worktree has a live reference.
+        acc_keep = invoke(environment, "accept", meta["run"], "--no-check", "--keep")
+        assert acc_keep.returncode == 0, acc_keep.stdout + acc_keep.stderr
+        assert worktree.is_dir()
+        assert json.loads((run_dir / "meta.json").read_text())["accept"]["outcome"] == "accepted"
+    finally:
+        holder.terminate()
+        holder.wait(timeout=10)

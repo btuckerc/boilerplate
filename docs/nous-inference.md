@@ -674,10 +674,12 @@ Inspect: `journalctl -u nous-tmp-clean -u earlyoom`; `grep -E 'Zswap|Swap' /proc
 ## Disk and retention
 
 Partition layout, automated cleanup (`nous-tmp-clean.timer`,
-`nous-disk-hygiene.timer`, `agent-run` scratch cleanup, journald/apt drop-ins in
-`utils/nous/disk-guard/`), never-auto-removed state, relocated/archived paths
-(`/srv/models/hf-cache/hub`, `/srv/workspaces/archive/2026-12-09/`), and
-install/enable commands are documented in
+`nous-disk-hygiene.timer`, `agent-run` scratch and >7 d verified run-owned
+child transcript cleanup — interactive sessions are never pruned — journald/apt
+drop-ins in `utils/nous/disk-guard/`), remaining manual items,
+relocated/archived paths (`/srv/models/hf-cache/hub`,
+`/srv/workspaces/archive/2026-12-09/`), and install/enable commands are
+documented in
 [nous.md](../home/dot_local/share/decent-angl/skills/platform-ops/references/nous.md#disk-and-retention).
 
 ## NIC guard

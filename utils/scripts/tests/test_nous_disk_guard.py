@@ -156,8 +156,10 @@ def setup_fake_home(tmp_path):
         HOME=str(home),
         DISK_GUARD_MODELS_ROOT=str(models),
         DISK_GUARD_ARCHIVE_ROOT=str(archive),
-        DISK_GUARD_RESERVE_GIB="0",
+        DISK_GUARD_MODELS_RESERVE_GIB="0",
+        DISK_GUARD_WORKSPACES_RESERVE_GIB="0",
     )
+    env.pop("DISK_GUARD_RESERVE_GIB", None)
     return home, models, archive, env
 
 
@@ -285,13 +287,119 @@ def test_relocate_once_refuses_open_source_by_live_process(tmp_path):
 
 def test_relocate_once_refuses_below_reserve_floor(tmp_path):
     home, models, archive, env = setup_fake_home(tmp_path)
-    env["DISK_GUARD_RESERVE_GIB"] = "9999999"
+    env["DISK_GUARD_MODELS_RESERVE_GIB"] = "9999999"
 
     res = subprocess.run([str(RELOCATE_SCRIPT), "--apply"], env=env, capture_output=True, text=True)
     assert res.returncode != 0
     assert "reserve floor" in res.stderr
     assert not (home / ".cache/huggingface/hub").is_symlink()
     assert not (models / "hf-cache").exists()
+
+
+def test_relocate_once_per_destination_reserve_floors(tmp_path):
+    home, models, archive, env = setup_fake_home(tmp_path)
+    workspaces_root = tmp_path / "srv_workspaces"
+
+    # Remove reserve overrides so we exercise the real defaults (models=100 GiB, workspaces=50 GiB).
+    for key in (
+        "DISK_GUARD_MODELS_RESERVE_GIB",
+        "DISK_GUARD_WORKSPACES_RESERVE_GIB",
+        "DISK_GUARD_RESERVE_GIB",
+    ):
+        env.pop(key, None)
+
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    real_stat = shutil.which("stat")
+    real_df = shutil.which("df")
+    assert real_stat and real_df
+
+    stat_stub = stub_bin / "stat"
+    stat_stub.write_text(
+        f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "-c" && "${{2:-}}" == "%d" ]]; then
+    case "${{3:-}}" in
+        "$FAKE_MODELS_DIR"*) echo 10001; exit 0 ;;
+        "$FAKE_WORKSPACES_DIR"*) echo 10002; exit 0 ;;
+    esac
+fi
+exec "{real_stat}" "$@"
+""",
+        encoding="utf-8",
+    )
+    stat_stub.chmod(0o755)
+
+    df_stub = stub_bin / "df"
+    df_stub.write_text(
+        f"""#!/usr/bin/env bash
+last="${{@: -1}}"
+case "$last" in
+    "$FAKE_MODELS_DIR"*) printf 'Avail\\n%s\\n' "$FAKE_MODELS_AVAIL" ;;
+    "$FAKE_WORKSPACES_DIR"*) printf 'Avail\\n%s\\n' "$FAKE_WORKSPACES_AVAIL" ;;
+    *) exec "{real_df}" "$@" ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    df_stub.chmod(0o755)
+
+    gib = 1024 ** 3
+    base_env = dict(
+        env,
+        PATH=f"{stub_bin}{os.pathsep}{env['PATH']}",
+        FAKE_MODELS_DIR=str(models),
+        FAKE_WORKSPACES_DIR=str(workspaces_root),
+    )
+
+    # 1. Default floors: workspaces at 70 GiB (>= 50, < 100) and models at 120 GiB (>= 100) PASS.
+    env_ok = dict(base_env, FAKE_MODELS_AVAIL=str(120 * gib), FAKE_WORKSPACES_AVAIL=str(70 * gib))
+    res_ok = subprocess.run([str(RELOCATE_SCRIPT), "--dry-run"], env=env_ok, capture_output=True, text=True, check=True)
+    assert f"space check: {models}" in res_ok.stdout
+    assert "reserve=100 GiB" in res_ok.stdout
+    assert f"space check: {workspaces_root}" in res_ok.stdout
+    assert "reserve=50 GiB" in res_ok.stdout
+
+    # 2. Default workspaces floor refuses when workspaces < 50 GiB even if models >= 100 GiB.
+    env_ws_low = dict(base_env, FAKE_MODELS_AVAIL=str(120 * gib), FAKE_WORKSPACES_AVAIL=str(40 * gib))
+    res_ws_low = subprocess.run([str(RELOCATE_SCRIPT), "--apply"], env=env_ws_low, capture_output=True, text=True)
+    assert res_ws_low.returncode != 0
+    assert f"destination filesystem {workspaces_root} would drop to" in res_ws_low.stderr
+    assert "(< 50 GiB reserve floor)" in res_ws_low.stderr
+    assert not (home / ".cache/huggingface/hub").is_symlink()
+    assert not (models / "hf-cache").exists()
+
+    # 3. Default models floor refuses when models < 100 GiB even if workspaces >= 50 GiB.
+    env_models_low = dict(base_env, FAKE_MODELS_AVAIL=str(80 * gib), FAKE_WORKSPACES_AVAIL=str(70 * gib))
+    res_models_low = subprocess.run([str(RELOCATE_SCRIPT), "--apply"], env=env_models_low, capture_output=True, text=True)
+    assert res_models_low.returncode != 0
+    assert f"destination filesystem {models} would drop to" in res_models_low.stderr
+    assert "(< 100 GiB reserve floor)" in res_models_low.stderr
+    assert not (home / ".cache/huggingface/hub").is_symlink()
+
+    # 4. Env overrides adjust models and workspaces floors independently.
+    env_models_override = dict(env_models_low, DISK_GUARD_MODELS_RESERVE_GIB="75")
+    res_models_override = subprocess.run(
+        [str(RELOCATE_SCRIPT), "--dry-run"], env=env_models_override, capture_output=True, text=True, check=True
+    )
+    assert "reserve=75 GiB" in res_models_override.stdout
+    assert "reserve=50 GiB" in res_models_override.stdout
+
+    env_ws_override = dict(env_ok, DISK_GUARD_WORKSPACES_RESERVE_GIB="80")
+    res_ws_override = subprocess.run([str(RELOCATE_SCRIPT), "--apply"], env=env_ws_override, capture_output=True, text=True)
+    assert res_ws_override.returncode != 0
+    assert f"destination filesystem {workspaces_root} would drop to" in res_ws_override.stderr
+    assert "(< 80 GiB reserve floor)" in res_ws_override.stderr
+
+    # 5. Invalid override values are rejected with exit code 2.
+    for var in ("DISK_GUARD_MODELS_RESERVE_GIB", "DISK_GUARD_WORKSPACES_RESERVE_GIB"):
+        res_bad = subprocess.run(
+            [str(RELOCATE_SCRIPT), "--dry-run"],
+            env=dict(env_ok, **{var: "not-a-number"}),
+            capture_output=True,
+            text=True,
+        )
+        assert res_bad.returncode == 2
+        assert f"invalid {var}" in res_bad.stderr
 
 
 def test_relocate_once_refuses_symlink_archive_source(tmp_path):

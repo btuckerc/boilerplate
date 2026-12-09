@@ -8,7 +8,7 @@ IDLE_HOURS (LOW_MEM_IDLE_HOURS while MemAvailable is below LOW_MEM_FRACTION
 of MemTotal or / is at or above HIGH_DISK_FRACTION full) and that no running
 process references via cwd, root, exe, open fds, mappings, argv or environ.
 
-Per-user container directories (claude-<uid>/<project>/<session> and
+Per-user container directories (claude-<uid>/-<project>/<uuid> and
 pytest-of-<user>/pytest-N, never pytest-current or its target) are descended
 into so one live session or test run does not pin the entire container. Trees
 containing sockets/FIFOs or foreign mounts and session/runtime names are never
@@ -34,6 +34,9 @@ LOW_MEM_IDLE_HOURS = 2
 LOW_MEM_FRACTION = 0.25
 HIGH_DISK_FRACTION = 0.85
 SKIP_PREFIXES = (".", "tmux-", "ssh-", "systemd-private-", "snap-private-tmp")
+CLAUDE_SESSION_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
 PYTEST_RUN_RE = re.compile(r"^pytest-\d+$")
 
 
@@ -168,7 +171,7 @@ def iter_candidates(tmp_root, owner_uid, tmp_dev):
             except OSError:
                 continue
             for proj in projects:
-                if proj.startswith("."):
+                if not proj.startswith("-"):
                     continue
                 proj_path = os.path.join(path, proj)
                 try:
@@ -186,9 +189,20 @@ def iter_candidates(tmp_root, owner_uid, tmp_dev):
                 except OSError:
                     continue
                 for sess in sessions:
-                    if sess.startswith("."):
+                    if not CLAUDE_SESSION_RE.match(sess):
                         continue
-                    yield os.path.join(proj_path, sess), (name, proj, sess)
+                    sess_path = os.path.join(proj_path, sess)
+                    try:
+                        sess_st = os.lstat(sess_path)
+                    except OSError:
+                        continue
+                    if (
+                        not stat.S_ISDIR(sess_st.st_mode)
+                        or sess_st.st_uid != owner_uid
+                        or sess_st.st_dev != tmp_dev
+                    ):
+                        continue
+                    yield sess_path, (name, proj, sess)
             continue
 
         if name.startswith("pytest-of-") and stat.S_ISDIR(st.st_mode):

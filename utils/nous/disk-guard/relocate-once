@@ -14,8 +14,9 @@
 # - Default is --dry-run; pass --apply to modify anything.
 # - Run as tux (refuses root).
 # - Refuses if a target exists with different content, if any source is open or
-#   used as cwd by a live process, or if any destination filesystem would drop
-#   below 100 GiB free.
+#   used as cwd by a live process, or if a destination filesystem would drop
+#   below its reserve free-space floor (100 GiB on /srv/models, 50 GiB on
+#   /srv/workspaces).
 # - Copies with rsync (preserving symlinks, never following them out of root),
 #   verifies content checksums, re-checks open processes, then removes source.
 #
@@ -71,11 +72,20 @@ MODELS_ROOT="${DISK_GUARD_MODELS_ROOT:-/srv/models}"
 MODELS_ROOT="${MODELS_ROOT%/}"
 ARCHIVE_ROOT="${DISK_GUARD_ARCHIVE_ROOT:-/srv/workspaces/archive/2026-12-09}"
 ARCHIVE_ROOT="${ARCHIVE_ROOT%/}"
-RESERVE_GIB="${DISK_GUARD_RESERVE_GIB:-100}"
+MODELS_RESERVE_GIB="${DISK_GUARD_MODELS_RESERVE_GIB:-${DISK_GUARD_RESERVE_GIB:-100}}"
+WORKSPACES_RESERVE_GIB="${DISK_GUARD_WORKSPACES_RESERVE_GIB:-${DISK_GUARD_RESERVE_GIB:-50}}"
 PROC_DIR="${DISK_GUARD_PROC_DIR:-/proc}"
 
-if ! [[ "$RESERVE_GIB" =~ ^[0-9]+$ ]]; then
-    echo "relocate-once: invalid DISK_GUARD_RESERVE_GIB: $RESERVE_GIB" >&2
+if [[ -n "${DISK_GUARD_RESERVE_GIB:-}" ]] && ! [[ "$DISK_GUARD_RESERVE_GIB" =~ ^[0-9]+$ ]]; then
+    echo "relocate-once: invalid DISK_GUARD_RESERVE_GIB: $DISK_GUARD_RESERVE_GIB" >&2
+    exit 2
+fi
+if ! [[ "$MODELS_RESERVE_GIB" =~ ^[0-9]+$ ]]; then
+    echo "relocate-once: invalid DISK_GUARD_MODELS_RESERVE_GIB: $MODELS_RESERVE_GIB" >&2
+    exit 2
+fi
+if ! [[ "$WORKSPACES_RESERVE_GIB" =~ ^[0-9]+$ ]]; then
+    echo "relocate-once: invalid DISK_GUARD_WORKSPACES_RESERVE_GIB: $WORKSPACES_RESERVE_GIB" >&2
     exit 2
 fi
 
@@ -248,10 +258,25 @@ done
 PREFLIGHT_ERRORS=()
 declare -A FS_NEEDED=()
 declare -A FS_ANCHOR=()
+declare -A FS_RESERVE_GIB=()
 
 add_error() {
     PREFLIGHT_ERRORS+=("$1")
     echo "REFUSE: $1" >&2
+}
+
+record_fs_need() {
+    local anchor="$1"
+    local bytes="$2"
+    local reserve_gib="$3"
+    local dev cur
+    dev="$(stat -c '%d' "$anchor")"
+    FS_NEEDED["$dev"]=$(( ${FS_NEEDED[$dev]:-0} + bytes ))
+    FS_ANCHOR["$dev"]="$anchor"
+    cur="${FS_RESERVE_GIB[$dev]:-}"
+    if [[ -z "$cur" ]] || (( reserve_gib > cur )); then
+        FS_RESERVE_GIB["$dev"]="$reserve_gib"
+    fi
 }
 
 # Phase 1: Preflight every item without modifying disk.
@@ -311,9 +336,7 @@ for i in "${!ITEM_KINDS[@]}"; do
                             add_error "destination resolves to root filesystem '/': $dst"
                             action="error"
                         else
-                            dev="$(stat -c '%d' "$anchor")"
-                            FS_NEEDED["$dev"]=$(( ${FS_NEEDED[$dev]:-0} + bytes ))
-                            FS_ANCHOR["$dev"]="$anchor"
+                            record_fs_need "$anchor" "$bytes" "$MODELS_RESERVE_GIB"
                             action="relocate_symlink"
                         fi
                     fi
@@ -359,9 +382,7 @@ for i in "${!ITEM_KINDS[@]}"; do
                         add_error "destination resolves to root filesystem '/': $dst"
                         action="error"
                     else
-                        dev="$(stat -c '%d' "$anchor")"
-                        FS_NEEDED["$dev"]=$(( ${FS_NEEDED[$dev]:-0} + bytes ))
-                        FS_ANCHOR["$dev"]="$anchor"
+                        record_fs_need "$anchor" "$bytes" "$WORKSPACES_RESERVE_GIB"
                         action="relocate_archive"
                     fi
                 fi
@@ -374,15 +395,16 @@ for i in "${!ITEM_KINDS[@]}"; do
 done
 
 # Check reserve free-space floor on every destination filesystem receiving new data.
-reserve_bytes=$(( RESERVE_GIB * 1024 * 1024 * 1024 ))
 for dev in "${!FS_NEEDED[@]}"; do
     anchor="${FS_ANCHOR[$dev]}"
     needed="${FS_NEEDED[$dev]}"
+    reserve_gib="${FS_RESERVE_GIB[$dev]}"
+    reserve_bytes=$(( reserve_gib * 1024 * 1024 * 1024 ))
     avail="$(df -B1 --output=avail "$anchor" | tail -n 1 | tr -d '[:space:]')"
     projected=$(( avail - needed ))
-    echo "space check: $anchor avail=$(human_bytes "$avail") needed=$(human_bytes "$needed") projected=$(human_bytes "$projected") reserve=${RESERVE_GIB} GiB"
+    echo "space check: $anchor avail=$(human_bytes "$avail") needed=$(human_bytes "$needed") projected=$(human_bytes "$projected") reserve=${reserve_gib} GiB"
     if (( projected < reserve_bytes )); then
-        add_error "destination filesystem $anchor would drop to $(human_bytes "$projected") free (< ${RESERVE_GIB} GiB reserve floor)"
+        add_error "destination filesystem $anchor would drop to $(human_bytes "$projected") free (< ${reserve_gib} GiB reserve floor)"
     fi
 done
 

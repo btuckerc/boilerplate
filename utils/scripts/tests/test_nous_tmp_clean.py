@@ -78,10 +78,10 @@ def test_claude_container_descends_and_isolates_sessions(tmp_path, monkeypatch):
     proj_a = fake_tmp / f"claude-{uid}" / "-home-tux-hearth"
     proj_b = fake_tmp / f"claude-{uid}" / "-home-tux-other"
 
-    sess_live = proj_a / "sess-live"
-    sess_old = proj_a / "sess-old"
-    sess_young = proj_a / "sess-young"
-    sess_other_old = proj_b / "sess-other-old"
+    sess_live = proj_a / "11111111-1111-4111-8111-111111111111"
+    sess_old = proj_a / "22222222-2222-4222-8222-222222222222"
+    sess_young = proj_a / "33333333-3333-4333-8333-333333333333"
+    sess_other_old = proj_b / "44444444-4444-4444-8444-444444444444"
 
     for d in (sess_live, sess_old, sess_young, sess_other_old):
         (d / "tasks").mkdir(parents=True)
@@ -158,13 +158,15 @@ def test_claude_project_cwd_pins_only_that_project(tmp_path, monkeypatch):
     uid = os.getuid()
     pinned_proj = fake_tmp / f"claude-{uid}" / "-pinned"
     other_proj = fake_tmp / f"claude-{uid}" / "-other"
-    (pinned_proj / "s1").mkdir(parents=True)
-    (other_proj / "s2").mkdir(parents=True)
-    (pinned_proj / "s1" / "f").write_text("a")
-    (other_proj / "s2" / "f").write_text("b")
+    s1 = pinned_proj / "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    s2 = other_proj / "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    s1.mkdir(parents=True)
+    s2.mkdir(parents=True)
+    (s1 / "f").write_text("a")
+    (s2 / "f").write_text("b")
 
     add_proc_ref(fake_proc, 2001, cwd=pinned_proj)
-    now = os.lstat(other_proj / "s2").st_ctime + 15 * 3600
+    now = os.lstat(s2).st_ctime + 15 * 3600
 
     removed, _ = mod.clean(
         tmp_root=str(fake_tmp),
@@ -176,8 +178,98 @@ def test_claude_project_cwd_pins_only_that_project(tmp_path, monkeypatch):
         out=io.StringIO(),
     )
     assert removed == 1
-    assert (pinned_proj / "s1").exists()
-    assert not (other_proj / "s2").exists()
+    assert s1.exists()
+    assert not s2.exists()
+
+
+def test_claude_container_ignores_runtime_dirs_and_non_uuid_entries(tmp_path, monkeypatch):
+    mod = load_module()
+    monkeypatch.setattr(os, "statvfs", make_fake_statvfs(0.40))
+
+    fake_tmp = tmp_path / "tmp"
+    fake_proc = tmp_path / "proc"
+    external = tmp_path / "outside"
+    fake_tmp.mkdir()
+    fake_proc.mkdir()
+    external.mkdir()
+    (external / "precious.txt").write_text("keep")
+    mem = write_meminfo(tmp_path / "meminfo")
+
+    uid = os.getuid()
+    claude_root = fake_tmp / f"claude-{uid}"
+
+    # Claude Code runtime dirs and loose files in claude-<uid>/ must never be touched,
+    # even when their mtimes are days old or they contain UUID-named children.
+    bundled_ver = claude_root / "bundled-skills" / "2.1.319"
+    bundled_ver.mkdir(parents=True)
+    (bundled_ver / "skill.md").write_text("extracted skill")
+    bundled_uuid = claude_root / "bundled-skills" / "55555555-5555-4555-8555-555555555555"
+    bundled_uuid.mkdir(parents=True)
+    (bundled_uuid / "data").write_text("keep")
+
+    edit_diff = claude_root / "bash-edit-diff" / "sub"
+    edit_diff.mkdir(parents=True)
+    (edit_diff / "diff.patch").write_text("diff")
+
+    loose_in_container = claude_root / "runtime.lock"
+    loose_in_container.write_text("lock")
+    dash_loose_in_container = claude_root / "-loose-file"
+    dash_loose_in_container.write_text("loose")
+    dash_symlink_proj = claude_root / "-symlink-proj"
+    os.symlink(external, dash_symlink_proj)
+
+    # Inside a real "-<cwd>" project dir, only UUID session dirs are candidates.
+    proj = claude_root / "-home-tux-hearth"
+    valid_sess = proj / "caa8ae52-20fa-4b3f-88aa-ab56c3f34ad0"
+    (valid_sess / "tasks").mkdir(parents=True)
+    (valid_sess / "tasks" / "out.log").write_bytes(b"x" * 4096)
+
+    non_uuid_dir = proj / "tasks"
+    non_uuid_dir.mkdir(parents=True)
+    (non_uuid_dir / "old.log").write_text("keep")
+
+    almost_uuid_dir = proj / "caa8ae52-20fa-4b3f-88aa-ab56c3f34ad0-extra"
+    almost_uuid_dir.mkdir(parents=True)
+    (almost_uuid_dir / "data").write_text("keep")
+
+    loose_in_proj = proj / "state.json"
+    loose_in_proj.write_text("{}")
+
+    uuid_named_file = proj / "66666666-6666-4666-8666-666666666666"
+    uuid_named_file.write_text("not a dir")
+
+    uuid_named_symlink = proj / "77777777-7777-4777-8777-777777777777"
+    os.symlink(external, uuid_named_symlink)
+
+    now = os.lstat(valid_sess).st_ctime + 72 * 3600
+
+    removed, freed = mod.clean(
+        dry_run=False,
+        tmp_root=str(fake_tmp),
+        disk_check_path=str(fake_tmp),
+        proc_dir=str(fake_proc),
+        meminfo_path=str(mem),
+        owner_uid=uid,
+        now=now,
+        out=io.StringIO(),
+    )
+    assert removed == 1
+    assert freed > 0
+    assert not valid_sess.exists()
+
+    # Everything else in claude-<uid>/ and inside the project dir stays untouched.
+    assert (bundled_ver / "skill.md").exists()
+    assert (bundled_uuid / "data").exists()
+    assert (edit_diff / "diff.patch").exists()
+    assert loose_in_container.exists()
+    assert dash_loose_in_container.exists()
+    assert dash_symlink_proj.is_symlink()
+    assert (non_uuid_dir / "old.log").exists()
+    assert (almost_uuid_dir / "data").exists()
+    assert loose_in_proj.exists()
+    assert uuid_named_file.exists()
+    assert uuid_named_symlink.is_symlink()
+    assert (external / "precious.txt").read_text() == "keep"
 
 
 def test_pytest_container_preserves_current_target_and_live_run(tmp_path, monkeypatch):
@@ -302,7 +394,7 @@ def test_safety_checks_sockets_fifos_symlinks_prefixes_and_owner(tmp_path, monke
 
     # Session containing a unix socket stays untouched.
     claude_proj = fake_tmp / f"claude-{uid}" / "-proj"
-    sock_sess = claude_proj / "sess-sock"
+    sock_sess = claude_proj / "88888888-8888-4888-8888-888888888888"
     sock_sess.mkdir(parents=True)
     # Keep socket path short enough for AF_UNIX sun_path limit.
     sock_path = sock_sess / "s"
@@ -320,11 +412,15 @@ def test_safety_checks_sockets_fifos_symlinks_prefixes_and_owner(tmp_path, monke
     os.mkfifo(fifo_run / "pipe")
 
     # Symlink project dir must never be descended into.
-    os.symlink(external, fake_tmp / f"claude-{uid}" / "symlink-proj")
+    os.symlink(external, fake_tmp / f"claude-{uid}" / "-symlink-proj")
 
-    # Symlink session dir only unlinks the symlink, never deletes external target.
-    sess_link = claude_proj / "sess-link"
+    # Symlink session entry in project dir is left untouched and never deletes external target.
+    sess_link = claude_proj / "99999999-9999-4999-8999-999999999999"
     os.symlink(external, sess_link)
+
+    # Top-level symlink only unlinks the symlink, never deletes external target.
+    top_link = fake_tmp / "top-link"
+    os.symlink(external, top_link)
 
     # Directory containing a symlink pointing outside deletes dir without following symlink.
     dir_with_link = fake_tmp / "dir-with-ext-link"
@@ -355,13 +451,14 @@ def test_safety_checks_sockets_fifos_symlinks_prefixes_and_owner(tmp_path, monke
         now=now,
         out=io.StringIO(),
     )
-    assert removed == 2  # sess-link (symlink itself) + dir_with_link
-    assert not sess_link.is_symlink()
+    assert removed == 2  # top_link (symlink itself) + dir_with_link
+    assert not top_link.is_symlink()
     assert not dir_with_link.exists()
+    assert sess_link.is_symlink()
     assert (external / "precious.txt").read_text() == "keep me"
     assert sock_sess.exists()
     assert fifo_run.exists()
-    assert (fake_tmp / f"claude-{uid}" / "symlink-proj").is_symlink()
+    assert (fake_tmp / f"claude-{uid}" / "-symlink-proj").is_symlink()
     for prefix_dir in (".hidden", "tmux-1000", "ssh-agent", "systemd-private-x", "snap-private-tmp"):
         assert (fake_tmp / prefix_dir).exists()
 

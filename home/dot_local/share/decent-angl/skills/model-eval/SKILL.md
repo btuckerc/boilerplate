@@ -57,9 +57,14 @@ escalation, because it spreads load.
    exact served model (never start `codex` or `claude -p` yourself); for an OMP
    role, `omp -p --mode json --no-session --model CANDIDATE "Reply OK"`. Test
    the named lane itself at its intended effort: for an `agent-run` lane, a
-   scratch copy of `agent-run` with only that model-map entry changed (run it
-   with `AGENT_RUN_HOME` set to a scratch directory); for an OMP role, a scratch
-   profile. The local lanes and Local seat have no model-map entry: once
+   copy of `agent-run` with the candidate added under a new key beside the
+   incumbent (worker lanes read a fixed `WORKER_MODELS` key, so their copy
+   replaces it); run it with the normal `AGENT_RUN_HOME`, since a scratch home
+   gets its own slot locks and can oversubscribe a pool. The dated kit under
+   `~/.local/state/model-eval/` (latest: `2026-12-launch/kit`, README there)
+   has `make-candidate.sh`, a calibrated seeded/clean pair, a worker task with a
+   hidden check, a known-answer consult and incumbent baselines; for an OMP
+   role, a scratch profile. The local lanes and Local seat have no model-map entry: once
    `nous-eval` promotes a model and the local OMP profile names it, run
    `agent-run ask --model local` against a scratch `AGENT_RUN_HOME`.
    The receipt must show the candidate served with no verification
@@ -85,10 +90,11 @@ escalation, because it spreads load.
    seat) and do not count toward the current model's runs.
 6. **Decide.** Write a one-line verdict per lane (adopt / trial / reject) with
    the deciding number. Then adopt: an `agent-run` lane is its model map
-   (`CODEX_MODELS`, `AGY_MODELS` and the Claude ids in `executable_agent-run`; one
-   entry can serve several lanes, e.g. `sol` serves the implementation
-   fallback, consults and the release audit, so pass the admission check of
-   every lane an entry serves before changing it, or add a separate entry) plus the
+   in `executable_agent-run`: `WORKER_MODELS` (sol and neon workers),
+   `AUDIT_MODELS` (release audit; the publish gate accepts any `gpt-N-sol|astra`,
+   so pass audit admission before changing it and audit that commit with the
+   incumbent), `CODEX_MODELS`/`AGY_MODELS`/`CLAUDE_MODELS` (asks and council
+   seats), plus the
    lane text in `director-rules.md` (rendered to `~/.claude/CLAUDE.md` and
    `~/.gemini/GEMINI.md`) and the council seat table; confirm with
    one `agent-run ask` whose receipt shows no verification issue. The Local

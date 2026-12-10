@@ -2,7 +2,7 @@
 Description=Nightly guarded auto-update of TrueNAS apps on Vision (Nextcloud, Immich)
 
 [Timer]
-OnCalendar=*-*-* 05:15:00
+OnCalendar=*-*-* 05:15:00 America/New_York
 RandomizedDelaySec=10m
 Persistent=true
 

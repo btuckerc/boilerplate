@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Generate or edit images with Ideogram 4.6 dev, locally on nous's GPU.
+
+Takes an exclusive GPU lease (llama-yield pauses production inference and restores it after),
+then runs ideogram-worker.py inside a ROCm engine rootfs under bwrap. Prints each written
+absolute path on stdout; progress and the expanded caption go to stderr and `<out>.json`.
+
+  ideogram -o cat.png --aspect 3:4 "a ginger cat in a wizard hat"
+  ideogram -i portrait.jpg -o edit.png "make the coat green, keep everything else the same"
+  ideogram --batch job.json        # many images on one model load (format: see the worker)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+# Its torch (2.13, ROCm 10.0) has gfx1201 flash/efficient SDPA kernels; the radiance image's does
+# not (hipErrorInvalidImage). Any exported engine with torch, transformers<5.40, peft, einops, cv2 works.
+ENGINE = Path("/srv/models/engines/vllm-rdna4-21ca0ae03")
+HOME = Path("/srv/models/ideogram")  # code/ (upstream repo), weights/ (HF snapshot), site/ (bitsandbytes)
+WORKER = Path.home() / ".local/share/decent-angl/bin/ideogram-worker.py"
+HOST = "/mnt"  # the host's / inside the sandbox, read-only
+# About 1 MP, sides multiples of 16 (the model's requirement), matching Nano Banana's 1K sizes.
+SIZES = {"1:1": (1024, 1024), "3:4": (864, 1152), "4:3": (1152, 864), "2:3": (832, 1248),
+         "3:2": (1248, 832), "16:9": (1344, 752), "9:16": (752, 1344), "21:9": (1536, 656)}
+
+
+def inside(path: Path) -> str:
+  return HOST + str(path.resolve())
+
+
+def sandbox_argv(job_file: Path, out_dirs: set[Path], image_env: list[str]) -> list[str]:
+  argv = ["/usr/bin/bwrap", "--ro-bind", str(ENGINE), "/", "--proc", "/proc", "--dev-bind", "/dev", "/dev",
+          "--ro-bind", "/sys", "/sys", "--tmpfs", "/tmp", "--ro-bind", "/", HOST, "--die-with-parent"]
+  for d in sorted(out_dirs):
+    argv += ["--bind", str(d.resolve()), inside(d)]
+  env = dict(e.split("=", 1) for e in image_env)
+  env.update({"HOME": "/tmp", "TOKENIZERS_PARALLELISM": "false", "HF_HUB_OFFLINE": "1", "PYTHONUNBUFFERED": "1",
+              "PYTHONPATH": inside(HOME / "code" / "src") + ":" + inside(HOME / "site")})
+  argv += ["--clearenv"] + [x for k, v in env.items() for x in ("--setenv", k, v)]
+  return argv + ["python3", inside(WORKER), inside(job_file)]
+
+
+def build_job(args: argparse.Namespace) -> dict:
+  if args.batch:
+    job = json.loads(Path(args.batch).read_text())
+  else:
+    prompt = sys.stdin.read().strip() if args.prompt == "-" else args.prompt
+    out = Path(args.output or f"ideogram-{datetime.now():%Y%m%d-%H%M%S}.png")
+    j = {"prompt": prompt, "out": str(out), "seed": args.seed, "refs": args.image}
+    if args.size:
+      j["width"], j["height"] = map(int, args.size.lower().split("x"))
+    elif args.aspect or not args.image:
+      j["width"], j["height"] = SIZES[args.aspect or "1:1"]
+    job = {"magic_prompt": not args.no_magic_prompt, "jobs": [j]}
+  job.setdefault("magic_prompt", True)
+  for j in job["jobs"]:
+    j.setdefault("seed", 0)
+    j["out"] = str(Path(j["out"]).resolve())
+    j["refs"] = [str(Path(r).resolve()) for r in j.get("refs", [])]
+  return job
+
+
+def main() -> int:
+  ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  ap.add_argument("prompt", nargs="?", help="prompt text, or - for stdin")
+  ap.add_argument("-o", "--output", help="output PNG (default ./ideogram-<time>.png)")
+  ap.add_argument("-i", "--image", action="append", default=[], help="reference/edit image (repeatable)")
+  ap.add_argument("--aspect", choices=SIZES, help="output aspect at ~1 MP (default 1:1; edits keep the first image's size)")
+  ap.add_argument("--size", help="WxH instead of --aspect, multiples of 16, up to 4096x4096 pixels in total")
+  ap.add_argument("--seed", type=int, default=0)
+  ap.add_argument("--no-magic-prompt", action="store_true",
+                  help="send the prompt verbatim (default: expand it into a JSON caption with the magic-prompt LoRA)")
+  ap.add_argument("--batch", help="job JSON for many images on one model load")
+  ap.add_argument("--force", action="store_true", help="overwrite existing outputs")
+  ap.add_argument("--runtime", type=int, default=3 * 3600, help="GPU lease limit in seconds")
+  args = ap.parse_args()
+  if not args.batch and not args.prompt:
+    ap.error("a prompt (or --batch) is required")
+  if not (HOME / "weights" / "model_index.json").exists():
+    sys.exit(f"ideogram: no weights in {HOME / 'weights'} (this runs on nous only)")
+
+  job = build_job(args)
+  outs = [Path(j["out"]) for j in job["jobs"]]
+  existing = [o for o in outs if o.exists()]
+  if existing and not args.force:
+    sys.exit(f"ideogram: {existing[0]} exists (use --force)")
+  for o in existing:
+    o.unlink()
+  out_dirs = {o.parent for o in outs}
+  for d in out_dirs:
+    d.mkdir(parents=True, exist_ok=True)
+  for j in job["jobs"]:
+    j["out"] = inside(Path(j["out"]))
+    j["refs"] = [inside(Path(r)) for r in j["refs"]]
+  job["weights"] = inside(HOME / "weights")
+  (HOME / "jobs").mkdir(exist_ok=True)
+  image = json.loads((ENGINE / ".nous-serve-image.json").read_text())  # written by `nous-serve export`
+  with tempfile.NamedTemporaryFile("w", suffix=".json", dir=HOME / "jobs", delete=False) as f:
+    json.dump(job, f)
+  try:
+    subprocess.run(["llama-yield", "--runtime", str(args.runtime), "--label", "ideogram", "--"]
+                   + sandbox_argv(Path(f.name), out_dirs, image["env"]))
+  finally:
+    os.unlink(f.name)
+  missing = [o for o in outs if not o.exists()]
+  for o in outs:
+    if o.exists():
+      print(o)
+  if missing:
+    print(f"ideogram: {len(missing)} of {len(outs)} images not written: {' '.join(map(str, missing))}", file=sys.stderr)
+  return 1 if missing else 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

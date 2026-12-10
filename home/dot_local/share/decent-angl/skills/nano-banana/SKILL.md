@@ -1,6 +1,6 @@
 ---
 name: nano-banana
-description: Generate or edit images with Google's Nano Banana 3 (nano-banana CLI) - text-to-image, reference or edit images, aspect ratio and size. Not for image analysis.
+description: Generate or edit images - Google's Nano Banana 3 (nano-banana CLI, the default) or Ideogram 4.6 dev on nous (ideogram CLI, local, for precise keep-everything-else edits); text-to-image, reference or edit images, aspect ratio and size. Not for image analysis.
 ---
 
 # Nano Banana 3 (`nano-banana`)
@@ -17,3 +17,4 @@ printf '%s' "$prompt" | nano-banana -o out.png -
 - Cost (Gemini API list price): ~$0.034/1K, ~$0.05/2K, ~$0.11/4K, billed to AI Studio project "angl imagegen" (`gen-lang-client-0148815246`), drawing on the shared billing account's prepay and Google AI Ultra monthly developer credits.
 - Key: `GEMINI_API_KEY` env, else `~/.local/share/decent-angl/secrets/imagegen.env` (`op-secret write-env gemini-imagegen password GEMINI_API_KEY ~/.local/share/decent-angl/secrets/imagegen.env`).
 - HTTP `402` means the prepay balance is empty: claim the Google AI Ultra monthly API credits or top up prepay in AI Studio (`https://aistudio.google.com`) on the billing account of "angl imagegen".
+- Ideogram 4.6 dev (`ideogram`, local on nous, free) is the second tool: use it for precise edits that must keep everything else (recolor, material swap, lettering fix, cleanup, chained edits) or as a second take beside Nano Banana. Nano Banana stays the default for new images. Each run pauses local inference; read [references/ideogram.md](references/ideogram.md) first.

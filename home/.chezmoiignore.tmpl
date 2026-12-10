@@ -193,6 +193,7 @@ Applications/Codex Third.app/**
 !.local/bin/decent-angl-sync
 !.local/bin/op-secret
 !.local/bin/nano-banana
+!.local/bin/ideogram
 !.local/bin/fleet-ssh
 !.local/bin/opnsense-*
 !.local/bin/oci-auth-sync
@@ -213,6 +214,7 @@ Applications/Codex Third.app/**
 !.local/share/decent-angl
 !.local/share/decent-angl/bin
 !.local/share/decent-angl/bin/bw_bot.py
+!.local/share/decent-angl/bin/ideogram-worker.py
 !.local/share/decent-angl/skills
 # Excludes beat ignores: whitelist skills by name, skipping `.macos-only` ones.
 {{- range glob (joinPath .chezmoi.sourceDir "dot_local/share/decent-angl/skills/*") }}
@@ -227,6 +229,8 @@ Applications/Codex Third.app/**
 {{- else }}
 hearth
 hearth/**
+.local/bin/ideogram
+.local/share/decent-angl/bin/ideogram-worker.py
 .local/bin/nous-git-mirror
 .local/bin/nous-disk-hygiene
 .config/systemd/user/nous-git-mirror.service

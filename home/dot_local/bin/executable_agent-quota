@@ -106,10 +106,10 @@ def codex_snapshot(home, now):
 
 
 def agy_snapshot(timeout=30):
-    """Used percent of agy's Gemini pool per window, from `agy -p /usage`; {} when unknown.
+    """Used percent of agy's Gemini pool per window and raw buckets from `agy -p /usage`; {} when unknown.
 
     Runs from HOME so a repository's mise config cannot pick the agy binary."""
-    out = {}
+    gemini, buckets = {}, []
     try:
         proc = subprocess.run(["agy", "--output-format", "json", "-p", "/usage"], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=timeout, cwd=Path.home())
@@ -117,15 +117,25 @@ def agy_snapshot(timeout=30):
         if proc.returncode or data.get("status") != "SUCCESS":
             return {}
         for group in data["command"]["data"]["groups"]:
+            group_name = group.get("name")
             for bucket in group.get("buckets") or []:
+                buckets.append({
+                    "group": group_name,
+                    "id": bucket.get("id"),
+                    "window": bucket.get("window"),
+                    "remaining_fraction": bucket.get("remaining_fraction"),
+                    "reset_time": bucket.get("reset_time"),
+                })
                 window = AGY_BUCKETS.get(bucket.get("id"))
                 fraction = bucket.get("remaining_fraction")
                 if (window and isinstance(fraction, (int, float)) and not isinstance(fraction, bool)
                         and 0 <= fraction <= 1):
-                    out[window] = used(100 - fraction * 100)
-                    out[window + "_resets_at"] = bucket.get("reset_time")
+                    gemini[window] = used(100 - fraction * 100)
+                    gemini[window + "_resets_at"] = bucket.get("reset_time")
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return {}
+    out = {"gemini": gemini} if gemini else {}
+    out["buckets"] = buckets
     return out
 
 
@@ -141,7 +151,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.pool and not args.json:
         parser.error("--pool requires --json")
-    agy = agy_snapshot() if args.pool in (None, "agy") and os.environ.get("AGENT_LOCAL_ONLY") != "1" else None
+    skipped = os.environ.get("AGENT_LOCAL_ONLY") == "1"
+    agy = agy_snapshot() if args.pool in (None, "agy") and not skipped else None
     now = time.time()  # after the slow agy lookup, so a reset passing meanwhile still reads stale
     data = {}
     if args.pool in (None, "claude"):
@@ -151,7 +162,12 @@ def main(argv=None):
         codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
         data["codex"] = codex_snapshot(codex_home, now)
     if args.pool in (None, "agy"):
-        data["agy"] = {"gemini": agy} if agy else agy
+        if not agy:
+            data["agy"] = {"buckets": []}
+        elif "buckets" in agy:
+            data["agy"] = agy
+        else:
+            data["agy"] = {"gemini": agy, "buckets": []}
     if args.json:
         print(json.dumps(data, separators=(",", ":")))
     else:
@@ -159,8 +175,8 @@ def main(argv=None):
         claude = ("claude no-snapshot" if c["seven_day"] is None else
                   f"claude 7d {display(c['seven_day'])}"
                   f"{' stale' if c['stale'] else ''}")
-        gemini = (data["agy"] or {}).get("gemini")
-        agy = ("" if data["agy"] is None else " | agy unknown" if not gemini else
+        gemini = data["agy"].get("gemini")
+        agy = ("" if skipped else " | agy unknown" if not gemini else
                f" | agy gemini 7d {display(gemini.get('seven_day'))} 5h {display(gemini.get('five_hour'))}")
         print(f"{claude} | codex 7d {display(x['seven_day'])}"
               f"{' stale' if x['stale'] else ''}{agy} used")

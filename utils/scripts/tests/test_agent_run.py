@@ -335,10 +335,12 @@ if pathlib.Path(sys.argv[0]).name == "claude" or "--safe-mode" in args:
     repo_key = __import__("re").sub(r"[^A-Za-z0-9]", "-", str(pathlib.Path.cwd().resolve()))
     projects = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or (pathlib.Path.home() / ".claude")) / "projects" / repo_key
     projects.mkdir(parents=True, exist_ok=True)
-    model = "claude-fable-5-5" if args[args.index("--model") + 1] == "fable" else "claude-opus-5-5"
+    passed_model = args[args.index("--model") + 1]
+    model = passed_model if passed_model.startswith("claude-") else f"claude-{passed_model}-5-5"
+    effort = args[args.index("--effort") + 1]
     tools = args[args.index("--tools") + 1].split(",") + ["StructuredOutput"]
     records = [
-        {"type": "api-request", "params": {"model": model, "output_config": {"effort": "high"}}},
+        {"type": "api-request", "params": {"model": model, "output_config": {"effort": effort}}},
         {"type": "attachment", "attachment": {"type": "prompt_snapshot", "tools": [
             {"name": name, "schema": {}} for name in tools]}},
         {"type": "assistant", "message": {"model": model, "content": [{"type": "tool_use", "name": "Read", "input": {}}]}}]
@@ -5475,7 +5477,14 @@ def test_agy_quota_reports_only_gemini_used(monkeypatch, capsys):
     monkeypatch.setattr(quota.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(usage), ""))
     monkeypatch.delenv("AGENT_LOCAL_ONLY", raising=False)
     assert quota.main(["--json"]) == 0
-    agy = {"gemini": {"seven_day": 75, "seven_day_resets_at": "r1"}}
+    agy = {
+        "gemini": {"seven_day": 75, "seven_day_resets_at": "r1"},
+        "buckets": [
+            {"group": None, "id": "gemini-weekly", "window": None, "remaining_fraction": 0.25, "reset_time": "r1"},
+            {"group": None, "id": "3p-weekly", "window": None, "remaining_fraction": 0.5, "reset_time": None},
+            {"group": None, "id": "3p-5h", "window": None, "remaining_fraction": 1, "reset_time": None},
+        ],
+    }
     assert json.loads(capsys.readouterr().out)["agy"] == agy
     assert quota.main(["--json", "--pool", "agy"]) == 0
     assert json.loads(capsys.readouterr().out) == {"agy": agy}
@@ -16759,3 +16768,212 @@ def test_isolated_claude_ask_private_transcript_verified_and_pruned(repo, enviro
     assert outside_leaf.read_text() == "keep-leaf"
     for r in (r_att, r_tamper, r_symdir, r_symfile):
         assert not json.loads((r / "meta.json").read_text()).get("transcripts_pruned_at")
+
+
+def test_role_separated_model_maps_are_independent(repo, environment, monkeypatch, capsys):
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("AGENT_LOCAL_ONLY", raising=False)
+    candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+    packet = repo.parent / "role-map-packet.md"
+    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
+
+    def run_meta(*argv):
+        capsys.readouterr()
+        assert runner.main([*argv, "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        meta = payload["meta"]
+        assert meta["state"] == "ok", meta
+        return meta["model"], meta["effort"]
+
+    orig_audit_sol = runner.AUDIT_MODELS["sol"]
+    orig_worker_sol = runner.WORKER_MODELS["sol"]
+    orig_ask_neon = runner.AGY_MODELS["neon"]
+
+    # Changing only CODEX_MODELS["sol"] changes ask --model sol, leaving audit and sol worker intact.
+    monkeypatch.setitem(runner.CODEX_MODELS, "sol", ("gpt-9-ask-sol", "medium"))
+    assert run_meta("ask", "--model", "sol", "--repo", str(repo), "--brief", str(brief)) == ("gpt-9-ask-sol", "medium")
+    assert run_meta("audit", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)) == orig_audit_sol
+    assert run_meta("sol", "--repo", str(repo), "--brief", str(brief)) == orig_worker_sol
+
+    # Changing only AUDIT_MODELS["sol"] changes only audit.
+    monkeypatch.setitem(runner.AUDIT_MODELS, "sol", ("gpt-9-audit-sol", "low"))
+    assert run_meta("audit", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)) == (
+        "gpt-9-audit-sol", "low"
+    )
+    assert run_meta("ask", "--model", "sol", "--repo", str(repo), "--brief", str(brief)) == ("gpt-9-ask-sol", "medium")
+    assert run_meta("sol", "--repo", str(repo), "--brief", str(brief)) == orig_worker_sol
+
+    # Changing only WORKER_MODELS["neon"] changes only the neon worker, not ask --model neon.
+    monkeypatch.setitem(runner.WORKER_MODELS, "neon", ("gemini-9-worker-neon-medium", "medium"))
+    assert run_meta("neon", "--repo", str(repo), "--brief", str(brief)) == ("gemini-9-worker-neon-medium", "medium")
+    assert run_meta("ask", "--model", "neon", "--repo", str(repo), "--brief", str(brief)) == orig_ask_neon
+
+
+def test_claude_ask_resolves_through_claude_models_and_alias_prefix(repo, environment, monkeypatch, capsys):
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("AGENT_LOCAL_ONLY", raising=False)
+
+    monkeypatch.setitem(runner.CLAUDE_MODELS, "opus", ("claude-opus-9-9", "medium"))
+    capsys.readouterr()
+    assert runner.main(["ask", "--model", "opus", "--repo", str(repo), "--brief", str(brief), "--json"]) == 0
+    meta = json.loads(capsys.readouterr().out)["meta"]
+    assert meta["state"] == "ok" and meta["pool"] == "claude"
+    assert (meta["model"], meta["effort"]) == ("claude-opus-9-9", "medium")
+    args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
+    assert args[args.index("--model") + 1] == "claude-opus-9-9"
+    assert args[args.index("--effort") + 1] == "medium"
+
+    # An entry in CLAUDE_MODELS without a claude- prefix is treated as an alias resolved by claude-<id>-.
+    monkeypatch.setitem(runner.CLAUDE_MODELS, "opus", ("opus", "low"))
+    capsys.readouterr()
+    assert runner.main(["ask", "--model", "opus", "--repo", str(repo), "--brief", str(brief), "--json"]) == 0
+    alias_meta = json.loads(capsys.readouterr().out)["meta"]
+    assert alias_meta["state"] == "ok"
+    assert (alias_meta["model"], alias_meta["effort"]) == ("claude-opus-5-5", "low")
+
+    # provider_pool reads AUDIT_MODELS and CLAUDE_MODELS directly.
+    monkeypatch.setitem(runner.AUDIT_MODELS, "custom-audit", ("gpt-9-audit", "high"))
+    monkeypatch.setitem(runner.CLAUDE_MODELS, "custom-claude", ("claude-custom-1", "high"))
+    assert runner.provider_pool("audit", "custom-audit") == "codex"
+    assert runner.provider_pool("ask", "custom-claude") == "claude"
+
+
+def test_worker_lane_help_uses_worker_models():
+    sol_id, sol_effort = runner.WORKER_MODELS["sol"]
+    neon_id, neon_effort = runner.WORKER_MODELS["neon"]
+    assert f"{sol_id} ({sol_effort})" in runner.LANE_HELP["sol"]
+    assert "implements in its own worktree and returns result.patch" in runner.LANE_HELP["sol"]
+    assert f"{neon_id} ({neon_effort})" in runner.LANE_HELP["neon"]
+    assert "the default implementer, works in its own worktree in agy's native harness" in runner.LANE_HELP["neon"]
+
+
+def test_verify_agy_requires_effort_suffix_in_slug(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_RUN_AGY_HOME", str(tmp_path / "agy"))
+
+    def run_verify(name, slug, effort):
+        run = tmp_path / name
+        (run / "child").mkdir(parents=True)
+        conversation = "5106b5e4-d476-45c4-82fc-4ed1523ba1c8"
+        logs = tmp_path / "agy/brain" / conversation / ".system_generated/logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        records = [{"type": "PLANNER_RESPONSE", "model": slug, "tool_calls": [{"name": "finish", "args": {}}]}]
+        (logs / "transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+        (run / "events.jsonl").write_text(json.dumps({
+            "conversation_id": conversation, "status": "SUCCESS", "structured_output": {"summary": "ok"},
+        }))
+        meta = {"lane": "ask", "model": slug, "effort": effort, "child": {}}
+        with runner.pin_directory(run) as directory:
+            return runner.verify_agy(directory, meta), meta
+
+    # Matching slug lacking the -<effort> suffix fails effort_ok with an issue.
+    missing, missing_meta = run_verify("run-no-suffix", "gemini-4-neon", "high")
+    assert missing["model_ok"] is True
+    assert missing["effort_ok"] is False
+    assert missing_meta["child"]["transcript_verified"] is False
+    assert any("effort" in issue for issue in missing["issues"])
+
+    # Matching slug carrying a different effort suffix also fails effort_ok.
+    wrong, wrong_meta = run_verify("run-wrong-suffix", "gemini-4-neon-low", "high")
+    assert wrong["model_ok"] is True
+    assert wrong["effort_ok"] is False
+    assert wrong_meta["child"]["transcript_verified"] is False
+    assert any("effort" in issue for issue in wrong["issues"])
+
+    # The real pinned slug passes.
+    real_slug, real_effort = runner.AGY_MODELS["neon"]
+    ok, ok_meta = run_verify("run-real-slug", real_slug, real_effort)
+    assert ok["model_ok"] is True and ok["effort_ok"] is True
+    assert ok["issues"] == []
+    assert ok_meta["child"]["transcript_verified"] is True
+
+
+def test_agent_quota_json_includes_raw_agy_buckets_unrounded(monkeypatch, capsys):
+    usage = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": 0.8719227313995361,
+                                "reset_time": "2026-12-16T17:45:27Z",
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.9355595707893372,
+                                "reset_time": "2026-12-10T03:45:27Z",
+                            },
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 1},
+                        ],
+                    },
+                ]
+            },
+        },
+    }
+    monkeypatch.setattr(quota.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(usage), ""))
+    monkeypatch.delenv("AGENT_LOCAL_ONLY", raising=False)
+    assert quota.main(["--json"]) == 0
+    agy = json.loads(capsys.readouterr().out)["agy"]
+    assert agy["gemini"] == {
+        "seven_day": 12.9,
+        "seven_day_resets_at": "2026-12-16T17:45:27Z",
+        "five_hour": 6.5,
+        "five_hour_resets_at": "2026-12-10T03:45:27Z",
+    }
+    assert agy["buckets"] == [
+        {
+            "group": "Gemini Models",
+            "id": "gemini-weekly",
+            "window": "weekly",
+            "remaining_fraction": 0.8719227313995361,
+            "reset_time": "2026-12-16T17:45:27Z",
+        },
+        {
+            "group": "Gemini Models",
+            "id": "gemini-5h",
+            "window": "5h",
+            "remaining_fraction": 0.9355595707893372,
+            "reset_time": "2026-12-10T03:45:27Z",
+        },
+        {
+            "group": "Claude and GPT models",
+            "id": "3p-weekly",
+            "window": "weekly",
+            "remaining_fraction": 1,
+            "reset_time": None,
+        },
+        {
+            "group": "Claude and GPT models",
+            "id": "3p-5h",
+            "window": "5h",
+            "remaining_fraction": 1,
+            "reset_time": None,
+        },
+    ]
+
+    # When agy is skipped (AGENT_LOCAL_ONLY=1), buckets is [].
+    monkeypatch.setenv("AGENT_LOCAL_ONLY", "1")
+    assert quota.main(["--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["agy"] == {"buckets": []}
+
+    # When agy is unknown (failed /usage), buckets is [].
+    monkeypatch.delenv("AGENT_LOCAL_ONLY", raising=False)
+    monkeypatch.setattr(quota.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "boom"))
+    assert quota.main(["--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["agy"] == {"buckets": []}

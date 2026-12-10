@@ -119,6 +119,9 @@ CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "hig
 # Neon runs the unmodified Antigravity CLI in print mode on Tucker's sign-in, which Google's terms
 # (clause 6, 2026-12-01) allow as a subagent of another harness. The slug carries the effort.
 AGY_MODELS = {"neon": ("gemini-4-neon-high", "high")}
+CLAUDE_MODELS = {"opus": ("claude-opus-5-5", "high"), "fable": ("fable", "high")}
+WORKER_MODELS = {"sol": ("gpt-6.2-sol", "high"), "neon": ("gemini-4-neon-high", "high")}
+AUDIT_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high")}
 # agy runs in its native harness: its default prompt, the repo or worktree as its workspace (so the repo's
 # AGENTS.md loads, as for Sol), and Google's full CLI toolset (the migrate-agent-settings skill's "all tools"
 # list) minus subagent spawning, through the agent-run-consult and agent-run-worker agents chezmoi installs in
@@ -2570,7 +2573,7 @@ def capture_patch(worktree, base, run, *, deadline=None, cancelled=None):
 def provider_pool(lane, model=None):
     if lane == "sol" and model in (None, "sol"):
         return "codex"
-    if lane == "audit" and model in (None, "sol", "astra"):
+    if lane == "audit" and (model is None or model in AUDIT_MODELS):
         return "codex"
     if lane == "local" and model in (None, "local"):
         return "local"
@@ -2579,7 +2582,7 @@ def provider_pool(lane, model=None):
     if lane == "ask":
         if model in CODEX_MODELS:
             return "codex"
-        if model in ("opus", "fable"):
+        if model in CLAUDE_MODELS:
             return "claude"
         if model in AGY_MODELS:
             return "agy"
@@ -3520,7 +3523,10 @@ def verify_claude(run, meta, cwd):
             transcript = matches[0] if len(matches) == 1 else transcript
         if transcript.is_file():
             meta["child"]["transcript_path"] = str(transcript.resolve())
-            if meta["model"] == "fable":
+            claude_aliases = {model_id for model_id, _ in CLAUDE_MODELS.values()
+                              if isinstance(model_id, str) and model_id and not model_id.startswith("claude-")}
+            if meta["model"] in claude_aliases:
+                prefix = f"claude-{meta['model']}-"
                 models = set()
                 for record in jsonl(transcript, verification["issues"]):
                     if record.get("type") == "assistant":
@@ -3529,7 +3535,7 @@ def verify_claude(run, meta, cwd):
                             models.add(model)
                     elif record.get("type") == "api-request":
                         models.add(record.get("params", {}).get("model"))
-                if len(models) == 1 and isinstance(next(iter(models)), str) and next(iter(models)).startswith("claude-fable-"):
+                if len(models) == 1 and isinstance(next(iter(models)), str) and next(iter(models)).startswith(prefix):
                     meta["model"] = models.pop()
         else:
             verification["issues"].append("Claude transcript not found by session id")
@@ -3847,7 +3853,12 @@ def verify_agy(run, meta):
     verification["model_ok"] = bool(models) and all(m == meta["model"] for m in models)
     if not verification["model_ok"]:
         issues.append("agy planner model mismatch or no planner response")
-    verification["effort_ok"] = verification["model_ok"]
+    effort = meta.get("effort")
+    slug_has_effort = (isinstance(meta.get("model"), str) and isinstance(effort, str)
+                       and bool(effort) and meta["model"].endswith(f"-{effort}"))
+    verification["effort_ok"] = verification["model_ok"] and slug_has_effort
+    if not slug_has_effort:
+        issues.append("agy slug does not carry the pinned effort")
     verification["tools_ok"] = verification["sandbox_ok"] = tools_ok
     if verification["spawned_subagents"]:
         issues.append("worker spawned subagents")
@@ -5294,15 +5305,15 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     if omp:
         validate_local_schema(schema)
     if lane == "audit":
-        model, effort = CODEX_MODELS[args.model]
+        model, effort = AUDIT_MODELS[args.model]
     elif lane == "sol":
-        model, effort = CODEX_MODELS["sol"][0], "high"
+        model, effort = WORKER_MODELS["sol"]
     else:
         model, effort = ("vllm", "medium")
     harness = "omp" if omp else "codex"
     sandbox = "workspace-write" if lane == "sol" else "read-only"
     if lane == "neon":
-        model, effort = AGY_MODELS["neon"]
+        model, effort = WORKER_MODELS["neon"]
         harness, sandbox = "agy", "agy-sandbox"
     if lane == "ask":
         if args.model in CODEX_MODELS:
@@ -5312,9 +5323,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             harness, sandbox = "agy", "agy-sandbox"
             if not (isinstance(schema, dict) and schema.get("type") == "object"):
                 raise ValueError("neon needs a schema whose root is a JSON object")
-        elif pool == "claude":
-            model = "claude-opus-5-5" if args.model == "opus" else "fable"
-            effort, harness, sandbox = "high", "claude", "tool-allowlist"
+        elif args.model in CLAUDE_MODELS:
+            model, effort = CLAUDE_MODELS[args.model]
+            harness, sandbox = "claude", "tool-allowlist"
     if omp:
         sandbox = "bwrap"
     if harness == "codex":
@@ -7446,10 +7457,11 @@ def nonnegative(value):
 
 
 LANE_HELP = {
-    "sol": "GPT-6.2 Sol (high) implements in its own worktree and returns result.patch: when Neon's pool is full or "
-           "Neon failed the check",
-    "neon": "Gemini 4 Neon (high), the default implementer, works in its own worktree in agy's native harness "
-            "(commands in agy's sandbox without network), runs the acceptance check itself and returns result.patch",
+    "sol": f"{WORKER_MODELS['sol'][0]} ({WORKER_MODELS['sol'][1]}) implements in its own worktree and returns "
+           "result.patch: when Neon's pool is full or Neon failed the check",
+    "neon": f"{WORKER_MODELS['neon'][0]} ({WORKER_MODELS['neon'][1]}), the default implementer, works in its own "
+            "worktree in agy's native harness (commands in agy's sandbox without network), runs the acceptance check "
+            "itself and returns result.patch",
     "local": "the nous model implements in its own worktree (read/edit/write/grep/glob, no process execution) and "
              "returns result.patch: zero-cloud work only (low success record). Its model and effort "
              "evidence is worker-writable, not independent attestation; from a cloud session it is cheap compute, not "
@@ -7498,7 +7510,7 @@ def main(argv=None):
         if lane != "local":
             sub.add_argument("--ignore-quota", action="store_true", help="skip the cloud quota check")
         if lane == "audit":
-            sub.add_argument("--model", choices=["sol", "astra"], default="sol",
+            sub.add_argument("--model", choices=[*AUDIT_MODELS], default="sol",
                              help="audit model: sol; astra after a Sol provider safety refusal survives one neutral reword")
             sub.add_argument("--packet", required=True)
             sub.add_argument("--candidate", required=True)
@@ -7514,7 +7526,7 @@ def main(argv=None):
         if lane != "audit":
             sub.add_argument("--name")
         if lane == "ask":
-            sub.add_argument("--model", required=True, choices=[*CODEX_MODELS, *AGY_MODELS, "opus", "fable", "local"])
+            sub.add_argument("--model", required=True, choices=[*CODEX_MODELS, *AGY_MODELS, *CLAUDE_MODELS, "local"])
             sub.add_argument("--schema")
             sub.add_argument("--add-dir", action="append", default=[], metavar="DIR",
                              help="extra readable directory (repeatable). Claude and Codex consults read only "

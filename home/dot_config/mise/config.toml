@@ -13,9 +13,9 @@ go = "1.27.3"
 # Coding harness pins are checked by check_baseline.py.
 # The OMP pin must match omp-baseline-manifest.tsv.
 "github:can1357/oh-my-pi" = "18.16.0"
-codex = "0.166.0"
+codex = "0.175.0"
 # Director harness; settings.json disables its self-updater so this pin holds.
-"npm:@anthropic-ai/claude-code" = "2.1.319"
+"npm:@anthropic-ai/claude-code" = "2.1.337"
 herdr = "0.9.5"
 opencode = "1.19.5"
 

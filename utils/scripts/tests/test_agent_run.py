@@ -256,6 +256,22 @@ FAKE_CLI = r'''#!/usr/bin/env python3
 import json, os, pathlib, signal, sys, time, tomllib
 args = sys.argv[1:]
 mode = os.environ.get("FAKE_MODE", "ok")
+if pathlib.Path(sys.argv[0]).name == "agy" and args == ["login", "--status"]:
+    state = pathlib.Path(os.environ.get("FAKE_AGY_SIGN_IN", "/nonexistent"))
+    state = state.read_text().strip() if state.is_file() else "in"
+    with open(os.environ["FAKE_QUOTA_CALLED"] + ".status", "a") as log:
+        log.write(f"{state} cwd={os.getcwd()} child={os.environ.get('AGENT_RUN_CHILD')}\n")
+    if state == "out":
+        sys.exit(print("Error: not signed in; run 'antigravity login' to sign in", file=sys.stderr) or 1)
+    if state == "empty":
+        sys.exit(print("Error: failed to load saved credentials: read /x/\x1b[2Jtoken: is a directory", file=sys.stderr) or 1)
+    if state == "offline":  # signed in, but Google is unreachable
+        sys.exit(print("Error: could not verify saved credentials: network is unreachable", file=sys.stderr) or 1)
+    if state == "missing":  # the wrapper before `mise install`
+        sys.exit(print("agy: the antigravity CLI is not installed; run: mise install http:antigravity", file=sys.stderr) or 127)
+    if state == "crash":  # any other failure
+        sys.exit(print("panic: runtime error", file=sys.stderr) or 2)
+    sys.exit(print("Signed in as someone@example.com (Google OAuth).") or 0)
 prompt = sys.stdin.read()
 audit = None
 if "Candidate: " in prompt:
@@ -386,10 +402,14 @@ if pathlib.Path(sys.argv[0]).name == "agy":
     (logs / "transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
     result = {"paths": [], "checks_run": [], "summary": "fake Neon consult", "blockers": []}
     out = {"conversation_id": conversation, "status": "SUCCESS", "structured_output": result, "usage": {"total_tokens": 3}}
-    if mode == "agy-error":
-        out = {"conversation_id": conversation, "status": "ERROR", "error": "quota exhausted"}
+    errors = {"agy-error": {"error": "quota exhausted"},
+              "agy-auth-error": {"error": "authentication failed or timed out"},
+              "agy-invalid-grant": {"error": "oauth2: invalid_grant"},
+              "agy-unauthenticated": {"error": "request failed", "finished_reason": "UNAUTHENTICATED"}}
+    if mode in errors:
+        out = {"conversation_id": conversation, "status": "ERROR", **errors[mode]}
     print(json.dumps(out))
-    sys.exit(3 if mode == "agy-error" else 0)
+    sys.exit(3 if mode in errors else 0)
 if pathlib.Path(sys.argv[0]).name == "omp-local":
     pathlib.Path("keep.txt").write_text("local worker edit\n")
     session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -5325,6 +5345,10 @@ def test_neon_ask_runs_agy_read_only_with_a_transcript_receipt(environment):
     assert meta["verification"]["model_ok"] and meta["verification"]["sandbox_ok"]
     assert meta["verification"]["attestation_evidence"] == "transcript"
     assert json.loads((run / "result.json").read_text())["summary"] == "fake Neon consult"
+    assert Path(env["FAKE_QUOTA_CALLED"] + ".status").read_text().startswith("in ")  # the preflight ran signed in
+    assert not any("someone@example.com" in f.read_text(errors="ignore")
+                   for f in [*run.rglob("*"), Path(env["AGENT_RUN_HOME"]) / "index.jsonl"] if f.is_file())
+    assert "someone@example.com" not in p.stdout + p.stderr
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
     args = called["args"]
     assert args[args.index("--model") + 1] == "gemini-4-neon-high" and "--sandbox" in args
@@ -5353,6 +5377,88 @@ def test_neon_receipt_fails_closed(environment, mode, issue):
     assert p.returncode == 1
     _, meta = last_run(environment)
     assert meta["state"] == "unverified" and any(i.startswith(issue) for i in meta["verification"]["issues"])
+
+
+@pytest.mark.parametrize("lane", ["ask", "neon"])
+def test_neon_signed_out_fails_before_quota_and_slot(environment, repo, lane):
+    env, brief = environment
+    state = brief.with_name("sign-in")
+    state.write_text("out\n")
+    env["FAKE_AGY_SIGN_IN"] = str(state)
+    args = ("ask", "--model", "neon") if lane == "ask" else ("neon", "--repo", repo)
+    p = invoke(environment, *args, "--brief", brief, cwd=brief.parent)
+    assert p.returncode == 1 and "agy is not signed in on" in p.stderr and "`agy login`" in p.stderr
+    assert "(Error: not signed in): run `agy login`" in p.stderr and "antigravity login" not in p.stderr
+    assert ("`agent-run sol`" if lane == "neon" else "another --model") in p.stderr
+    status = Path(env["FAKE_QUOTA_CALLED"] + ".status").read_text().splitlines()
+    assert status == [f"out cwd={Path(env['HOME']).resolve()} child=1"]
+    assert not Path(env["FAKE_CALLED"]).exists() and not Path(env["FAKE_QUOTA_CALLED"]).exists()
+    assert not Path(env["AGENT_RUN_HOME"]).exists() or not any(Path(env["AGENT_RUN_HOME"]).iterdir())
+
+
+def test_neon_unreadable_sign_in_is_refused_with_agys_reason(environment):
+    env, brief = environment
+    state = brief.with_name("sign-in")
+    state.write_text("empty\n")
+    env["FAKE_AGY_SIGN_IN"] = str(state)
+    p = invoke(environment, "ask", "--model", "neon", "--brief", brief)
+    assert p.returncode == 1 and "failed to load saved credentials" in p.stderr and "`agy login`" in p.stderr
+    assert "\x1b" not in p.stderr and not Path(env["FAKE_CALLED"]).exists()
+
+
+def test_neon_without_the_pinned_agy_names_the_install(environment):
+    env, brief = environment
+    sign_in = brief.with_name("sign-in")
+    sign_in.write_text("missing\n")
+    env["FAKE_AGY_SIGN_IN"] = str(sign_in)
+    p = invoke(environment, "ask", "--model", "neon", "--brief", brief)
+    assert p.returncode == 1 and "agy: the antigravity CLI is not installed, or choose another --model" in p.stderr
+    assert not Path(env["FAKE_CALLED"]).exists() and not Path(env["FAKE_QUOTA_CALLED"]).exists()
+
+
+@pytest.mark.parametrize("state", ["offline", "crash"])
+def test_neon_runs_when_agy_cannot_report_its_sign_in(environment, state):
+    env, brief = environment
+    sign_in = brief.with_name("sign-in")
+    sign_in.write_text(state + "\n")
+    env["FAKE_AGY_SIGN_IN"] = str(sign_in)
+    p = invoke(environment, "ask", "--model", "neon", "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert last_run(environment)[1]["state"] == "ok"
+
+
+def test_neon_sign_in_rechecked_after_waiting_for_a_slot(environment):
+    env, brief = environment
+    root = Path(env["AGENT_RUN_HOME"])
+    state = brief.with_name("sign-in")
+    state.write_text("in\n")
+    env["FAKE_AGY_SIGN_IN"] = str(state)
+    locks = [runner.acquire_slot(root, "agy") for _ in range(runner.SLOT_POOLS["agy"])]
+    command = [sys.executable, str(RUN), "ask", "--model", "neon", "--wait", "10", "--brief", str(brief)]
+    proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert "queued for an agy slot" in proc.stderr.readline()
+        state.write_text("out\n")
+        locks.pop().close()
+        out, err = proc.communicate(timeout=20)
+        assert proc.returncode == 1 and "agy is not signed in on" in err, out + err
+        assert not Path(env["FAKE_CALLED"]).exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+        for lock in locks:
+            lock.close()
+
+
+@pytest.mark.parametrize("mode", ["agy-auth-error", "agy-invalid-grant", "agy-unauthenticated"])
+def test_neon_auth_failure_names_the_sign_in_fix(environment, mode):
+    env, brief = environment
+    env["FAKE_MODE"] = mode
+    p = invoke(environment, "ask", "--model", "neon", "--brief", brief)
+    assert p.returncode == 1
+    _, meta = last_run(environment)
+    assert any("`agy login`" in i for i in meta["verification"]["issues"])
 
 
 def test_neon_receipt_ignores_refusal_text_and_strips_terminal_controls(tmp_path, monkeypatch, capsys):

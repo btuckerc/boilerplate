@@ -3570,6 +3570,35 @@ def agy_private():
     return list(dict.fromkeys(p.resolve() for p in (Path.home() / ".gemini", agy_home())))
 
 
+AGY_LOGIN = "run `agy login` once in an interactive terminal on this host"
+AGY_AUTH_ERRORS = ("authenticat", "invalid_grant", "not signed in", "not logged in")
+# What `agy login --status` says when the host has no usable sign-in. It also exits 1 when it cannot reach Google
+# to verify a saved sign-in ("could not verify saved credentials"), which is not a reason to refuse.
+AGY_SIGNED_OUT = ("not signed in", "failed to load saved credentials", "invalid_grant")
+
+
+def refuse_agy_signed_out(lane):
+    """Fail before quota and slot when agy cannot run here for want of a sign-in or an install: headless agy
+    cannot sign in and only reports an authentication failure after taking a slot. `agy login --status` (1.5.28+,
+    the mise pin) checks agy's own store (a file, or the macOS Keychain) and exits 0 when signed in, 1 otherwise.
+    Only an exit 1 that names a missing, unreadable or revoked sign-in, or the wrapper's exit 127 for a missing
+    install, refuses; anything else (no network, a timeout) admits the run, and verify_agy names the fix if agy
+    then fails to sign in. Only the exit status and agy's first error line are used; its signed-in output (the
+    account) is never kept."""
+    try:
+        status = subprocess.run(["agy", "login", "--status"], cwd=Path.home(), env=child_env(),
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return
+    said = next((line.strip() for line in status.stderr.splitlines() if line.strip()), "")
+    said = re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", said.split(";")[0])[:300]  # agy appends its own login command
+    other = "run `agent-run sol` instead" if lane == "neon" else "choose another --model"
+    if status.returncode == 127 and said.startswith("agy:"):
+        raise ValueError(f"{said}, or {other}")
+    if status.returncode == 1 and any(marker in said.lower() for marker in AGY_SIGNED_OUT):
+        raise ValueError(f"agy is not signed in on {socket.gethostname()} ({said}): {AGY_LOGIN}, or {other}")
+
+
 def refuse_agy_private(path):
     """Every lane: no director-named input that resolves into agy's folders (its OAuth token among them)
     is read by the runner or offered to a worker."""
@@ -3813,6 +3842,9 @@ def verify_agy(run, meta):
     if data.get("status") != "SUCCESS" or data.get("finished_reason"):
         meta["error"] = str(data.get("error") or data.get("finished_reason") or data.get("status"))
         issues.append("agy reported failure: " + meta["error"])
+    reported = " ".join(str(data.get(key) or "") for key in ("error", "finished_reason", "status")).lower()
+    if any(marker in reported for marker in AGY_AUTH_ERRORS):
+        issues.append(f"agy's sign-in on {socket.gethostname()} failed or expired: {AGY_LOGIN}")
     if "structured_output" not in data:
         issues.append("agy structured_output absent")
     else:
@@ -5254,6 +5286,8 @@ def launch(args):
         raise BudgetError(f"--timeout {num(args.timeout)} + --wait {num(args.wait)} exceeds {CLAUDE_BUDGET} s; "
                           "Claude Code can stop background Bash at 7200 s")
     args.budget_end = time.monotonic() + CLAUDE_BUDGET if bash_bound else None
+    if pool == "agy":
+        refuse_agy_signed_out(args.lane)
     repo = prepare(args, root, pool)
     check_quota = pool != "local" and not args.ignore_quota
     quota = quota_admitted(pool) if check_quota else True
@@ -5275,7 +5309,9 @@ def launch(args):
         return 75
     queued_seconds = time.monotonic() - queue_started if waited else 0
     with slot:
-        if waited:  # recheck the repository as it is now
+        if waited:  # recheck the repository and sign-in as they are now
+            if pool == "agy":
+                refuse_agy_signed_out(args.lane)
             repo = prepare(args, root, pool)
             if check_quota and quota_admitted(pool, note_unknown=quota is not None) is False:
                 return 77
@@ -7458,7 +7494,7 @@ def nonnegative(value):
 
 LANE_HELP = {
     "sol": f"{WORKER_MODELS['sol'][0]} ({WORKER_MODELS['sol'][1]}) implements in its own worktree and returns "
-           "result.patch: when Neon's pool is full or Neon failed the check",
+           "result.patch: when agent-run refuses Neon or Neon failed the check",
     "neon": f"{WORKER_MODELS['neon'][0]} ({WORKER_MODELS['neon'][1]}), the default implementer, works in its own "
             "worktree in agy's native harness (commands in agy's sandbox without network), runs the acceptance check "
             "itself and returns result.patch",

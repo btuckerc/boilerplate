@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Shared alert-mail CLI: send plain-text alert emails via SMTP STARTTLS."""
+from __future__ import annotations
+
+import argparse
+from email.message import EmailMessage
+from email.utils import formataddr
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import smtplib
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, TextIO, Tuple
+
+PROG = "alert-mail"
+DEFAULT_TO = "btuckercraig@gmail.com"
+DEFAULT_SMTP_HOST = "smtp.gmail.com"
+DEFAULT_SMTP_PORT = 587
+SMTP_TIMEOUT = 30
+OP_SECRET_ITEM = "gmail-bot-smtp"
+OP_SECRET_TIMEOUT = 15
+
+DURATION_RE = re.compile(r"^(\d+)([smhd]?)$")
+DURATION_MULTIPLIERS: Dict[str, int] = {
+    "": 1,
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+}
+SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+
+HELP_EPILOG = """credentials (first complete pair wins; partial pairs combine in order):
+  1. SMTP_USER and SMTP_PASS environment variables
+  2. op-secret field gmail-bot-smtp username / password (if op-secret is on PATH)
+  3. $SMTP_ENV, else ~/homelab/media-users/secrets/smtp.env (KEY=VALUE)
+
+environment:
+  ALERT_TO              default recipient address
+  SMTP_HOST / SMTP_PORT SMTP server (default: smtp.gmail.com:587, STARTTLS, 30s timeout)
+  SMTP_ENV              path to KEY=VALUE credentials file
+  XDG_STATE_HOME        state dir for --once-per stamps (default: ~/.local/state)
+
+exit codes:
+  0  sent or suppressed
+  1  send failed
+  2  usage error
+  3  no credentials found
+"""
+
+
+class CliError(Exception):
+    """Expected user-facing error with a process exit code."""
+
+    def __init__(self, message: str, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.message = message
+        self.exit_code = exit_code
+
+
+class _Parser(argparse.ArgumentParser):
+    def __init__(
+        self,
+        *args: Any,
+        out_stream: TextIO,
+        err_stream: TextIO,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._out_stream = out_stream
+        self._err_stream = err_stream
+
+    def _print_message(self, message: str, file: Optional[TextIO] = None) -> None:
+        if not message:
+            return
+        target = self._out_stream if file is sys.stdout else self._err_stream
+        target.write(message)
+
+
+def short_hostname() -> str:
+    raw = socket.gethostname().strip()
+    return raw.split(".", 1)[0] if raw else "unknown"
+
+
+def _one_line(text: str, limit: int = 300) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) > limit:
+        return collapsed[: limit - 3] + "..."
+    return collapsed
+
+
+def _redact(text: str, secret: Optional[str]) -> str:
+    if secret and len(secret) >= 4 and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _home_dir(env: Mapping[str, str]) -> Path:
+    home = env.get("HOME", "").strip()
+    return Path(home) if home else Path.home()
+
+
+def _expand_path(raw: str, env: Mapping[str, str]) -> Path:
+    if raw == "~":
+        return _home_dir(env)
+    if raw.startswith("~/"):
+        return _home_dir(env) / raw[2:]
+    return Path(os.path.expanduser(raw))
+
+
+def default_smtp_env_file(env: Mapping[str, str]) -> Path:
+    custom = env.get("SMTP_ENV", "").strip()
+    if custom:
+        return _expand_path(custom, env)
+    return _home_dir(env) / "homelab" / "media-users" / "secrets" / "smtp.env"
+
+
+def state_dir(env: Mapping[str, str]) -> Path:
+    xdg = env.get("XDG_STATE_HOME", "").strip()
+    base = _expand_path(xdg, env) if xdg else (_home_dir(env) / ".local" / "state")
+    return base / PROG
+
+
+def parse_duration(raw: str) -> int:
+    text = raw.strip()
+    match = DURATION_RE.match(text)
+    if not match:
+        raise CliError(
+            f"{PROG}: invalid duration {raw!r} (expected N, Ns, Nm, Nh, or Nd)",
+            exit_code=2,
+        )
+    amount = int(match.group(1))
+    if amount <= 0:
+        raise CliError(
+            f"{PROG}: duration must be positive: {raw!r}",
+            exit_code=2,
+        )
+    return amount * DURATION_MULTIPLIERS[match.group(2)]
+
+
+def parse_once_per(spec: str) -> Tuple[str, int]:
+    key, sep, dur_str = spec.rpartition(":")
+    if not sep or not key.strip():
+        raise CliError(
+            f"{PROG}: invalid --once-per {spec!r} (expected KEY:DUR)",
+            exit_code=2,
+        )
+    seconds = parse_duration(dur_str)
+    return key.strip(), seconds
+
+
+def sanitize_key(key: str) -> str:
+    if SAFE_KEY_RE.match(key) and ".." not in key:
+        return f"{key}.stamp"
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", key).strip("._-")[:80]
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    if cleaned:
+        return f"{cleaned}-{digest}.stamp"
+    return f"key-{digest}.stamp"
+
+
+def _strip_quotes(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def parse_env_file(path: Path) -> Dict[str, str]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    result: Dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        k = key.strip()
+        v = _strip_quotes(value.strip())
+        if k:
+            result[k] = v
+    return result
+
+
+def _query_op_secret(
+    op_secret_bin: str,
+    field: str,
+    env: Mapping[str, str],
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> Tuple[Optional[str], bool]:
+    """Return (value_or_none, fatal_skip_remaining)."""
+    try:
+        proc = run_cmd(
+            [op_secret_bin, "field", OP_SECRET_ITEM, field],
+            capture_output=True,
+            text=True,
+            timeout=OP_SECRET_TIMEOUT,
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, True
+    if proc.returncode != 0:
+        return None, False
+    val = (proc.stdout or "").strip()
+    return (val or None), False
+
+
+def resolve_credentials(
+    env: Mapping[str, str],
+    *,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> Optional[Tuple[str, str]]:
+    user = env.get("SMTP_USER", "").strip() or None
+    password = env.get("SMTP_PASS", "").strip() or None
+    if user and password:
+        return user, password
+
+    path_var = env.get("PATH", "")
+    op_secret_bin = shutil.which("op-secret", path=path_var) if path_var else None
+    if op_secret_bin:
+        skip = False
+        if not user:
+            user, skip = _query_op_secret(op_secret_bin, "username", env, run_cmd=run_cmd)
+        if not password and not skip:
+            password, _ = _query_op_secret(op_secret_bin, "password", env, run_cmd=run_cmd)
+        if user and password:
+            return user, password
+
+    env_path = default_smtp_env_file(env)
+    if env_path.is_file():
+        file_vals = parse_env_file(env_path)
+        if not user:
+            user = file_vals.get("SMTP_USER", "").strip() or None
+        if not password:
+            password = file_vals.get("SMTP_PASS", "").strip() or None
+        if user and password:
+            return user, password
+
+    return None
+
+
+def _validate_header_value(label: str, value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise CliError(f"{PROG}: {label} must not be empty", exit_code=2)
+    if "\r" in cleaned or "\n" in cleaned:
+        raise CliError(f"{PROG}: {label} must not contain newlines", exit_code=2)
+    return cleaned
+
+
+def read_body(stdin: TextIO, subject: str) -> str:
+    try:
+        is_tty = bool(stdin.isatty())
+    except (AttributeError, OSError):
+        is_tty = False
+    if is_tty:
+        return subject
+    raw = stdin.read()
+    if not raw or not raw.strip():
+        return subject
+    return raw.rstrip("\r\n")
+
+
+def compose_body(body: str, host: str) -> str:
+    return f"{body}\n\n-- sent by {PROG} on {host}\n"
+
+
+def build_message(
+    *,
+    from_name: str,
+    sender: str,
+    to_addr: str,
+    subject: str,
+    full_body: str,
+) -> EmailMessage:
+    msg = EmailMessage()
+    msg["From"] = formataddr((from_name, sender))
+    msg["To"] = to_addr
+    msg["Subject"] = subject
+    msg.set_content(full_body)
+    return msg
+
+
+def _parse_smtp_port(env: Mapping[str, str]) -> int:
+    raw = env.get("SMTP_PORT", "").strip()
+    if not raw:
+        return DEFAULT_SMTP_PORT
+    try:
+        port = int(raw)
+    except ValueError:
+        raise CliError(f"{PROG}: invalid SMTP_PORT: {raw!r}", exit_code=2)
+    if not (1 <= port <= 65535):
+        raise CliError(f"{PROG}: SMTP_PORT out of range: {port}", exit_code=2)
+    return port
+
+
+def _format_smtp_error(exc: Exception, secret: str) -> str:
+    if isinstance(exc, smtplib.SMTPResponseException):
+        err_bytes = exc.smtp_error
+        if isinstance(err_bytes, bytes):
+            detail = err_bytes.decode("utf-8", errors="replace")
+        else:
+            detail = str(err_bytes)
+        raw = f"SMTP {exc.smtp_code}: {detail}"
+    else:
+        raw = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+    return _one_line(_redact(raw, secret))
+
+
+def send_email(
+    msg: EmailMessage,
+    *,
+    smtp_host: str,
+    smtp_port: int,
+    smtp_user: str,
+    smtp_pass: str,
+    smtp_cls: Optional[Callable[..., Any]] = None,
+) -> None:
+    factory = smtplib.SMTP if smtp_cls is None else smtp_cls
+    try:
+        with factory(smtp_host, smtp_port, timeout=SMTP_TIMEOUT) as client:
+            client.ehlo()
+            client.starttls(context=ssl.create_default_context())
+            client.ehlo()
+            client.login(smtp_user, smtp_pass)
+            client.send_message(msg)
+    except (smtplib.SMTPException, OSError) as exc:
+        raise CliError(
+            f"{PROG}: send failed: {_format_smtp_error(exc, smtp_pass)}",
+            exit_code=1,
+        )
+
+
+def build_parser(out_stream: TextIO, err_stream: TextIO) -> argparse.ArgumentParser:
+    parser = _Parser(
+        prog=PROG,
+        usage=f"{PROG} [options] SUBJECT\n       {PROG} --test [options]",
+        description=(
+            "Send a plain-text alert email via SMTP STARTTLS.\n"
+            "Reads the message body from stdin; if stdin is a TTY or empty, uses SUBJECT."
+        ),
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        out_stream=out_stream,
+        err_stream=err_stream,
+    )
+    parser.add_argument(
+        "--test",
+        action="store_true",
+        help='send a test message ("alert-mail test from <host>")',
+    )
+    parser.add_argument(
+        "--to",
+        dest="to_addr",
+        metavar="ADDR",
+        default=None,
+        help=f"recipient (default: $ALERT_TO or {DEFAULT_TO})",
+    )
+    parser.add_argument(
+        "--from-name",
+        dest="from_name",
+        metavar="NAME",
+        default=None,
+        help='sender display name (default: "<short hostname> alert")',
+    )
+    parser.add_argument(
+        "--once-per",
+        dest="once_per",
+        metavar="KEY:DUR",
+        default=None,
+        help="suppress duplicates within DUR (N, Ns, Nm, Nh, Nd)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print composed message to stdout; no credentials, no network",
+    )
+    parser.add_argument(
+        "subject",
+        nargs="?",
+        metavar="SUBJECT",
+        default=None,
+        help="email subject line (omit with --test)",
+    )
+    return parser
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    stdin: Optional[TextIO] = None,
+    stdout: Optional[TextIO] = None,
+    stderr: Optional[TextIO] = None,
+    hostname: Optional[str] = None,
+    smtp_cls: Optional[Callable[..., Any]] = None,
+    run_cmd: Callable[..., Any] = subprocess.run,
+    now_fn: Optional[Callable[[], float]] = None,
+) -> int:
+    environ: Mapping[str, str] = os.environ if env is None else env
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
+
+    parser = build_parser(out_stream, err_stream)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+
+    try:
+        host = short_hostname() if hostname is None else hostname.strip().split(".", 1)[0]
+        if not host:
+            host = "unknown"
+
+        if args.test and args.subject is not None:
+            raise CliError(f"{PROG}: cannot pass both --test and SUBJECT", exit_code=2)
+        if not args.test and args.subject is None:
+            raise CliError(f"{PROG}: SUBJECT is required (or pass --test)", exit_code=2)
+
+        raw_subject = f"{PROG} test from {host}" if args.test else str(args.subject)
+        subject = _validate_header_value("subject", raw_subject)
+
+        if args.to_addr is not None:
+            to_addr = _validate_header_value("--to", args.to_addr)
+        else:
+            env_to = environ.get("ALERT_TO", "").strip()
+            to_addr = _validate_header_value("ALERT_TO", env_to) if env_to else DEFAULT_TO
+
+        if args.from_name is not None:
+            from_name = _validate_header_value("--from-name", args.from_name)
+        else:
+            from_name = _validate_header_value("from-name", f"{host} alert")
+
+        once_spec: Optional[Tuple[str, int]] = None
+        if args.once_per is not None:
+            once_spec = parse_once_per(args.once_per)
+
+        body = read_body(in_stream, subject)
+        full_body = compose_body(body, host)
+
+        if args.dry_run:
+            env_user = environ.get("SMTP_USER", "").strip()
+            sender_display = (
+                _validate_header_value("SMTP_USER", env_user)
+                if env_user
+                else "unknown sender"
+            )
+            from_header = formataddr((from_name, sender_display))
+            out_stream.write(
+                f"From: {from_header}\n"
+                f"To: {to_addr}\n"
+                f"Subject: {subject}\n"
+                f"\n"
+                f"{full_body}"
+            )
+            return 0
+
+        stamp_path: Optional[Path] = None
+        now = time.time() if now_fn is None else now_fn()
+        if once_spec is not None:
+            once_key, once_seconds = once_spec
+            stamp_path = state_dir(environ) / sanitize_key(once_key)
+            try:
+                mtime = stamp_path.stat().st_mtime
+            except OSError:
+                mtime = None
+            if mtime is not None and (now - mtime) < once_seconds:
+                out_stream.write(f"suppressed: {once_key}\n")
+                return 0
+
+        smtp_host = environ.get("SMTP_HOST", "").strip() or DEFAULT_SMTP_HOST
+        smtp_port = _parse_smtp_port(environ)
+
+        creds = resolve_credentials(environ, run_cmd=run_cmd)
+        if creds is None:
+            raise CliError(
+                f"{PROG}: no credentials found (set SMTP_USER/SMTP_PASS, "
+                f"configure op-secret {OP_SECRET_ITEM}, or create smtp.env)",
+                exit_code=3,
+            )
+        smtp_user, smtp_pass = creds
+        smtp_user = _validate_header_value("SMTP_USER", smtp_user)
+
+        msg = build_message(
+            from_name=from_name,
+            sender=smtp_user,
+            to_addr=to_addr,
+            subject=subject,
+            full_body=full_body,
+        )
+        send_email(
+            msg,
+            smtp_host=smtp_host,
+            smtp_port=smtp_port,
+            smtp_user=smtp_user,
+            smtp_pass=smtp_pass,
+            smtp_cls=smtp_cls,
+        )
+
+        if stamp_path is not None:
+            try:
+                stamp_path.parent.mkdir(parents=True, exist_ok=True)
+                stamp_path.touch()
+                if now_fn is not None:
+                    os.utime(stamp_path, (now, now))
+            except OSError as exc:
+                err_stream.write(
+                    f"{PROG}: warning: could not write stamp {stamp_path}: "
+                    f"{_one_line(exc.strerror or str(exc))}\n"
+                )
+
+        out_stream.write(f"sent: {subject}\n")
+        return 0
+    except CliError as exc:
+        err_stream.write(f"{exc.message}\n")
+        return exc.exit_code
+    except KeyboardInterrupt:
+        err_stream.write(f"{PROG}: interrupted\n")
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

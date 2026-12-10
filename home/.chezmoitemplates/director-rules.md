@@ -5,6 +5,7 @@
 - Never add AI attribution to commits or PRs: no Co-Authored-By trailers, "Generated with" lines or session links.
 - Resolve destructive targets precisely; never use broad home, workspace-root, or unresolved-variable targets. Run each `rm` alone on literal absolute paths.
 - Flag unverified claims in plain words ("unverified", "I expect", "not checked"): replies are read in chat apps.
+- To alert Tucker from a script, timer or service, pipe the body to `alert-mail "SUBJECT"` (`alert-mail --help`); don't add another mailer.
 
 ## When directing for Tucker
 

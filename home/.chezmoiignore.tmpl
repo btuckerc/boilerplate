@@ -203,6 +203,7 @@ Applications/Codex Third.app/**
 !.config/systemd/user/glkvm.service
 !.local/bin/nous-git-mirror
 !.local/bin/nous-disk-hygiene
+!.local/bin/vision-app-autoupdate
 !.config/systemd
 !.config/systemd/user
 !.config/systemd/user/nous-git-mirror.service
@@ -211,6 +212,8 @@ Applications/Codex Third.app/**
 !.config/systemd/user/nous-disk-hygiene.timer
 !.config/systemd/user/omp-chrome-reaper.service
 !.config/systemd/user/omp-chrome-reaper.timer
+!.config/systemd/user/vision-app-autoupdate.service
+!.config/systemd/user/vision-app-autoupdate.timer
 !.local/share
 !.local/share/decent-angl
 !.local/share/decent-angl/bin
@@ -234,10 +237,13 @@ hearth/**
 .local/share/decent-angl/bin/ideogram-worker.py
 .local/bin/nous-git-mirror
 .local/bin/nous-disk-hygiene
+.local/bin/vision-app-autoupdate
 .config/systemd/user/nous-git-mirror.service
 .config/systemd/user/nous-git-mirror.timer
 .config/systemd/user/nous-disk-hygiene.service
 .config/systemd/user/nous-disk-hygiene.timer
 .config/systemd/user/omp-chrome-reaper.service
 .config/systemd/user/omp-chrome-reaper.timer
+.config/systemd/user/vision-app-autoupdate.service
+.config/systemd/user/vision-app-autoupdate.timer
 {{- end }}

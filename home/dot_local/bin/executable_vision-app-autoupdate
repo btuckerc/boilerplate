@@ -1,0 +1,963 @@
+#!/usr/bin/env python3
+"""Nightly guarded auto-update of TrueNAS SCALE apps on Vision (Nextcloud, Immich)."""
+from __future__ import annotations
+
+import argparse
+import base64
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, TextIO, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PROG = "vision-app-autoupdate"
+DEFAULT_VISION_HOST = "10.77.78.122"
+DEFAULT_VISION_USER = "truenas_admin"
+
+JOB_POLL_INTERVAL_SECONDS = 10
+UPGRADE_JOB_TIMEOUT_SECONDS = 40 * 60
+STOP_JOB_TIMEOUT_SECONDS = 10 * 60
+START_JOB_TIMEOUT_SECONDS = 10 * 60
+ROLLBACK_JOB_TIMEOUT_SECONDS = 20 * 60
+
+HEALTH_POLL_INTERVAL_SECONDS = 15
+HEALTH_TIMEOUT_SECONDS = 15 * 60
+HEALTH_HTTP_TIMEOUT_SECONDS = 10
+
+PRUNE_RETENTION_DAYS = 14
+PRUNE_RETENTION_SECONDS = PRUNE_RETENTION_DAYS * 86400
+PRUNE_QUERY_LIMIT = 1000
+SNAPSHOT_PREFIX = "autoupdate-"
+
+API_TIMEOUT_SECONDS = 60
+ALERT_MAIL_TIMEOUT_SECONDS = 60
+ERROR_TEXT_LIMIT = 500
+
+SNAP_SAFE_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+
+
+class ApiError(Exception):
+    """Error communicating with or returned by the TrueNAS API."""
+
+
+class JobError(Exception):
+    """TrueNAS async job failed, aborted, or timed out."""
+
+
+@dataclass(frozen=True)
+class AppSpec:
+    name: str
+    snapshot_datasets: Tuple[str, ...]
+    restore_datasets: Tuple[str, ...]
+    health_url: str
+    health_check: Callable[[Any], bool]
+
+
+def _nextcloud_healthy(payload: Any) -> bool:
+    return (
+        isinstance(payload, dict)
+        and payload.get("installed") is True
+        and payload.get("maintenance") is False
+        and payload.get("needsDbUpgrade") is False
+    )
+
+
+def _immich_healthy(payload: Any) -> bool:
+    return isinstance(payload, dict) and payload == {"res": "pong"}
+
+
+APP_TABLE: Tuple[AppSpec, ...] = (
+    AppSpec(
+        name="nextcloud",
+        snapshot_datasets=(
+            "SSDs/pool/drive",
+            "SSDs/apps/nextcloud-pg",
+            "SSDs/ix-apps/app_mounts/nextcloud",
+        ),
+        restore_datasets=("SSDs/apps/nextcloud-pg",),
+        health_url="https://drive.weavedweb.com/status.php",
+        health_check=_nextcloud_healthy,
+    ),
+    AppSpec(
+        name="immich",
+        snapshot_datasets=(
+            "SSDs/pool/photos",
+            "SSDs/apps/immich-pg",
+            "SSDs/ix-apps/app_mounts/immich",
+        ),
+        restore_datasets=("SSDs/apps/immich-pg",),
+        health_url="https://photos.weavedweb.com/api/server/ping",
+        health_check=_immich_healthy,
+    ),
+)
+
+APPS_BY_NAME: Dict[str, AppSpec] = {spec.name: spec for spec in APP_TABLE}
+
+
+class _Parser(argparse.ArgumentParser):
+    def __init__(
+        self,
+        *args: Any,
+        out_stream: TextIO,
+        err_stream: TextIO,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._out_stream = out_stream
+        self._err_stream = err_stream
+
+    def _print_message(self, message: str, file: Optional[TextIO] = None) -> None:
+        if not message:
+            return
+        target = self._out_stream if file is sys.stdout else self._err_stream
+        target.write(message)
+
+
+def build_parser(out_stream: TextIO, err_stream: TextIO) -> argparse.ArgumentParser:
+    parser = _Parser(
+        prog=PROG,
+        description=(
+            "Nightly guarded auto-update of TrueNAS SCALE apps on Vision "
+            "(Nextcloud and Immich), with ZFS snapshots, HTTPS health checks, "
+            "automatic rollback on failure, and failure-only alert-mail notifications."
+        ),
+        out_stream=out_stream,
+        err_stream=err_stream,
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="show planned upgrades and snapshots without modifying TrueNAS or sending mail",
+    )
+    parser.add_argument(
+        "--app",
+        dest="apps",
+        action="append",
+        metavar="NAME",
+        default=None,
+        help="app to check/update (repeatable; default: nextcloud, immich)",
+    )
+    return parser
+
+
+def _redact(text: str, secrets: Sequence[str]) -> str:
+    result = text
+    for secret in secrets:
+        if secret and secret in result:
+            result = result.replace(secret, "[REDACTED]")
+    return result
+
+
+def _trim_text(text: Any, limit: int = ERROR_TEXT_LIMIT, secrets: Sequence[str] = ()) -> str:
+    cleaned = _redact(" ".join(str(text).split()), secrets)
+    if len(cleaned) > limit:
+        return cleaned[: limit - 3] + "..."
+    return cleaned
+
+
+def _safe_snap_component(value: str) -> str:
+    cleaned = SNAP_SAFE_RE.sub("_", value.strip())
+    return cleaned or "unknown"
+
+
+def format_snapshot_name(app_name: str, target_version: str, timestamp: float) -> str:
+    stamp = datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{SNAPSHOT_PREFIX}{app_name}-{_safe_snap_component(target_version)}-{stamp}"
+
+
+def make_api_client(
+    host: str,
+    user: str,
+    password: str,
+    *,
+    timeout: int = API_TIMEOUT_SECONDS,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> Callable[..., Any]:
+    auth_token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    secrets = (password, auth_token)
+    base_url = f"http://{host}/api/v2.0"
+
+    def call(method: str, path: str, data: Any = None) -> Any:
+        url = f"{base_url}/{path.lstrip('/')}"
+        body = json.dumps(data).encode("utf-8") if data is not None else None
+        headers = {
+            "Authorization": f"Basic {auth_token}",
+            "Content-Type": "application/json",
+        }
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers=headers,
+            method=method.upper(),
+        )
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else None
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                err_body = ""
+            detail = _trim_text(err_body, ERROR_TEXT_LIMIT, secrets)
+            msg = f"HTTP {exc.code} {method.upper()} {path}"
+            if detail:
+                msg = f"{msg}: {detail}"
+            raise ApiError(msg) from None
+        except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
+            raise ApiError(
+                f"{method.upper()} {path} failed: {_trim_text(exc, ERROR_TEXT_LIMIT, secrets)}"
+            ) from None
+
+    return call
+
+
+def default_http_get(
+    url: str,
+    timeout: int = HEALTH_HTTP_TIMEOUT_SECONDS,
+    *,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> Tuple[int, str]:
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = resp.getcode()
+            body = resp.read().decode("utf-8", errors="replace")
+            return int(status), body
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        return int(exc.code), body
+
+
+def wait_for_job(
+    api: Callable[..., Any],
+    job_id: Any,
+    *,
+    max_wait: float,
+    poll_interval: float = JOB_POLL_INTERVAL_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.time,
+    secrets: Sequence[str] = (),
+) -> Dict[str, Any]:
+    if not isinstance(job_id, int) or isinstance(job_id, bool):
+        raise JobError(f"unexpected job id: {_trim_text(job_id, 200, secrets)}")
+
+    start = now()
+    slept = 0.0
+    last_state = "UNKNOWN"
+
+    while True:
+        try:
+            jobs = api("GET", f"core/get_jobs?id={job_id}")
+        except Exception as exc:
+            raise JobError(
+                f"failed polling job {job_id}: {_trim_text(exc, ERROR_TEXT_LIMIT, secrets)}"
+            ) from None
+
+        if not isinstance(jobs, list) or not jobs or not isinstance(jobs[0], dict):
+            raise JobError(f"job {job_id} returned unexpected payload")
+
+        job = jobs[0]
+        state = str(job.get("state") or "")
+        last_state = state or "UNKNOWN"
+
+        if state == "SUCCESS":
+            return job
+        if state in ("FAILED", "ABORTED"):
+            raw_error = job.get("error")
+            if raw_error is None or str(raw_error).strip() == "":
+                raw_error = job.get("exc_info") or f"job {job_id} {state}"
+            err_text = _trim_text(raw_error, ERROR_TEXT_LIMIT, secrets)
+            raise JobError(f"job {job_id} {state}: {err_text}")
+
+        elapsed = max(now() - start, slept)
+        if elapsed >= max_wait:
+            raise JobError(
+                f"job {job_id} timed out after {int(max_wait)}s (last state: {last_state})"
+            )
+
+        wait_sec = min(poll_interval, max_wait - elapsed)
+        sleep(wait_sec)
+        slept += wait_sec
+
+
+def check_health_url(
+    app: AppSpec,
+    http_get: Callable[[str, int], Tuple[int, str]],
+    *,
+    timeout: int = HEALTH_HTTP_TIMEOUT_SECONDS,
+    secrets: Sequence[str] = (),
+) -> Tuple[bool, str]:
+    try:
+        status, body = http_get(app.health_url, timeout)
+    except Exception as exc:
+        return False, f"HTTP request failed: {_trim_text(exc, 200, secrets)}"
+
+    if status != 200:
+        return False, f"HTTP {status}"
+
+    try:
+        payload = json.loads(body)
+    except Exception as exc:
+        return False, f"invalid JSON: {_trim_text(exc, 200, secrets)}"
+
+    if app.health_check(payload):
+        return True, "ok"
+    return False, f"unhealthy JSON: {_trim_text(payload, 200, secrets)}"
+
+
+def wait_for_health(
+    app: AppSpec,
+    api: Callable[..., Any],
+    http_get: Callable[[str, int], Tuple[int, str]],
+    *,
+    max_wait: float = HEALTH_TIMEOUT_SECONDS,
+    poll_interval: float = HEALTH_POLL_INTERVAL_SECONDS,
+    http_timeout: int = HEALTH_HTTP_TIMEOUT_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.time,
+    secrets: Sequence[str] = (),
+) -> Tuple[bool, str]:
+    start = now()
+    slept = 0.0
+    last_reason = "not checked"
+
+    while True:
+        state_ok = False
+        try:
+            app_info = api("GET", f"app/id/{app.name}")
+            if isinstance(app_info, dict):
+                state = str(app_info.get("state") or "")
+                if state == "RUNNING":
+                    state_ok = True
+                else:
+                    last_reason = f"app state={state or 'UNKNOWN'}"
+            else:
+                last_reason = "app/id returned non-dict"
+        except Exception as exc:
+            last_reason = f"app/id error: {_trim_text(exc, 200, secrets)}"
+
+        if state_ok:
+            url_ok, url_reason = check_health_url(
+                app, http_get, timeout=http_timeout, secrets=secrets
+            )
+            if url_ok:
+                return True, "ok"
+            last_reason = f"health URL {url_reason}"
+
+        elapsed = max(now() - start, slept)
+        if elapsed >= max_wait:
+            return (
+                False,
+                f"health check timed out after {int(max_wait)}s (last: {last_reason})",
+            )
+
+        wait_sec = min(poll_interval, max_wait - elapsed)
+        sleep(wait_sec)
+        slept += wait_sec
+
+
+def send_alert_mail(
+    subject: str,
+    body: str,
+    *,
+    once_per: Optional[str] = None,
+    env: Mapping[str, str],
+    run: Callable[..., Any] = subprocess.run,
+    err_stream: TextIO = sys.stderr,
+    secrets: Sequence[str] = (),
+) -> None:
+    cmd = ["alert-mail", "--from-name", "Vision auto-update"]
+    if once_per:
+        cmd.extend(["--once-per", once_per])
+    cmd.append(subject)
+
+    safe_body = _redact(body, secrets)
+    safe_env = {k: v for k, v in env.items() if k != "TN_PASS"}
+
+    try:
+        proc = run(
+            cmd,
+            input=safe_body,
+            text=True,
+            capture_output=True,
+            timeout=ALERT_MAIL_TIMEOUT_SECONDS,
+            env=safe_env,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        err_stream.write(
+            f"{PROG}: alert-mail failed: {_trim_text(exc, 300, secrets)}\n"
+        )
+        return
+
+    if getattr(proc, "returncode", 0) != 0:
+        detail = _trim_text(
+            getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit {proc.returncode}",
+            300,
+            secrets,
+        )
+        err_stream.write(f"{PROG}: alert-mail exited {proc.returncode}: {detail}\n")
+
+
+def rollback_app(
+    app: AppSpec,
+    *,
+    old_version: str,
+    old_human: str,
+    target_version: str,
+    target_human: str,
+    snap_name: str,
+    fail_step: str,
+    fail_error: str,
+    api: Callable[..., Any],
+    http_get: Callable[[str, int], Tuple[int, str]],
+    sleep: Callable[[float], None],
+    now: Callable[[], float],
+    log: Callable[[str], None],
+    notify: Callable[..., None],
+    secrets: Sequence[str],
+) -> None:
+    results: List[str] = []
+    stopped = False
+
+    # 8a. Stop app (log and continue on failure)
+    log(f"{app.name}: rollback step a: stopping app")
+    try:
+        stop_job = api("POST", "app/stop", app.name)
+        wait_for_job(
+            api,
+            stop_job,
+            max_wait=STOP_JOB_TIMEOUT_SECONDS,
+            sleep=sleep,
+            now=now,
+            secrets=secrets,
+        )
+        stopped = True
+        results.append("a. app/stop: ok")
+        log(f"{app.name}: rollback step a: stopped")
+    except Exception as exc:
+        err = _trim_text(exc, ERROR_TEXT_LIMIT, secrets)
+        results.append(f"a. app/stop: failed ({err})")
+        log(f"{app.name}: rollback step a failed (continuing): {err}")
+
+    # 8b. Rollback restore datasets only (recursive: true), and only once the app is
+    # confirmed stopped: rolling back a live Postgres dataset would corrupt it.
+    for ds in app.restore_datasets if stopped else ():
+        snap_id = f"{ds}@{snap_name}"
+        log(f"{app.name}: rollback step b: rolling back snapshot {snap_id}")
+        try:
+            api(
+                "POST",
+                "pool/snapshot/rollback",
+                {"id": snap_id, "options": {"recursive": True}},
+            )
+            results.append(f"b. snapshot rollback {snap_id}: ok")
+            log(f"{app.name}: rollback step b: restored {snap_id}")
+        except Exception as exc:
+            err = _trim_text(exc, ERROR_TEXT_LIMIT, secrets)
+            results.append(f"b. snapshot rollback {snap_id}: failed ({err})")
+            log(f"{app.name}: rollback step b failed for {snap_id}: {err}")
+    if not stopped:
+        results.append("b. snapshot rollback: skipped (app did not stop; database left as is)")
+        log(f"{app.name}: rollback step b skipped: app did not stop")
+
+    # 8c. TrueNAS app rollback to old version
+    log(f"{app.name}: rollback step c: app/rollback to {old_version}")
+    try:
+        rb_job = api(
+            "POST",
+            "app/rollback",
+            {
+                "app_name": app.name,
+                "options": {
+                    "app_version": old_version,
+                    "rollback_snapshot": True,
+                },
+            },
+        )
+        wait_for_job(
+            api,
+            rb_job,
+            max_wait=ROLLBACK_JOB_TIMEOUT_SECONDS,
+            sleep=sleep,
+            now=now,
+            secrets=secrets,
+        )
+        results.append(f"c. app/rollback ({old_version}): ok")
+        log(f"{app.name}: rollback step c: rolled back app to {old_version}")
+    except Exception as exc:
+        err = _trim_text(exc, ERROR_TEXT_LIMIT, secrets)
+        results.append(f"c. app/rollback ({old_version}): failed ({err})")
+        log(f"{app.name}: rollback step c failed: {err}")
+
+    # 8d. Start app if not RUNNING afterwards
+    current_state = ""
+    try:
+        info = api("GET", f"app/id/{app.name}")
+        if isinstance(info, dict):
+            current_state = str(info.get("state") or "")
+    except Exception as exc:
+        current_state = f"ERROR ({_trim_text(exc, 200, secrets)})"
+
+    if current_state == "RUNNING":
+        results.append("d. app/start: skipped (already RUNNING)")
+        log(f"{app.name}: rollback step d: already RUNNING")
+    else:
+        log(f"{app.name}: rollback step d: starting app (state={current_state or 'UNKNOWN'})")
+        try:
+            start_job = api("POST", "app/start", app.name)
+            wait_for_job(
+                api,
+                start_job,
+                max_wait=START_JOB_TIMEOUT_SECONDS,
+                sleep=sleep,
+                now=now,
+                secrets=secrets,
+            )
+            results.append("d. app/start: ok")
+            log(f"{app.name}: rollback step d: started")
+        except Exception as exc:
+            err = _trim_text(exc, ERROR_TEXT_LIMIT, secrets)
+            results.append(f"d. app/start: failed ({err})")
+            log(f"{app.name}: rollback step d failed: {err}")
+
+    # 8e. Post-rollback health window
+    log(f"{app.name}: rollback step e: verifying health")
+    recovered, health_reason = wait_for_health(
+        app,
+        api,
+        http_get,
+        max_wait=HEALTH_TIMEOUT_SECONDS,
+        poll_interval=HEALTH_POLL_INTERVAL_SECONDS,
+        http_timeout=HEALTH_HTTP_TIMEOUT_SECONDS,
+        sleep=sleep,
+        now=now,
+        secrets=secrets,
+    )
+    if recovered:
+        results.append("e. health check: ok")
+        log(f"{app.name}: rollback recovered ({old_human})")
+        subject = (
+            f"Vision: {app.name} auto-update to {target_human} failed; "
+            f"rolled back to {old_human}"
+        )
+    else:
+        results.append(f"e. health check: failed ({health_reason})")
+        log(f"{app.name}: rollback did not recover ({health_reason})")
+        subject = f"Vision: {app.name} auto-update failed and rollback did not recover it"
+
+    body_lines = [
+        f"App: {app.name}",
+        f"Current version: {old_human} ({old_version})",
+        f"Target version: {target_human} ({target_version})",
+        f"Failing step: {fail_step}",
+        f"Error: {_trim_text(fail_error, ERROR_TEXT_LIMIT, secrets)}",
+        "",
+        "Rollback steps:",
+        *[f"  - {line}" for line in results],
+        "",
+        f"Snapshot name for manual recovery: {snap_name}",
+        f"Snapshotted datasets: {', '.join(app.snapshot_datasets)}",
+        f"Restored datasets: {', '.join(app.restore_datasets)}",
+    ]
+    notify(subject, "\n".join(body_lines) + "\n")
+
+
+def process_app(
+    app: AppSpec,
+    *,
+    dry_run: bool,
+    api: Callable[..., Any],
+    http_get: Callable[[str, int], Tuple[int, str]],
+    sleep: Callable[[float], None],
+    now: Callable[[], float],
+    log: Callable[[str], None],
+    notify: Callable[..., None],
+    secrets: Sequence[str],
+    created_snaps: Set[str],
+) -> bool:
+    """Process one app. Returns True on success/skip/up-to-date, False on failure."""
+    try:
+        app_info = api("GET", f"app/id/{app.name}")
+    except Exception as exc:
+        err = _trim_text(exc, ERROR_TEXT_LIMIT, secrets)
+        log(f"{app.name}: failed to query app status: {err}")
+        if not dry_run:
+            notify(
+                f"Vision: {app.name} auto-update failed",
+                f"App: {app.name}\nFailing step: app/id\nError: {err}\n",
+            )
+        return False
+
+    if not isinstance(app_info, dict):
+        err = "app/id returned unexpected payload"
+        log(f"{app.name}: {err}")
+        if not dry_run:
+            notify(
+                f"Vision: {app.name} auto-update failed",
+                f"App: {app.name}\nFailing step: app/id\nError: {err}\n",
+            )
+        return False
+
+    upgrade_available = bool(app_info.get("upgrade_available"))
+    state = str(app_info.get("state") or "")
+    old_version = str(app_info.get("version") or "")
+    old_human = str(app_info.get("human_version") or old_version or "unknown")
+
+    if not upgrade_available:
+        log(f"{app.name}: up to date ({old_human})")
+        return True
+
+    if state != "RUNNING":
+        log(f"{app.name}: state={state or 'UNKNOWN'} (not RUNNING); auto-update skipped")
+        if not dry_run:
+            notify(
+                f"Vision: {app.name} not running, auto-update skipped",
+                (
+                    f"App: {app.name}\n"
+                    f"State: {state or 'UNKNOWN'}\n"
+                    f"Current version: {old_human} ({old_version})\n"
+                    "Auto-update was skipped because the app is not RUNNING.\n"
+                ),
+                once_per=f"vision-autoupdate-{app.name}-notrunning:1d",
+            )
+        return True
+
+    if not old_version:
+        err = "app/id response missing version"
+        log(f"{app.name}: {err}")
+        if not dry_run:
+            notify(
+                f"Vision: {app.name} auto-update failed",
+                f"App: {app.name}\nFailing step: app/id\nError: {err}\n",
+            )
+        return False
+
+    # Step 2: upgrade_summary
+    try:
+        summary = api("POST", "app/upgrade_summary", {"app_name": app.name})
+    except Exception as exc:
+        err = _trim_text(exc, ERROR_TEXT_LIMIT, secrets)
+        log(f"{app.name}: upgrade_summary failed: {err}")
+        if not dry_run:
+            notify(
+                f"Vision: {app.name} auto-update failed",
+                f"App: {app.name}\nCurrent version: {old_human}\nFailing step: app/upgrade_summary\nError: {err}\n",
+            )
+        return False
+
+    if not isinstance(summary, dict) or not summary.get("upgrade_version"):
+        err = "app/upgrade_summary missing upgrade_version"
+        log(f"{app.name}: {err}")
+        if not dry_run:
+            notify(
+                f"Vision: {app.name} auto-update failed",
+                f"App: {app.name}\nCurrent version: {old_human}\nFailing step: app/upgrade_summary\nError: {err}\n",
+            )
+        return False
+
+    target_version = str(summary["upgrade_version"])
+    target_human = str(summary.get("upgrade_human_version") or target_version)
+    snap_name = format_snapshot_name(app.name, target_version, now())
+
+    # Step 3: dry-run
+    if dry_run:
+        log(
+            f"{app.name}: dry-run plan {old_human} -> {target_human} | "
+            f"snap={snap_name} | "
+            f"snapshot_datasets={','.join(app.snapshot_datasets)} | "
+            f"restore_datasets={','.join(app.restore_datasets)}"
+        )
+        return True
+
+    # Step 4: ZFS snapshots
+    created_for_app: List[str] = []
+    for ds in app.snapshot_datasets:
+        log(f"{app.name}: creating snapshot {ds}@{snap_name}")
+        try:
+            api(
+                "POST",
+                "pool/snapshot",
+                {"dataset": ds, "name": snap_name, "recursive": True},
+            )
+            created_for_app.append(f"{ds}@{snap_name}")
+            created_snaps.add(snap_name)
+        except Exception as exc:
+            err = _trim_text(exc, ERROR_TEXT_LIMIT, secrets)
+            log(f"{app.name}: snapshot failed for {ds}@{snap_name}: {err}")
+            notify(
+                f"Vision: {app.name} auto-update to {target_human} aborted (snapshot failed)",
+                (
+                    f"App: {app.name}\n"
+                    f"Current version: {old_human} ({old_version})\n"
+                    f"Target version: {target_human} ({target_version})\n"
+                    f"Failing step: snapshot {ds}\n"
+                    f"Error: {err}\n"
+                    f"Snapshot name: {snap_name}\n"
+                    f"Created before failure: {', '.join(created_for_app) or 'none'}\n"
+                    "Upgrade was not started.\n"
+                ),
+            )
+            return False
+
+    # Step 5: Upgrade
+    log(f"{app.name}: upgrading {old_human} -> {target_human} (target version {target_version})")
+    try:
+        upgrade_job = api(
+            "POST",
+            "app/upgrade",
+            {"app_name": app.name, "options": {"app_version": target_version}},
+        )
+        wait_for_job(
+            api,
+            upgrade_job,
+            max_wait=UPGRADE_JOB_TIMEOUT_SECONDS,
+            sleep=sleep,
+            now=now,
+            secrets=secrets,
+        )
+    except Exception as exc:
+        err = _trim_text(exc, ERROR_TEXT_LIMIT, secrets)
+        log(f"{app.name}: upgrade failed: {err}")
+        rollback_app(
+            app,
+            old_version=old_version,
+            old_human=old_human,
+            target_version=target_version,
+            target_human=target_human,
+            snap_name=snap_name,
+            fail_step="upgrade",
+            fail_error=err,
+            api=api,
+            http_get=http_get,
+            sleep=sleep,
+            now=now,
+            log=log,
+            notify=notify,
+            secrets=secrets,
+        )
+        return False
+
+    # Step 6: Health check
+    log(f"{app.name}: upgrade job succeeded; checking health ({app.health_url})")
+    healthy, health_reason = wait_for_health(
+        app,
+        api,
+        http_get,
+        max_wait=HEALTH_TIMEOUT_SECONDS,
+        poll_interval=HEALTH_POLL_INTERVAL_SECONDS,
+        http_timeout=HEALTH_HTTP_TIMEOUT_SECONDS,
+        sleep=sleep,
+        now=now,
+        secrets=secrets,
+    )
+    if not healthy:
+        log(f"{app.name}: post-upgrade health failed: {health_reason}")
+        rollback_app(
+            app,
+            old_version=old_version,
+            old_human=old_human,
+            target_version=target_version,
+            target_human=target_human,
+            snap_name=snap_name,
+            fail_step="health",
+            fail_error=health_reason,
+            api=api,
+            http_get=http_get,
+            sleep=sleep,
+            now=now,
+            log=log,
+            notify=notify,
+            secrets=secrets,
+        )
+        return False
+
+    # Step 7: Success (silent — no mail)
+    log(f"{app.name}: upgraded {old_human} -> {target_human} (healthy)")
+    return True
+
+
+def prune_old_snapshots(
+    api: Callable[..., Any],
+    *,
+    now: Callable[[], float],
+    log: Callable[[str], None],
+    secrets: Sequence[str],
+    created_snaps: Set[str],
+) -> None:
+    cutoff = now() - PRUNE_RETENTION_SECONDS
+    seen_datasets: List[str] = []
+    for spec in APP_TABLE:
+        for ds in spec.snapshot_datasets:
+            if ds not in seen_datasets:
+                seen_datasets.append(ds)
+
+    for ds in seen_datasets:
+        query_ds = urllib.parse.quote(ds, safe="/")
+        try:
+            records = api("GET", f"pool/snapshot?dataset={query_ds}&limit={PRUNE_QUERY_LIMIT}")
+        except Exception as exc:
+            log(f"prune: failed listing snapshots for {ds}: {_trim_text(exc, 300, secrets)}")
+            continue
+
+        if not isinstance(records, list):
+            log(f"prune: unexpected snapshot list response for {ds}")
+            continue
+
+        deleted = 0
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("dataset") != ds:
+                continue
+            snap_name = rec.get("snapshot_name")
+            if not isinstance(snap_name, str) or not snap_name.startswith(SNAPSHOT_PREFIX):
+                continue
+            if snap_name in created_snaps:
+                continue
+            snap_id = rec.get("id")
+            if not isinstance(snap_id, str) or not snap_id:
+                continue
+
+            props = rec.get("properties")
+            creation = props.get("creation") if isinstance(props, dict) else None
+            raw_creation = creation.get("rawvalue") if isinstance(creation, dict) else None
+            if raw_creation is None:
+                continue
+            try:
+                created_epoch = float(str(raw_creation).strip())
+            except ValueError:
+                continue
+
+            if created_epoch >= cutoff:
+                continue
+
+            encoded_id = urllib.parse.quote(snap_id, safe="")
+            try:
+                api("DELETE", f"pool/snapshot/id/{encoded_id}")
+                deleted += 1
+                log(f"prune: deleted {snap_id}")
+            except Exception as exc:
+                log(
+                    f"prune: failed deleting {snap_id}: {_trim_text(exc, 300, secrets)}"
+                )
+
+        if deleted == 0:
+            log(f"prune: {ds} nothing expired")
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    api: Optional[Callable[..., Any]] = None,
+    http_get: Optional[Callable[[str, int], Tuple[int, str]]] = None,
+    run: Callable[..., Any] = subprocess.run,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.time,
+    stdout: Optional[TextIO] = None,
+    stderr: Optional[TextIO] = None,
+) -> int:
+    environ: Mapping[str, str] = os.environ if env is None else env
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
+
+    parser = build_parser(out_stream, err_stream)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+
+    if args.apps:
+        selected_apps: List[AppSpec] = []
+        seen: Set[str] = set()
+        for name in args.apps:
+            if name not in APPS_BY_NAME:
+                known = ", ".join(spec.name for spec in APP_TABLE)
+                err_stream.write(
+                    f"{PROG}: unknown app {name!r} (expected one of: {known})\n"
+                )
+                return 2
+            if name not in seen:
+                seen.add(name)
+                selected_apps.append(APPS_BY_NAME[name])
+    else:
+        selected_apps = list(APP_TABLE)
+
+    password = environ.get("TN_PASS", "")
+    if not password:
+        err_stream.write(f"{PROG}: TN_PASS environment variable is required\n")
+        return 3
+
+    host = environ.get("VISION_HOST", "").strip() or DEFAULT_VISION_HOST
+    user = environ.get("VISION_USER", "").strip() or DEFAULT_VISION_USER
+    auth_token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    secrets = (password, auth_token)
+
+    api_fn = (
+        api
+        if api is not None
+        else make_api_client(host, user, password, timeout=API_TIMEOUT_SECONDS)
+    )
+    http_get_fn = http_get if http_get is not None else default_http_get
+
+    def log(message: str) -> None:
+        out_stream.write(f"{PROG}: {_redact(message, secrets)}\n")
+
+    def notify(subject: str, body: str, *, once_per: Optional[str] = None) -> None:
+        send_alert_mail(
+            subject,
+            body,
+            once_per=once_per,
+            env=environ,
+            run=run,
+            err_stream=err_stream,
+            secrets=secrets,
+        )
+
+    any_failed = False
+    created_snaps: Set[str] = set()
+
+    for app in selected_apps:
+        ok = process_app(
+            app,
+            dry_run=bool(args.dry_run),
+            api=api_fn,
+            http_get=http_get_fn,
+            sleep=sleep,
+            now=now,
+            log=log,
+            notify=notify,
+            secrets=secrets,
+            created_snaps=created_snaps,
+        )
+        if not ok:
+            any_failed = True
+
+    if not args.dry_run:
+        prune_old_snapshots(
+            api_fn,
+            now=now,
+            log=log,
+            secrets=secrets,
+            created_snaps=created_snaps,
+        )
+
+    return 1 if any_failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

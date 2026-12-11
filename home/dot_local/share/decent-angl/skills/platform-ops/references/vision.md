@@ -32,8 +32,11 @@ a worker-only `ssh` on PATH for this case, including calls from `vision-ctl`.
 For an older worker use `timeout 15 ssh -F ~/.ssh/config -o BatchMode=yes vision true`.
 Keep host key verification enabled.
 
-For Neon or a consult, supply sanitized output from the director or that Astra worker.
-Hosted search and URL permissions do not establish SSH access. A 401 from
+For Neon use `agent-run neon --net --repo DIR --brief FILE` or, for read-only checks,
+`agent-run ask --model neon --net --repo DIR --brief FILE`. This runs all commands
+outside agy's terminal sandbox as the host user. Scope the brief to the required
+operations, such as `ssh vision true` and `vision-ctl status`. Without `--net`,
+Neon has web access only. Supply sanitized results to other consults. A 401 from
 `http://10.77.78.122/api/v2.0/system/info` confirms HTTP reachability only.
 
 HexOS Local is the human Command Deck UI layer on top of TrueNAS SCALE; automated and agentic operations run against TrueNAS's official API via `vision-ctl` (reads 1Password item `truenas-vision` via `op-secret`):

@@ -127,9 +127,9 @@ WORKER_MODELS = {"sol": ("gpt-6.2-sol", "high"), "astra": ("gpt-6.3-astra", "hig
 AUDIT_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.3-astra", "high")}
 # agy runs in its native harness: its default prompt, the repo or worktree as its workspace (so the repo's
 # AGENTS.md loads, as for Sol), and the agent-run-consult and agent-run-worker agents chezmoi installs in
-# ~/.gemini/config/agents. run_command runs in agy's terminal sandbox (read_url grants web access, writes only to the
-# workspace and temporary folders; utils/nous/apparmor/antigravity grants it the user namespaces Ubuntu
-# withholds); session rules confine agy's own writes to the workspace and the run's scratch folder.
+# ~/.gemini/config/agents. By default run_command uses agy's terminal sandbox (read_url grants web access;
+# utils/nous/apparmor/antigravity grants user namespaces on Ubuntu). With --net, commands run as the
+# host user. The session's file rules apply only to the file tools in that mode.
 AGY_WEB = ("search_web",)
 AGY_URL_GRANT = "read_url(*)"
 AGY_TOOLS = {"ask": ("read_file", "run_command", "manage_task", *AGY_WEB, "finish"),
@@ -3821,22 +3821,27 @@ def read_local_file(label, path, *, max_bytes):
         os.close(parent)
 
 
-def agy_settings(worktree=None, readable=(), scratch=None):
-    """Session-only rules: commands proceed inside agy's terminal sandbox (web access; writes only the
-    workspace and temporary folders); outside the workspace only the named folders are readable and only the
-    run's scratch folder is writable; a consult may not write. Nothing may touch agy's own folders. In
-    headless mode one denied action voids agy's whole result, so the prompt states these bounds."""
+def agy_settings(worktree=None, readable=(), scratch=None, *, network=False):
+    """Session-only rules. Pin default mode because auto implicitly enables the terminal sandbox.
+
+    agy 1.5.28's read_url and sandboxProxy cover HTTP. Raw SSH needs host access. For --net approve shell
+    commands explicitly, leaving the file tools subject to review outside their grants.
+    https://antigravity.google/docs/sandbox/?tab=cli
+    """
     private = [str(p) for p in agy_private()]
     deny = AGY_DENY + [f"{kind}({p})" for p in private for kind in ("read_file", "write_file")]
     allow = [AGY_URL_GRANT, *(f"read_file({d})" for d in readable)]
+    if network:
+        allow.append("command(*)")
     if scratch:
         allow.append(f"write_file({scratch})")
     if worktree is None:
         deny.append("write_file(*)")
     else:
         allow.append(f"write_file({worktree})")
-    return {"permissions": {"allow": allow, "deny": deny}, "enableTerminalSandbox": True,
-            "toolPermission": "proceed-in-sandbox", "allowNonWorkspaceAccess": False}
+    return {"permissions": {"allow": allow, "deny": deny}, "enableTerminalSandbox": not network,
+            "agentMode": "", "toolPermission": "request-review" if network else "proceed-in-sandbox",
+            "allowNonWorkspaceAccess": False}
 
 
 def agy_tool_folders():
@@ -3865,20 +3870,49 @@ def agy_write_target(args):
     return value if isinstance(value, str) and value.startswith("/") else None
 
 
+def agy_evidence(network):
+    return "transcript-command-writable" if network else "transcript"
+
+
+def agy_grant_ok(meta):
+    """Check the actual launch options. The transcript does not attest OS isolation or connectivity."""
+    network = meta.get("network")
+    launch = meta.get("agy_launch", {})
+    settings = launch.get("settings", {})
+    permissions = settings.get("permissions", {})
+    allow = permissions.get("allow", [])
+    deny = permissions.get("deny", [])
+    commands = [rule for rule in allow if rule.startswith(("command(", "unsandboxed("))]
+    return (isinstance(network, bool)
+            and meta.get("sandbox") == ("agy-host" if network else "agy-sandbox")
+            and meta.get("web") == [*AGY_WEB, AGY_URL_GRANT] and AGY_URL_GRANT in allow
+            and launch.get("sandbox_flag") is (not network)
+            and settings.get("enableTerminalSandbox") is (not network)
+            and settings.get("agentMode") == ""
+            and settings.get("toolPermission") == ("request-review" if network else "proceed-in-sandbox")
+            and commands == (["command(*)"] if network else [])
+            and settings.get("allowNonWorkspaceAccess") is False and "mcp(*)" in deny
+            and ("write_file(*)" in deny) == (meta.get("lane") == "ask"))
+
+
 def verify_agy(run, meta):
-    """agy's print result plus its own conversation transcript, which no allowed tool can write.
+    """agy's print result, runner launch options and conversation transcript.
 
     Every planner response must name the pinned model slug (which carries the effort), and every tool
-    call must be one the lane's agent offers: any other name means the allowlist did not hold. No write may
-    reach agy's own folders.
+    call must be one the lane's agent offers. Check explicit file edits against agy's private folders.
     """
     meta["child"]["transcript_verified"] = False
     tools = AGY_TOOLS["neon" if meta.get("lane") == "neon" else "ask"]
     private = [p.resolve() for p in agy_private()]
     verification = blank_verification()
-    verification.update(tools_ok=False, sandbox_evidence="agent-allowlist+transcript-tools+agy-sandbox",
-                        attestation_evidence="transcript", effort_evidence="model-slug")
+    host = meta.get("network") is True
+    verification.update(tools_ok=False, sandbox_evidence="runner-argv+transcript-tools",
+                        attestation_evidence=agy_evidence(host),
+                        effort_evidence="model-slug")
     issues = verification["issues"]
+    grant_ok = agy_grant_ok(meta)
+    if not grant_ok:
+        issues.append("agy launch options do not match the recorded grants")
     try:
         data = json.loads(read_bytes(run / "events.jsonl").decode())
     except (OSError, ValueError, RecursionError) as exc:
@@ -3925,6 +3959,11 @@ def verify_agy(run, meta):
             if name not in tools:
                 tools_ok = False
                 issues.append(f"prohibited agy tool: {name}")
+            elif name == "run_command" and not host:
+                args = call.get("args") or {}
+                if not isinstance(args, dict) or args.get("BypassSandbox", False) not in (False, "false"):
+                    grant_ok = False
+                    issues.append("agy run_command requested a sandbox bypass without --net")
             elif name in AGY_WRITE_TOOLS:
                 target = agy_write_target(call.get("args"))
                 if target and any(Path(os.path.normpath(target)).is_relative_to(p) for p in private):
@@ -3939,12 +3978,15 @@ def verify_agy(run, meta):
     verification["effort_ok"] = verification["model_ok"] and slug_has_effort
     if not slug_has_effort:
         issues.append("agy slug does not carry the pinned effort")
-    verification["tools_ok"] = verification["sandbox_ok"] = tools_ok
+    verification["tools_ok"] = tools_ok
+    verification["sandbox_ok"] = tools_ok and grant_ok
     if verification["spawned_subagents"]:
         issues.append("worker spawned subagents")
     if verification["mcp_calls"]:
         issues.append("worker called MCP tools")
-    meta["child"]["transcript_verified"] = _transcript_verification_passes("agy", verification, meta["child"])
+    # Host commands can write conversation logs. Never authorize GC of such a transcript.
+    if not host:
+        meta["child"]["transcript_verified"] = _transcript_verification_passes("agy", verification, meta["child"])
     return verification
 
 
@@ -4889,6 +4931,9 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
         tmpdir = run / "child/tmp" if not setup and (meta["lane"] in CODEX_WORKER_LANES or meta.get("child", {}).get("harness") == "agy") else None
         before = child_pids()
         env = child_env(tmpdir=tmpdir, setup=setup)
+        if not setup and meta.get("child", {}).get("harness") == "agy":
+            meta["agy_launch"] = {"sandbox_flag": "--sandbox" in command,
+                                  "settings": json.loads(command[command.index("--settings") + 1])}
         if is_codex and meta["lane"] in CODEX_WORKER_LANES and meta["network"] and sys.platform == "linux":
             meta["ssh_wrapper"] = codex_worker_ssh(run, env)
         proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, preexec_fn=child_setup,
@@ -5436,13 +5481,13 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     sandbox = "workspace-write" if lane in CODEX_WORKER_LANES else "read-only"
     if lane == "neon":
         model, effort = WORKER_MODELS["neon"]
-        harness, sandbox = "agy", "agy-sandbox"
+        harness = "agy"
     if lane == "ask":
         if args.model in CODEX_MODELS:
             model, effort = CODEX_MODELS[args.model]
         elif args.model in AGY_MODELS:
             model, effort = AGY_MODELS[args.model]
-            harness, sandbox = "agy", "agy-sandbox"
+            harness = "agy"
             if not (isinstance(schema, dict) and schema.get("type") == "object"):
                 raise ValueError("neon needs a schema whose root is a JSON object")
         elif args.model in CLAUDE_MODELS:
@@ -5450,12 +5495,14 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             harness, sandbox = "claude", "tool-allowlist"
     if omp:
         sandbox = "bwrap"
+    if harness == "agy":
+        sandbox = "agy-host" if args.net else "agy-sandbox"
     if harness == "codex":
         strict_schema(schema)
     codex_read_only = harness == "codex" and sandbox == "read-only"
     # Both Codex asks and audits use the same grant for the command profile,
     # prompt and receipt. Only the rollout attests the effective policy.
-    network = codex_read_only or harness == "agy" or (lane in CODEX_WORKER_LANES and args.net)
+    network = codex_read_only or ((harness == "agy" or lane in CODEX_WORKER_LANES) and args.net)
     claude_ask = lane == "ask" and harness == "claude"
     if lane == "audit":
         audit_root = root.path / args.run_id
@@ -5487,7 +5534,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         "live web search granted, sandbox network disabled by --no-net")
     elif harness == "agy":
         web = [*AGY_WEB, AGY_URL_GRANT]
-        network_note = f"search_web and URL reads granted (sandboxed commands can read URLs via {AGY_URL_GRANT}). MCP refused"
+        access = ("host commands have full network and filesystem access via --net" if network else
+                  f"sandboxed commands can read URLs via {AGY_URL_GRANT}")
+        network_note = f"search_web and URL reads granted ({access}). MCP refused"
     elif harness == "claude":
         web = list(CLAUDE_WEB)
         network_note = "WebSearch and WebFetch granted"
@@ -5526,7 +5575,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             meta["prior_candidate"] = args.prior_candidate
     meta["worker_bytes_read"] = 0
     meta["verification"]["attestation_evidence"] = (
-        "omp-session-worker-writable" if omp else "transcript" if harness in {"claude", "agy"} else "rollout")
+        "omp-session-worker-writable" if omp else agy_evidence(network) if harness == "agy" else
+        "transcript" if harness == "claude" else "rollout")
     interrupted = [False]
     old_handlers = {sig: signal.signal(sig, lambda *_: interrupted.__setitem__(0, True))
                     for sig in (signal.SIGTERM, signal.SIGINT)}
@@ -5560,7 +5610,11 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                           "In checks_run list the checks you could not run." if lane == "local" else
                           "Run the brief's acceptance check yourself.")
             prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {allowance:g} seconds. Network: {network_note}.\n"
-        if harness == "codex" and lane in CODEX_WORKER_LANES and network:
+        if harness == "agy" and network:
+            prompt += ("For authorized fleet work use the host's SSH aliases and file identities "
+                       "(e.g. ssh vision true or vision-ctl status). No SSH agent is forwarded. "
+                       "Keep key material private. Do not access agy's private files or change run receipts.\n")
+        elif harness == "codex" and lane in CODEX_WORKER_LANES and network:
             prompt += ("For authorized fleet work use the host's SSH aliases and file identities. "
                        "No SSH agent is forwarded. If OpenSSH rejects /etc/ssh/ssh_config.d ownership, "
                        "use ssh -F ~/.ssh/config -o BatchMode=yes HOST COMMAND. Keep key material private.\n")
@@ -5697,10 +5751,13 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         elif harness == "agy":
             readable = dict.fromkeys(str(refuse_agy_private(d)) for d in
                                      [*([] if lane == "neon" else [repo]), brief_path.parent, *getattr(args, "add_dir", [])])
-            tools = (f"run_command runs in agy's sandbox with {AGY_URL_GRANT} granted. Write only " +
-                     (f"in your worktree {cwd} and in $TMPDIR" if lane == "neon" else
-                      f"in $TMPDIR (the repository {cwd} is read-only; cd there to run commands)") +
-                     ": any other write is denied and voids your answer")
+            bounds = (f"in your worktree {cwd} and in $TMPDIR" if lane == "neon" else
+                      f"in $TMPDIR (treat the repository {cwd} as read-only; cd there to run commands)")
+            if network:
+                tools = f"run_command runs outside agy's terminal sandbox. Limit local writes to files {bounds}"
+            else:
+                tools = (f"run_command runs in agy's sandbox with {AGY_URL_GRANT} granted. Write only {bounds}"
+                         ": any other write is denied and voids your answer")
             tail = ("\n" + tools + ".\nRepository and readable folders (absolute paths): " + ", ".join(readable) + "\n")
             if len((prompt + tail).encode()) > MAX_AGY_PROMPT:
                 # agy takes the prompt only as an argument (Linux caps one at 128 KiB): point at the brief instead.
@@ -5713,13 +5770,16 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             atomic_bytes(run / "prompt.md", prompt.encode())
             scratch = child / "tmp"
             scratch.mkdir()
-            # A worker's workspace is its worktree. A consult's is a scratch folder: agy's sandbox mounts the
-            # workspace writable for commands, and read grants read-only, so the repo stays untouched.
+            # Consults start in scratch. With --net, the prompt alone limits shell writes.
             workspace = Path(str(cwd)).resolve() if lane == "neon" else Path(str(scratch)).resolve()
-            readable = [*readable, *agy_tool_folders()]
-            command = ["agy", "--agent", AGY_AGENTS[lane], "--model", model, "--sandbox",
-                        "--settings", json.dumps(agy_settings(workspace if lane == "neon" else None, [run.path, *readable], scratch.path)),
-                        "--output-format", "json", "--json-schema", json.dumps(schema), "-p", prompt]
+            command = ["agy", "--agent", AGY_AGENTS[lane], "--model", model]
+            if not network:
+                command.append("--sandbox")
+                readable = [*readable, *agy_tool_folders()]
+            settings = agy_settings(workspace if lane == "neon" else None, [run.path, *readable],
+                                    scratch.path, network=network)
+            command += ["--settings", json.dumps(settings), "--output-format", "json",
+                        "--json-schema", json.dumps(schema), "-p", prompt]
             cwd = workspace
         else:
             command = [codex_cmd if codex_read_only else "codex", "exec", "--ignore-user-config", "--ignore-rules"]
@@ -7611,8 +7671,8 @@ LANE_HELP = {
     "astra": f"{WORKER_MODELS['astra'][0]} ({WORKER_MODELS['astra'][1]}), the strongest Codex implementer, "
              "implements in its own worktree and returns result.patch: for substantial or design-heavy work",
     "neon": f"{WORKER_MODELS['neon'][0]} ({WORKER_MODELS['neon'][1]}), the default implementer, works in its own "
-            "worktree in agy's native harness (web access in agy's sandbox), runs the acceptance check "
-            "itself and returns result.patch",
+            "worktree in agy's native harness (sandboxed web access by default, --net for host commands), "
+            "runs the acceptance check itself and returns result.patch",
     "local": "the nous model implements in its own worktree (read/edit/write/grep/glob, no process execution) and "
              "returns result.patch: zero-cloud work only (low success record). Its model and effort "
              "evidence is worker-writable, not independent attestation; from a cloud session it is cheap compute, not "
@@ -7671,6 +7731,10 @@ def main(argv=None):
             sub.add_argument("--brief", required=True)
         if lane in WORKER_LANES:
             sub.add_argument("--base")
+        if lane in ("neon", "ask"):
+            sub.add_argument("--net", action="store_true",
+                             help="Neon only: enable SSH by running all commands outside agy's sandbox "
+                                  "with your file and network access (default: sandboxed)")
         if lane in CODEX_WORKER_LANES:
             sub.add_argument("--net", action=argparse.BooleanOptionalAction, default=True,
                              help="sandbox commands have network access by default while Codex can read your files. "
@@ -7715,6 +7779,8 @@ def main(argv=None):
                      help="time limit passed to repo-check (default: 900 seconds)")
     sub.add_argument("--keep", action="store_true", help="keep the worker worktree after success")
     args = parser.parse_args(argv)  # help exits here, so nested environments can still read it
+    if args.lane == "ask" and args.net and args.model not in AGY_MODELS:
+        parser.error("ask --net requires --model neon")
     nested = next((key for key in ("AGENT_RUN_CHILD", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED")
                    if key in os.environ), None)
     if nested:

@@ -393,6 +393,9 @@ if pathlib.Path(sys.argv[0]).name == "agy":
     if mode == "agy-worker-url-read":
         calls.append({"name": "run_command", "args": {"CommandLine": json.dumps("curl https://example.com/")}})
         outcomes.append({"status": "DONE"})
+    if mode == "agy-bypass":
+        calls.append({"name": "run_command", "args": {"BypassSandbox": json.dumps(True)}})
+        outcomes.append({"status": "DONE"})
     receipt(pathlib.Path(os.environ["FAKE_ENV"]).with_name("agy.json"), json.dumps(
         {"cwd": os.getcwd(), "agent": agent, "tmpdir": os.environ.get("TMPDIR")}))
     if mode == "agy-denied-call":
@@ -2369,6 +2372,61 @@ def test_consults_and_neon_route_ssh_checks_to_director(environment, repo, lane)
     assert "agent-run astra --net" in (run / "prompt.md").read_text()
     args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
     assert all("/.ssh" not in arg for arg in args)
+
+
+@pytest.mark.parametrize("lane", ["neon", "ask"])
+def test_neon_net_grants_host_shell_for_one_launch(repo, environment, lane):
+    env, brief = environment
+    env.update(FAKE_MODE="ssh-path", FAKE_SSH=str(repo.parent / "ssh.json"), SSH_AUTH_SOCK="/host/socket")
+    model = ["--model", "neon"] if lane == "ask" else []
+    p = invoke(environment, lane, *model, "--net", "--repo", repo, "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
+    run, meta = last_run(environment)
+    assert meta["state"] == "ok" and meta["network"] is True and meta["sandbox"] == "agy-host"
+    assert meta["web"] == ["search_web", "read_url(*)"]
+    assert meta["verification"]["sandbox_ok"] and meta["verification"]["tools_ok"]
+    assert meta["verification"]["sandbox_evidence"] == "runner-argv+transcript-tools"
+    assert meta["verification"]["attestation_evidence"] == "transcript-command-writable"
+    assert meta["child"]["transcript_verified"] is False
+    assert json.loads(Path(env["FAKE_SSH"]).read_text())["socket"] is None
+    called = json.loads(Path(env["FAKE_CALLED"]).read_text())
+    args = called["args"]
+    assert "--sandbox" not in args and "--dangerously-skip-permissions" not in args
+    settings = json.loads(args[args.index("--settings") + 1])
+    assert meta["agy_launch"] == {"sandbox_flag": False, "settings": settings}
+    assert settings["agentMode"] == "" and settings["enableTerminalSandbox"] is False
+    assert settings["toolPermission"] == "request-review" and settings["allowNonWorkspaceAccess"] is False
+    assert {"command(*)", "read_url(*)"} <= set(settings["permissions"]["allow"])
+    deny = settings["permissions"]["deny"]
+    assert "mcp(*)" in deny and f"read_file({Path(env['AGENT_RUN_AGY_HOME']).resolve()})" in deny
+    assert "ssh vision" in args[-1] and "vision-ctl status" in args[-1] and "outside agy's terminal sandbox" in args[-1]
+    assert "voids your answer" not in args[-1] and "agent-run astra --net" not in args[-1]
+    assert (repo / "keep.txt").read_text() == "original\n"
+    if lane == "ask":
+        assert "write_file(*)" in deny and "make no changes" in args[-1]
+        assert called["cwd"] == str(run / "child/tmp") and meta["worktree"] is None
+    else:
+        assert called["cwd"] == meta["worktree"] and f"write_file({meta['worktree']})" in settings["permissions"]["allow"]
+        assert meta["changed_paths"] == ["keep.txt"] and "+neon worker edit" in (run / "result.patch").read_text()
+    meta["agy_launch"]["settings"]["permissions"]["allow"].remove("command(*)")
+    assert not runner.agy_grant_ok(meta)
+
+
+def test_neon_net_rejected_for_other_consults(environment):
+    env, brief = environment
+    p = invoke(environment, "ask", "--model", "astra", "--net", "--brief", brief)
+    assert p.returncode == 2 and "requires --model neon" in p.stderr
+    assert not Path(env["FAKE_CALLED"]).exists()
+
+
+def test_neon_unrequested_sandbox_bypass_invalidates_receipt(environment):
+    env, brief = environment
+    env["FAKE_MODE"] = "agy-bypass"
+    p = invoke(environment, "ask", "--model", "neon", "--brief", brief)
+    assert p.returncode == 1
+    _, meta = last_run(environment)
+    assert meta["state"] == "unverified" and not meta["verification"]["sandbox_ok"]
+    assert any("sandbox bypass" in issue for issue in meta["verification"]["issues"])
 
 
 def test_quota_missing_stale_and_reset(tmp_path):
@@ -6880,7 +6938,11 @@ def test_neon_receipt_accepts_url_reads(repo, environment, lane):
     assert p.returncode == 0, p.stdout + p.stderr
     _, meta = last_run(environment)
     assert meta["state"] == "ok" and meta["verification"]["tools_ok"]
-    assert meta["network"] and meta["web"] == ["search_web", "read_url(*)"]
+    assert meta["network"] is False and meta["web"] == ["search_web", "read_url(*)"]
+    assert meta["agy_launch"]["sandbox_flag"] is True
+    assert "command(*)" not in meta["agy_launch"]["settings"]["permissions"]["allow"]
+    meta["agy_launch"]["settings"]["enableTerminalSandbox"] = False
+    assert not runner.agy_grant_ok(meta)
 
 
 def test_neon_long_brief_is_read_from_the_run_not_inlined(environment):
@@ -17259,7 +17321,9 @@ def test_verify_agy_requires_effort_suffix_in_slug(tmp_path, monkeypatch):
         (run / "events.jsonl").write_text(json.dumps({
             "conversation_id": conversation, "status": "SUCCESS", "structured_output": {"summary": "ok"},
         }))
-        meta = {"lane": "ask", "model": slug, "effort": effort, "child": {}}
+        meta = {"lane": "ask", "model": slug, "effort": effort, "child": {},
+                "network": False, "sandbox": "agy-sandbox", "web": ["search_web", "read_url(*)"],
+                "agy_launch": {"sandbox_flag": True, "settings": runner.agy_settings()}}
         with runner.pin_directory(run) as directory:
             return runner.verify_agy(directory, meta), meta
 

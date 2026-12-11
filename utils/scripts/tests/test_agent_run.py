@@ -1248,7 +1248,9 @@ def test_rollout_verifies_every_turn_and_disallows_delegation(repo, environment,
 
 
 @pytest.mark.parametrize("lane, model, pool", [
-    ("sol", None, "codex"), ("audit", "sol", "codex"), ("audit", "astra", "codex"), ("local", None, "local"),
+    ("sol", None, "codex"), ("sol", "sol", "codex"),
+    ("astra", None, "codex"), ("astra", "astra", "codex"),
+    ("audit", "sol", "codex"), ("audit", "astra", "codex"), ("local", None, "local"),
     ("ask", "sol", "codex"), ("ask", "astra", "codex"), ("ask", "luna", "codex"),
     ("ask", "opus", "claude"), ("ask", "fable", "claude"), ("ask", "neon", "agy"), ("ask", "local", "local"),
 ])
@@ -1256,7 +1258,7 @@ def test_provider_pool_routes_each_lane_and_model(lane, model, pool):
     assert runner.provider_pool(lane, model) == pool
 
 
-@pytest.mark.parametrize("lane", ["sol", "audit", "local", "ask"])
+@pytest.mark.parametrize("lane", ["sol", "astra", "audit", "local", "ask"])
 def test_provider_pool_rejects_unknown_model(lane):
     with pytest.raises(ValueError, match=f"unknown {lane} model"):
         runner.provider_pool(lane, "unknown")
@@ -1497,6 +1499,7 @@ def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment,
     packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: test\n")
     for command in (
         ("sol", "--repo", repo, "--brief", brief),
+        ("astra", "--repo", repo, "--brief", brief),
         ("neon", "--repo", repo, "--brief", brief),
         ("audit", "--packet", packet, "--candidate", candidate, "--repo", repo),
     ):
@@ -1507,6 +1510,8 @@ def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment,
         assert "Run the brief's acceptance check yourself." in text
         assert "Do not commit," in text and "git is read-only in your worktree" in text
         assert "no shell or process execution" not in text
+        if command[0] in {"sol", "astra", "audit"}:
+            assert "Network: live web search granted; sandbox network not granted (Codex sandbox policy applies)." in text
 
     # ask runs get the read-only consult contract without acceptance-check or commit/worktree boilerplate.
     for command in (
@@ -2698,6 +2703,8 @@ def test_codex_ask_uses_read_allowlist_without_outer_wrapper(environment, repo, 
     assert config["approval_policy"] == "never"
     assert config["skills"] == {"include_instructions": False}
     assert config["model_reasoning_effort"] == runner.CODEX_MODELS[model][1]
+    assert config["web_search"] == "live"
+    assert "Network: live web search granted; sandbox network not granted (Codex sandbox policy applies)." in called["prompt"]
     assert [args[i + 1] for i, arg in enumerate(args) if arg == "--disable"] == [
         "hooks", "multi_agent", "plugins", "apps", "goals"]
 
@@ -2892,7 +2899,7 @@ def test_codex_ask_attests_every_turn(tmp_path, monkeypatch, change):
     assert verification["sandbox_ok"] is (change is None)
 
 
-@pytest.mark.parametrize("lane", ["sol", "audit"])
+@pytest.mark.parametrize("lane", ["sol", "astra", "audit"])
 def test_codex_worker_and_audit_keep_legacy_argv(environment, repo, lane):
     env, brief = environment
     if lane == "audit":
@@ -2904,19 +2911,23 @@ def test_codex_worker_and_audit_keep_legacy_argv(environment, repo, lane):
     p = invoke(environment, lane, "--repo", repo, *lane_args)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
-    args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
-    expected = ["exec", "--ignore-user-config", "--ignore-rules", "-m", "gpt-6.2-sol",
-                "-c", f'model_reasoning_effort="{meta["effort"]}"', "-s",
-                "workspace-write" if lane == "sol" else "read-only",
+    called = json.loads(Path(env["FAKE_CALLED"]).read_text())
+    args = called["args"]
+    expected_model = runner.WORKER_MODELS[lane][0] if lane in ("sol", "astra") else runner.AUDIT_MODELS["sol"][0]
+    expected = ["exec", "--ignore-user-config", "--ignore-rules", "-m", expected_model,
+                "-c", f'model_reasoning_effort="{meta["effort"]}"', "-c", 'web_search="live"', "-s",
+                "workspace-write" if lane in ("sol", "astra") else "read-only",
                 "--disable", "hooks", "--disable", "multi_agent", "--disable", "plugins",
                 "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
-    if lane == "sol":
+    if lane in ("sol", "astra"):
         expected += ["-c", "sandbox_workspace_write.exclude_slash_tmp=true",
                      "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                      "--add-dir", str(run / "child/tmp"), "-c", "sandbox_workspace_write.network_access=true"]
+        assert "Network: live web search and sandbox network granted." in called["prompt"]
     else:
         expected += ["--skip-git-repo-check"]
-    cwd = meta["worktree"] if lane == "sol" else str(run / "tree")
+        assert "Network: live web search granted; sandbox network not granted (Codex sandbox policy applies)." in called["prompt"]
+    cwd = meta["worktree"] if lane in ("sol", "astra") else str(run / "tree")
     assert args[:len(expected) + 3] == expected + ["-C", cwd, "--output-schema"]
     assert re.fullmatch(r"/dev/fd/\d+", args[-5])
     assert args[-4] == "-o" and re.fullmatch(r"/dev/fd/\d+", args[-3])
@@ -3302,6 +3313,13 @@ def test_ask_mise_directory_xdg_precedence(tmp_path, repo, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    # Isolate from how codex is installed on the host (e.g. a mise shim that would invoke mise with fake HOME).
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    stub_codex = stub_bin / "codex"
+    stub_codex.write_text("#!/bin/sh\nexit 0\n")
+    stub_codex.chmod(0o755)
+    monkeypatch.setenv("PATH", str(stub_bin) + os.pathsep + os.environ.get("PATH", ""))
     for key in ("MISE_DATA_DIR", "MISE_CONFIG_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
         monkeypatch.delenv(key, raising=False)
 
@@ -16895,6 +16913,9 @@ def test_role_separated_model_maps_are_independent(repo, environment, monkeypatc
 
     orig_audit_sol = runner.AUDIT_MODELS["sol"]
     orig_worker_sol = runner.WORKER_MODELS["sol"]
+    orig_worker_astra = runner.WORKER_MODELS["astra"]
+    orig_ask_astra = runner.CODEX_MODELS["astra"]
+    orig_audit_astra = runner.AUDIT_MODELS["astra"]
     orig_ask_neon = runner.AGY_MODELS["neon"]
 
     # Changing only CODEX_MODELS["sol"] changes ask --model sol, leaving audit and sol worker intact.
@@ -16910,6 +16931,14 @@ def test_role_separated_model_maps_are_independent(repo, environment, monkeypatc
     )
     assert run_meta("ask", "--model", "sol", "--repo", str(repo), "--brief", str(brief)) == ("gpt-9-ask-sol", "medium")
     assert run_meta("sol", "--repo", str(repo), "--brief", str(brief)) == orig_worker_sol
+
+    # Changing only WORKER_MODELS["astra"] changes only the astra worker, leaving ask/audit astra and sol worker intact.
+    monkeypatch.setitem(runner.WORKER_MODELS, "astra", ("gpt-9-worker-astra", "medium"))
+    assert run_meta("astra", "--repo", str(repo), "--brief", str(brief)) == ("gpt-9-worker-astra", "medium")
+    assert run_meta("ask", "--model", "astra", "--repo", str(repo), "--brief", str(brief)) == orig_ask_astra
+    assert run_meta("audit", "--model", "astra", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)) == orig_audit_astra
+    assert run_meta("sol", "--repo", str(repo), "--brief", str(brief)) == orig_worker_sol
+    assert orig_worker_astra == ("gpt-6.3-astra", "high")
 
     # Changing only WORKER_MODELS["neon"] changes only the neon worker, not ask --model neon.
     monkeypatch.setitem(runner.WORKER_MODELS, "neon", ("gemini-9-worker-neon-medium", "medium"))
@@ -16950,11 +16979,78 @@ def test_claude_ask_resolves_through_claude_models_and_alias_prefix(repo, enviro
 
 def test_worker_lane_help_uses_worker_models():
     sol_id, sol_effort = runner.WORKER_MODELS["sol"]
+    astra_id, astra_effort = runner.WORKER_MODELS["astra"]
     neon_id, neon_effort = runner.WORKER_MODELS["neon"]
     assert f"{sol_id} ({sol_effort})" in runner.LANE_HELP["sol"]
     assert "implements in its own worktree and returns result.patch" in runner.LANE_HELP["sol"]
+    assert f"{astra_id} ({astra_effort})" in runner.LANE_HELP["astra"]
+    assert "strongest Codex implementer" in runner.LANE_HELP["astra"]
+    assert "substantial or design-heavy work" in runner.LANE_HELP["astra"]
     assert f"{neon_id} ({neon_effort})" in runner.LANE_HELP["neon"]
     assert "the default implementer, works in its own worktree in agy's native harness" in runner.LANE_HELP["neon"]
+
+
+def test_astra_worker_lane_lifecycle_flags_quota_and_accept(repo, environment):
+    env, brief = environment
+    # 1. Default astra worker run (no --net): worktree, child/tmp, web_search="live", no network_access, edit + accept.
+    env["FAKE_MODE"] = "edit"
+    env["FAKE_WRITE_TMP"] = "1"
+    base_head = git(repo, "rev-parse", "HEAD").decode().strip()
+    (repo / "keep.txt").write_text("second commit\n")
+    git(repo, "add", "keep.txt")
+    git(repo, "commit", "-qm", "second")
+    p = invoke(environment, "astra", "--repo", repo, "--base", base_head, "--brief", brief,
+               "--setup", "printf setup-ok > setup.marker")
+    assert p.returncode == 0, p.stdout + p.stderr
+    run, meta = last_run(environment)
+    assert meta["lane"] == "astra"
+    assert meta["model"] == "gpt-6.3-astra"
+    assert meta["effort"] == "high"
+    assert meta["pool"] == "codex"
+    assert meta["sandbox"] == "workspace-write"
+    assert meta["network"] is False
+    assert meta["base"] == base_head
+    assert meta["child"]["harness"] == "codex"
+    assert meta["child"]["transcript_verified"] is True
+    assert meta["verification"]["model_ok"] is True
+    assert meta["verification"]["effort_ok"] is True
+    assert meta["verification"]["sandbox_ok"] is True
+    assert meta["verification"]["issues"] == []
+    assert "setup.marker" in meta["setup_changed_paths"]
+    assert not (run / "child/tmp").exists()  # created for execution (FAKE_WRITE_TMP wrote there) and cleaned on exit
+    assert (run / "result.patch").stat().st_size > 0
+
+    called = json.loads(Path(env["FAKE_CALLED"]).read_text())
+    args = called["args"]
+    config = tomllib.loads("\n".join(args[i + 1] for i, a in enumerate(args) if a == "-c"))
+    assert config["web_search"] == "live"
+    assert config["model_reasoning_effort"] == "high"
+    assert config["sandbox_workspace_write"] == {"exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}
+    assert args[args.index("--add-dir") + 1] == str(run / "child/tmp")
+    assert called["tmp"]["TMPDIR"] == str(run / "child/tmp")
+    assert "Network: live web search granted; sandbox network not granted (Codex sandbox policy applies)." in called["prompt"]
+
+    # accept stages and cleans up the astra worker patch cleanly (reset repo to base_head so patch applies cleanly).
+    git(repo, "reset", "--hard", "-q", base_head)
+    acc = invoke(environment, "accept", meta["run"], "--no-check")
+    assert acc.returncode == 0, acc.stdout + acc.stderr
+    assert not Path(meta["worktree"]).exists()
+    assert (repo / "keep.txt").read_text() == "worker\n"
+
+    # 2. Quota refusal uses the codex pool before queueing.
+    env["FAKE_MODE"] = "ok"
+    env["FAKE_QUOTA_JSON"] = json.dumps({"codex": {"seven_day": 95, "seven_day_resets_at": quota.iso(time.time() + 3600)}})
+    Path(env["FAKE_CALLED"]).unlink()
+    refused = invoke(environment, "astra", "--repo", repo, "--brief", brief)
+    assert refused.returncode == 77, refused.stdout + refused.stderr
+    assert not Path(env["FAKE_CALLED"]).exists()
+
+    # 3. AGENT_LOCAL_ONLY=1 refuses astra before launch.
+    env["FAKE_QUOTA_JSON"] = "{}"
+    env["AGENT_LOCAL_ONLY"] = "1"
+    local_only = invoke(environment, "astra", "--repo", repo, "--brief", brief)
+    assert local_only.returncode == 3, local_only.stdout + local_only.stderr
+    assert not Path(env["FAKE_CALLED"]).exists()
 
 
 def test_verify_agy_requires_effort_suffix_in_slug(tmp_path, monkeypatch):

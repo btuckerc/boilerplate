@@ -62,19 +62,20 @@ def test_grouping_verdicts_and_tooling_split(report_env, monkeypatch):
     (home / "src/flight-plan").mkdir(parents=True)
 
     formatted = invoke()
-    assert "| boilerplate | 1/2/1/0/0 | 4.00 | 1/1/0 |" in formatted
-    assert "| council | 0/2/0/0/0 | 3.00 | 0/0/2 |" in formatted
-    assert "| flight-plan | 0/0/0/0/1 | 6.00 | 0/0/0 |" in formatted
-    assert "| **Total** | 2/4/2/0/1 | 16.00 | 1/1/2 |" in formatted
+    assert "| Project | Runs (ask/audit/sol/astra/neon/local) | Wall hours | Audits (PASS/BLOCK/UNVERIFIED) |" in formatted
+    assert "| boilerplate | 1/2/1/0/0/0 | 4.00 | 1/1/0 |" in formatted
+    assert "| council | 0/2/0/0/0/0 | 3.00 | 0/0/2 |" in formatted
+    assert "| flight-plan | 0/0/0/0/0/1 | 6.00 | 0/0/0 |" in formatted
+    assert "| **Total** | 2/4/2/0/0/1 | 16.00 | 1/1/2 |" in formatted
     assert "Last 7 days. Running now: 0; abandoned: 0; unreadable receipts: 0." in formatted
-    assert "Building (sol, neon, local workers): 8.50 h; reviewing (asks, audits): 7.50 h." in formatted
+    assert "Building (sol, astra, neon, local workers): 8.50 h; reviewing (asks, audits): 7.50 h." in formatted
     assert ("Product: 6.00 h (1 runs); tooling: 8.00 h (7 runs); unattributed: 2.00 h (1 runs). "
             "Product share: 37.5% of wall hours.") in formatted
 
     data = json.loads(invoke("--json"))
     assert set(data["projects"]) == {"boilerplate", "council", "other:external-support", "flight-plan", "other:tree2"}
     assert data["totals"] == {
-        "runs_by_lane": {"ask": 2, "audit": 4, "sol": 2, "neon": 0, "local": 1},
+        "runs_by_lane": {"ask": 2, "audit": 4, "sol": 2, "astra": 0, "neon": 0, "local": 1},
         "wall_hours": 16.0,
         "audits": {"PASS": 1, "BLOCK": 1, "UNVERIFIED": 2},
     }
@@ -176,3 +177,16 @@ def test_queue_wait_and_accept_checks(report_env):
     assert data["queue_seconds"]["claude"] == {"runs": 2, "median": 60.0, "max": 90.0}
     assert data["accept_checks"]["pass"] == 1 and sum(data["accept_checks"].values()) == 1
     assert "Slot wait by pool" in invoke() and "check pass 1" in invoke()
+
+
+def test_astra_lane_counts_as_worker(report_env):
+    _, root = report_env
+    receipt(root, "astra-run", "/srv/workspaces/repos/worktrees/agent/flight-plan-20261211T120000-astra-task",
+            "astra", 2.5, pool="codex")
+    formatted = invoke()
+    assert "| flight-plan | 0/0/0/1/0/0 | 2.50 | 0/0/0 |" in formatted
+    assert "Building (sol, astra, neon, local workers): 2.50 h; reviewing (asks, audits): 0.00 h." in formatted
+    data = json.loads(invoke("--json"))
+    assert data["totals"]["runs_by_lane"]["astra"] == 1
+    assert data["hours_by_kind"] == {"workers": 2.5, "review": 0.0}
+    assert data["tooling_vs_product"]["product"] == {"runs": 1, "wall_hours": 2.5}

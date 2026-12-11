@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-LANES = ("ask", "audit", "sol", "neon", "local")
+LANES = ("ask", "audit", "sol", "astra", "neon", "local")
 VERDICTS = ("PASS", "BLOCK", "UNVERIFIED")
 COMPLETED_STATES = ("ok", "blockers", "unverified", "failed", "cancelled", "timeout")
 WORKTREE = re.compile(r"/worktrees/agent/([^/]+?)-\d{8}T\d{6}-[^/]+")
@@ -156,7 +156,7 @@ def report(root, home, days, now, tooling):
             row["wall_hours"] += hours
             if verdict:
                 row["audits"][verdict] += 1
-        work["workers" if lane in {"sol", "neon", "local"} else "review"] += hours
+        work["workers" if lane in {"sol", "astra", "neon", "local"} else "review"] += hours
         if isinstance(extra["queued"], (int, float)) and extra["pool"]:
             queues.setdefault(extra["pool"], []).append(float(extra["queued"]))
         if extra["check"] in accepts:
@@ -179,7 +179,7 @@ def report(root, home, days, now, tooling):
 
 
 def print_markdown(data):
-    print("| Project | Runs (ask/audit/sol/neon/local) | Wall hours | Audits (PASS/BLOCK/UNVERIFIED) |")
+    print("| Project | Runs (ask/audit/sol/astra/neon/local) | Wall hours | Audits (PASS/BLOCK/UNVERIFIED) |")
     print("| --- | ---: | ---: | ---: |")
     for name, row in [*data["projects"].items(), ("**Total**", data["totals"])]:
         name = "".join(c if c.isprintable() else "?" for c in name)  # no terminal control bytes from paths
@@ -193,7 +193,7 @@ def print_markdown(data):
     print(f"\nLast {data['days']} days. Running now: {data['running']}; abandoned: "
           f"{data['abandoned']}; unreadable receipts: {data['skipped_receipts']}.")
     work = data["hours_by_kind"]
-    print(f"\nBuilding (sol, neon, local workers): {work['workers']:.2f} h; reviewing (asks, audits): "
+    print(f"\nBuilding (sol, astra, neon, local workers): {work['workers']:.2f} h; reviewing (asks, audits): "
           f"{work['review']:.2f} h.")
     checks = data["accept_checks"]
     print("\nAccepted worker patches: check " + ", ".join(f"{k} {v}" for k, v in checks.items()) + ".")

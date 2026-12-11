@@ -120,7 +120,8 @@ CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.3-astra", "hig
 # (clause 6, 2026-12-01) allow as a subagent of another harness. The slug carries the effort.
 AGY_MODELS = {"neon": ("gemini-4-neon-high", "high")}
 CLAUDE_MODELS = {"opus": ("claude-opus-5-5", "high"), "fable": ("fable", "high")}
-WORKER_MODELS = {"sol": ("gpt-6.2-sol", "high"), "neon": ("gemini-4-neon-high", "high")}
+WORKER_MODELS = {"sol": ("gpt-6.2-sol", "high"), "astra": ("gpt-6.3-astra", "high"),
+                 "neon": ("gemini-4-neon-high", "high")}
 AUDIT_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high")}
 # agy runs in its native harness: its default prompt, the repo or worktree as its workspace (so the repo's
 # AGENTS.md loads, as for Sol), and Google's full CLI toolset (the migrate-agent-settings skill's "all tools"
@@ -141,7 +142,8 @@ DISABLE_FLAGS = ["--disable", "hooks", "--disable", "multi_agent", "--disable", 
                  "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
 CLAUDE_TOOLS = {"Read", "Grep", "Glob", "WebSearch", "WebFetch", "StructuredOutput"}
 LOCAL_TOOLS = ("read", "edit", "write", "grep", "glob")
-WORKER_LANES = ("sol", "local", "neon")  # each returns result.patch from its own worktree
+CODEX_WORKER_LANES = ("sol", "astra")
+WORKER_LANES = ("sol", "astra", "local", "neon")  # each returns result.patch from its own worktree
 # The consult may run commands (bash) to check a claim: inside the sandbox below there is no
 # network except the model relay, inputs are private writable copies (changes are discarded and
 # never touch the host), and /tmp, /run and ~/.cache are private scratch.
@@ -2571,7 +2573,7 @@ def capture_patch(worktree, base, run, *, deadline=None, cancelled=None):
 
 
 def provider_pool(lane, model=None):
-    if lane == "sol" and model in (None, "sol"):
+    if lane in CODEX_WORKER_LANES and model in (None, lane):
         return "codex"
     if lane == "audit" and (model is None or model in AUDIT_MODELS):
         return "codex"
@@ -4803,7 +4805,7 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
             child_setup = lambda: os.fchdir(cwd_fd)
             cwd = None
         input_data = memoryview(inp.read())
-        tmpdir = run / "child/tmp" if not setup and (meta["lane"] == "sol" or meta.get("child", {}).get("harness") == "agy") else None
+        tmpdir = run / "child/tmp" if not setup and (meta["lane"] in CODEX_WORKER_LANES or meta.get("child", {}).get("harness") == "agy") else None
         before = child_pids()
         proc = subprocess.Popen(command, cwd=cwd, env=child_env(tmpdir=tmpdir, setup=setup), stdin=subprocess.PIPE, preexec_fn=child_setup,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=pass_fds)
@@ -5342,12 +5344,12 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         validate_local_schema(schema)
     if lane == "audit":
         model, effort = AUDIT_MODELS[args.model]
-    elif lane == "sol":
-        model, effort = WORKER_MODELS["sol"]
+    elif lane in CODEX_WORKER_LANES:
+        model, effort = WORKER_MODELS[lane]
     else:
         model, effort = ("vllm", "medium")
     harness = "omp" if omp else "codex"
-    sandbox = "workspace-write" if lane == "sol" else "read-only"
+    sandbox = "workspace-write" if lane in CODEX_WORKER_LANES else "read-only"
     if lane == "neon":
         model, effort = WORKER_MODELS["neon"]
         harness, sandbox = "agy", "agy-sandbox"
@@ -5379,7 +5381,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     fcntl.flock(runner_lock, fcntl.LOCK_EX)
     child = run / "child"
     child.mkdir()
-    if lane == "sol":
+    if lane in CODEX_WORKER_LANES:
         (child / "tmp").mkdir()
     atomic_bytes(run / "brief.md", brief)
     atomic_bytes(run / "events.jsonl", b"")
@@ -5436,7 +5438,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
                         "search_web granted; commands run without network; MCP refused" if harness == "agy" else
                         "granted to local vLLM" if omp else
-                        "granted" if network else "not granted; Codex sandbox policy applies")
+                        "live web search and sandbox network granted" if network else
+                        "live web search granted; sandbox network not granted (Codex sandbox policy applies)")
         if lane == "ask":
             execution = (
                 (f"You may run short commands (bash) in a sandbox with no network except the model endpoint "
@@ -5611,11 +5614,11 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             command = [codex_cmd if codex_ask else "codex", "exec", "--ignore-user-config", "--ignore-rules"]
             if codex_ask:
                 command += consult_args
-            command += ["-m", model, "-c", f'model_reasoning_effort="{effort}"']
+            command += ["-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'web_search="live"']
             if not codex_ask:
                 command += ["-s", sandbox]
             command += DISABLE_FLAGS
-            if lane == "sol":
+            if lane in CODEX_WORKER_LANES:
                 command += ["-c", "sandbox_workspace_write.exclude_slash_tmp=true",
                             "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                             "--add-dir", str(child / "tmp")]
@@ -5630,7 +5633,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         atomic_json(run / "meta.json", meta)
         if allowance <= 0:  # admission used the whole budget: record a timeout without starting a worker
             terminal = "timeout"
-        if lane == "sol" and args.setup and not terminal:
+        if lane in CODEX_WORKER_LANES and args.setup and not terminal:
             child_code, terminal = execute(["/bin/sh", "-c", args.setup], cwd, run, meta, deadline, interrupted,
                                            setup=True, runner_lock=runner_lock, slot_lock=slot,
                                            unstopped=child_unstopped)
@@ -7149,7 +7152,7 @@ def accept(args, root):
 
     with get_run(root, args.run, persist=False, lock_accept=True) as (run, meta), contextlib.ExitStack() as files:
         if meta.get("lane") not in WORKER_LANES or meta.get("state") not in {"ok", "blockers"}:
-            raise ValueError(f"accept requires a finished sol, local or neon run in state ok or blockers "
+            raise ValueError(f"accept requires a finished sol, astra, local or neon run in state ok or blockers "
                              f"(got {meta.get('lane')}/{meta.get('state')})")
         try:
             run_lock = files.enter_context(open_lock(run / "runner.lock", create=False))
@@ -7495,6 +7498,8 @@ def nonnegative(value):
 LANE_HELP = {
     "sol": f"{WORKER_MODELS['sol'][0]} ({WORKER_MODELS['sol'][1]}) implements in its own worktree and returns "
            "result.patch: when agent-run refuses Neon or Neon failed the check",
+    "astra": f"{WORKER_MODELS['astra'][0]} ({WORKER_MODELS['astra'][1]}), the strongest Codex implementer, "
+             "implements in its own worktree and returns result.patch: for substantial or design-heavy work",
     "neon": f"{WORKER_MODELS['neon'][0]} ({WORKER_MODELS['neon'][1]}), the default implementer, works in its own "
             "worktree in agy's native harness (commands in agy's sandbox without network), runs the acceptance check "
             "itself and returns result.patch",
@@ -7535,7 +7540,7 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     subs = parser.add_subparsers(dest="lane", required=True)
-    for lane in ("sol", "neon", "ask", "audit", "local"):
+    for lane in ("sol", "astra", "neon", "ask", "audit", "local"):
         sub = subs.add_parser(lane, help=LANE_HELP[lane], description=LANE_HELP[lane])
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         sub.add_argument("--repo", required=lane != "ask")
@@ -7554,7 +7559,7 @@ def main(argv=None):
             sub.add_argument("--brief", required=True)
         if lane in WORKER_LANES:
             sub.add_argument("--base")
-        if lane == "sol":
+        if lane in CODEX_WORKER_LANES:
             sub.add_argument("--net", action="store_true",
                              help="network access while Codex can read your files: director-level trust")
             sub.add_argument("--setup", help="unsandboxed director command run in the worktree first "

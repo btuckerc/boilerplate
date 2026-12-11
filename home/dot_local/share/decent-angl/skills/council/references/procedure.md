@@ -116,7 +116,7 @@ separate review run using [scoring](scoring.md).
 Use `schema.json` for all ordinary reviews, including follow-ups.
 
 ```json
-{"type":"object","additionalProperties":false,"required":["verdict","top_risk","findings"],"properties":{"verdict":{"type":"string","enum":["APPROVE","CHANGES"]},"top_risk":{"type":"string","minLength":1},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","status","severity","location","claim","evidence","fix"],"properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["new","resolved","open"]},"severity":{"type":"string","enum":["blocker","should","nit"]},"location":{"type":"string","minLength":1},"claim":{"type":"string","minLength":1},"evidence":{"type":"string","minLength":1},"fix":{"type":"string","minLength":1}}}}}}
+{"type":"object","additionalProperties":false,"required":["verdict","top_risk","findings"],"properties":{"verdict":{"type":"string","enum":["APPROVE","CHANGES"]},"top_risk":{"type":"string","minLength":1},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","status","severity","location","claim","evidence","fix"],"properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["new","resolved","open"]},"severity":{"type":"string","enum":["blocker","should","nit"]},"location":{"type":"string","minLength":1},"claim":{"type":"string","minLength":1},"evidence":{"type":"string"},"fix":{"type":"string"}}}}}}
 ```
 
 Adapt this first-pass brief. Include the verification method in `fix`.

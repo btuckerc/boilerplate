@@ -299,7 +299,7 @@ def report(run: str, seats: dict[str, dict], attempts: list[dict], existing: set
             extras[r["name"]].append(r)
     for name, runs in extras.items():
         label = "Unscored run"
-        if runs[0]["review"]:
+        if any(r["review"] for r in runs):
             label = "Existing seat row for" if runs[0]["seat"] in existing else "Uncounted review"
         models = ", ".join(sorted({r["model"] for r in runs}))
         seconds = _sum_known(r["active_s"] for r in runs)
@@ -413,7 +413,7 @@ def summary(args: argparse.Namespace) -> int:
         print(f"| {seat} | {model} | {len(councils)} | {recent} | {verified} | {share} | {cost:.2f} | {unknown} | {per} |")
     snapshots = sorted(p for p in COUNCIL_DIR.glob("*/receipts.jsonl") if RUN.fullmatch(p.parent.name))
     if snapshots:
-        recent_runs = {p.parent.name: [json.loads(line) for line in p.read_text().splitlines()]
+        recent_runs = {p.parent.name: [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
                        for p in snapshots[-args.last:]}
         print("\n" + usage_table(recent_runs))
     return 0

@@ -2571,6 +2571,7 @@ def council_schemas():
 
 def test_council_schemas_are_strict():
     schemas = council_schemas()
+    assert len(schemas) == 5
     for schema in schemas:
         runner.strict_schema(schema)
         runner.validate_local_schema(schema)
@@ -2598,7 +2599,9 @@ def test_council_schemas_are_strict():
             if "score" in clean:
                 clean.update({"score": 10, "raise": "none"})
             runner.validate(clean, schema)
-            for key in finding:
+            resolved = dict(finding, status="resolved", fix="", evidence="")
+            runner.validate(dict(clean, findings=[resolved]), schema)
+            for key in ("id", "status", "severity", "location", "claim"):
                 with pytest.raises(ValueError):
                     runner.validate(dict(example, findings=[dict(finding, **{key: ""})]), schema)
 

@@ -552,6 +552,16 @@ def test_discover_numbered_seats_even_if_only_one_seat_gets_counts(receipts, cap
     assert attempts(run) == snapshot
 
 
+def test_uncounted_review_after_non_review_with_same_name(receipts, capsys):
+    _, create = receipts
+    run = "2026-12-04-retry"
+    name = run + "-sol-r1"
+    create(name, score=None)
+    create(name, score=None, verdict="APPROVE")
+    assert module.main(["add", run, "20"]) == 0
+    assert "Uncounted review " + name in capsys.readouterr().out
+
+
 def test_design_only_parallel_usage_and_unknown_cost(receipts, capsys):
     _, create = receipts
     run = "2026-12-11-decision"
@@ -576,6 +586,8 @@ def test_design_only_parallel_usage_and_unknown_cost(receipts, capsys):
     assert one["cost_usd"] is two["cost_usd"] is one["ask_state_isolated"] is None
     expected = f"| {run} | 2 | 3m00s | 2m30s | 0m15s |"
     assert expected in capsys.readouterr().out
+    with (module.COUNCIL_DIR / run / "receipts.jsonl").open("a") as snapshot:
+        snapshot.write("\n  \n")
     assert module.main(["summary", "--last", "1"]) == 0
     assert expected in capsys.readouterr().out
 

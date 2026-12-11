@@ -99,7 +99,8 @@ escalation, because it spreads load.
    `CODEX_MODELS`/`AGY_MODELS`/`CLAUDE_MODELS` (asks and council
    seats), plus the
    lane text in `director-rules.md` (rendered to `~/.claude/CLAUDE.md` and
-   `~/.gemini/GEMINI.md`) and the council seat table; confirm with
+   `~/.gemini/GEMINI.md`) and the council skill's
+   [Choose independent questions](../council/SKILL.md#choose-independent-questions) section. Confirm with
    one `agent-run ask` whose receipt shows no verification issue. The Local
    seat has no model-map entry: it follows the model nous serves. The
    Claude director is `model` and `modelSettings` in the Claude `modify_settings.json`.

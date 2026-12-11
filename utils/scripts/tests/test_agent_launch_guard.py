@@ -17,6 +17,7 @@ def run(command, background=True, tool="Bash"):
 @pytest.mark.parametrize("command", [
     "agent-run ask --model sol --brief b.md --timeout 1800 2>&1 | tail -3",
     "cd repo && agent-run sol --repo . --base HEAD --brief b.md > log 2>&1",
+    "cd repo && agent-run astra --repo . --base HEAD --brief b.md > log 2>&1",
     "R=x; agent-run audit --repo . --packet p.md --candidate HEAD &>log",
     "timeout 3700 ~/.local/bin/agent-run --json ask --model sol --brief b.md",
     "for f in a b\ndo\n  test -f $f\ndone\nagent-run sol --repo . --brief b.md",
@@ -75,6 +76,8 @@ def test_non_launches_pass(command, background):
     ("agent-run ask --model sol --brief b.md", False, "run_in_background"),
     ("(agent-run ask --model sol --brief b.md > log 2>&1 &)", False, "detach"),
     ("nohup agent-run sol --repo . --brief b.md >log 2>&1", True, "detach"),
+    ("nohup agent-run astra --repo . --brief b.md >log 2>&1", True, "detach"),
+    ("agent-run astra --repo . --brief b.md &", True, "detach"),
     ("agent-run local --repo . --brief b.md & disown", True, "detach"),
     ("for s in sol fable; do agent-run ask --model $s --brief b-$s.md; done", True, "one agent-run launch"),
     ("for i in $(seq 1 120); do out=$(agent-run ask --model sol --brief b.md 2>&1); sleep 60; done", True, "one agent-run"),
@@ -82,6 +85,8 @@ def test_non_launches_pass(command, background):
     ("for s in sol fable\ndo\n  agent-run ask --model $s --brief b.md\ndone", True, "one agent-run"),
     ("agent-run --json ask --model sol --brief b.md", False, "run_in_background"),
     ("/home/u/.local/bin/agent-run sol --repo . --brief b.md", False, "run_in_background"),
+    ("/home/u/.local/bin/agent-run astra --repo . --brief b.md", False, "run_in_background"),
+    ("agent-run astra --repo . --brief b.md", False, "run_in_background"),
     ("agent-run ask --model sol --brief b.md; agent-run ask --help", False, "run_in_background"),
     ("result=\"$(agent-run ask --model sol --brief b.md)\"", False, "run_in_background"),
     ("~/.local/bin/agent-run ask --model sol --brief b.md &", True, "detach"),
@@ -244,6 +249,7 @@ def run_agy_hook(command, tool="run_command"):
 
 def test_antigravity_pretooluse_contract():
     assert run_agy_hook("agent-run ask --model sol --brief b.md") == {"decision": "allow"}
+    assert run_agy_hook("agent-run astra --repo . --brief b.md") == {"decision": "allow"}
     assert run_agy_hook("agy --version") == {"decision": "allow"}
     assert run_agy_hook("agy '--version'") == {"decision": "allow"}
     assert run_agy_hook("antigravity --version 2>/tmp/example\\ log") == {"decision": "allow"}
@@ -267,6 +273,7 @@ def test_antigravity_pretooluse_contract():
         ("agent-run ask --model sol --brief b.md <<< --help &", "detach"),
         ("agent-run ask --model sol --brief a.md; agent-run ask --model opus --brief b.md", "one agent-run launch"),
         ("nohup agent-run ask --model sol --brief b.md", "detach"),
+        ("nohup agent-run astra --repo . --brief b.md", "detach"),
     ):
         res = run_agy_hook(cmd)
         assert res["decision"] == "deny" and snippet in res["reason"]

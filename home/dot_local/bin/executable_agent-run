@@ -3825,7 +3825,8 @@ def agy_settings(worktree=None, readable=(), scratch=None, *, network=False):
     """Session-only rules. Pin default mode because auto implicitly enables the terminal sandbox.
 
     agy 1.5.28's read_url and sandboxProxy cover HTTP. Raw SSH needs host access. For --net approve shell
-    commands explicitly, leaving the file tools subject to review outside their grants.
+    commands explicitly, leaving the file tools subject to review outside their grants. Clear permissions.ask
+    explicitly because agy merges allow/ask/deny field by field and saved ask rules outrank allow.
     https://antigravity.google/docs/sandbox/?tab=cli
     """
     private = [str(p) for p in agy_private()]
@@ -3839,7 +3840,7 @@ def agy_settings(worktree=None, readable=(), scratch=None, *, network=False):
         deny.append("write_file(*)")
     else:
         allow.append(f"write_file({worktree})")
-    return {"permissions": {"allow": allow, "deny": deny}, "enableTerminalSandbox": not network,
+    return {"permissions": {"allow": allow, "ask": [], "deny": deny}, "enableTerminalSandbox": not network,
             "agentMode": "", "toolPermission": "request-review" if network else "proceed-in-sandbox",
             "allowNonWorkspaceAccess": False}
 
@@ -3891,6 +3892,7 @@ def agy_grant_ok(meta):
             and settings.get("agentMode") == ""
             and settings.get("toolPermission") == ("request-review" if network else "proceed-in-sandbox")
             and commands == (["command(*)"] if network else [])
+            and permissions.get("ask") == []
             and settings.get("allowNonWorkspaceAccess") is False and "mcp(*)" in deny
             and ("write_file(*)" in deny) == (meta.get("lane") == "ask"))
 
@@ -5620,7 +5622,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                        "use ssh -F ~/.ssh/config -o BatchMode=yes HOST COMMAND. Keep key material private.\n")
         elif harness == "agy" or (lane == "ask" and harness == "codex"):
             prompt += ("Fleet SSH access is not implicit. If you need an unavailable server check, "
-                       "name it for the director to run or delegate to agent-run astra --net.\n")
+                       "name it for the director to run or delegate to agent-run astra --net or agent-run neon --net.\n")
         cwd = repo
         if lane in WORKER_LANES:
             git_kw = {"deadline": deadline, "cancelled": is_cancelled} if omp else {}

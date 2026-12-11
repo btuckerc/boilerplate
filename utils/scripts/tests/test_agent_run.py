@@ -2369,7 +2369,8 @@ def test_consults_and_neon_route_ssh_checks_to_director(environment, repo, lane)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     assert "ssh_wrapper" not in meta and not (run / "ssh-bin").exists()
-    assert "agent-run astra --net" in (run / "prompt.md").read_text()
+    prompt = (run / "prompt.md").read_text()
+    assert "agent-run astra --net" in prompt and "agent-run neon --net" in prompt
     args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
     assert all("/.ssh" not in arg for arg in args)
 
@@ -2397,10 +2398,12 @@ def test_neon_net_grants_host_shell_for_one_launch(repo, environment, lane):
     assert settings["agentMode"] == "" and settings["enableTerminalSandbox"] is False
     assert settings["toolPermission"] == "request-review" and settings["allowNonWorkspaceAccess"] is False
     assert {"command(*)", "read_url(*)"} <= set(settings["permissions"]["allow"])
+    assert settings["permissions"]["ask"] == []
     deny = settings["permissions"]["deny"]
     assert "mcp(*)" in deny and f"read_file({Path(env['AGENT_RUN_AGY_HOME']).resolve()})" in deny
     assert "ssh vision" in args[-1] and "vision-ctl status" in args[-1] and "outside agy's terminal sandbox" in args[-1]
-    assert "voids your answer" not in args[-1] and "agent-run astra --net" not in args[-1]
+    assert "voids your answer" not in args[-1]
+    assert "agent-run astra --net" not in args[-1] and "agent-run neon --net" not in args[-1]
     assert (repo / "keep.txt").read_text() == "original\n"
     if lane == "ask":
         assert "write_file(*)" in deny and "make no changes" in args[-1]
@@ -2427,6 +2430,25 @@ def test_neon_unrequested_sandbox_bypass_invalidates_receipt(environment):
     _, meta = last_run(environment)
     assert meta["state"] == "unverified" and not meta["verification"]["sandbox_ok"]
     assert any("sandbox bypass" in issue for issue in meta["verification"]["issues"])
+
+
+@pytest.mark.parametrize("lane, network", [("ask", False), ("ask", True), ("neon", False), ("neon", True)])
+def test_agy_settings_clears_ask_rules_and_grant_checks_it(lane, network):
+    worktree = "/tmp/wt" if lane == "neon" else None
+    settings = runner.agy_settings(worktree, network=network)
+    assert settings["permissions"]["ask"] == []
+    meta = {
+        "lane": lane,
+        "network": network,
+        "sandbox": "agy-host" if network else "agy-sandbox",
+        "web": [*runner.AGY_WEB, runner.AGY_URL_GRANT],
+        "agy_launch": {"sandbox_flag": not network, "settings": settings},
+    }
+    assert runner.agy_grant_ok(meta)
+    settings["permissions"]["ask"] = ["command(*)"]
+    assert not runner.agy_grant_ok(meta)
+    del settings["permissions"]["ask"]
+    assert not runner.agy_grant_ok(meta)
 
 
 def test_quota_missing_stale_and_reset(tmp_path):
@@ -5627,6 +5649,7 @@ def test_neon_ask_runs_agy_read_only_with_a_transcript_receipt(environment):
     assert settings["toolPermission"] == "proceed-in-sandbox" and settings["allowNonWorkspaceAccess"] is False
     assert args[-2] == "-p" and "Brief:" in args[-1] and called["child"] == "1"
     assert "read_url(*)" in settings["permissions"]["allow"]
+    assert settings["permissions"]["ask"] == []
     assert "search_web and URL reads granted" in args[-1] and "MCP refused" in args[-1]
     assert str(Path.cwd().resolve()) in args[-1] and args[-1] == (run / "prompt.md").read_text()
     workspace = json.loads(Path(env["FAKE_ENV"]).with_name("agy.json").read_text())
@@ -6906,7 +6929,7 @@ def test_neon_worker_runs_in_its_worktree_with_agys_sandbox_and_returns_a_patch(
     assert settings["enableTerminalSandbox"] and settings["toolPermission"] == "proceed-in-sandbox"
     assert settings["allowNonWorkspaceAccess"] is False
     allow = settings["permissions"]["allow"]
-    assert "read_url(*)" in allow
+    assert "read_url(*)" in allow and settings["permissions"]["ask"] == []
     assert f"write_file({meta['worktree']})" in allow and f"write_file({run / 'child/tmp'})" in allow
     assert f"read_file({brief.parent.resolve()})" in allow and "write_file(*)" not in settings["permissions"]["deny"]
     assert f"write_file({Path(env['AGENT_RUN_AGY_HOME']).resolve()})" in settings["permissions"]["deny"]

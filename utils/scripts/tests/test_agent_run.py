@@ -387,7 +387,7 @@ if pathlib.Path(sys.argv[0]).name == "agy":
             calls.append({"name": "edit_file", "args": {"Path": json.dumps(os.environ["AGENT_RUN_AGY_HOME"] + "/settings.json")}})
             outcomes.append({"status": "ERROR"})
     if mode == "agy-worker-url-read":
-        calls.append({"name": "read_url_content", "args": {}})
+        calls.append({"name": "run_command", "args": {"CommandLine": json.dumps("curl https://example.com/")}})
         outcomes.append({"status": "DONE"})
     receipt(pathlib.Path(os.environ["FAKE_ENV"]).with_name("agy.json"), json.dumps(
         {"cwd": os.getcwd(), "agent": agent, "tmpdir": os.environ.get("TMPDIR")}))
@@ -6710,7 +6710,7 @@ def test_neon_worker_runs_in_its_worktree_with_agys_sandbox_and_returns_a_patch(
     assert f"read_file({brief.parent.resolve()})" in allow and "write_file(*)" not in settings["permissions"]["deny"]
     assert f"write_file({Path(env['AGENT_RUN_AGY_HOME']).resolve()})" in settings["permissions"]["deny"]
     assert "Run the brief's acceptance check yourself." in args[-1] and "voids your answer" in args[-1]
-    assert "read_url_content" in args[-1] and "without network" not in args[-1]
+    assert "sandboxed commands can read URLs via read_url(*)" in args[-1] and "without network" not in args[-1]
     agy = json.loads(Path(env["FAKE_ENV"]).with_name("agy.json").read_text())
     assert agy["cwd"] == meta["worktree"] and agy["tmpdir"] == str(run / "child/tmp")
     accepted = invoke(environment, "accept", meta["run"], "--no-check")
@@ -6737,7 +6737,7 @@ def test_neon_receipt_accepts_url_reads(repo, environment, lane):
     assert p.returncode == 0, p.stdout + p.stderr
     _, meta = last_run(environment)
     assert meta["state"] == "ok" and meta["verification"]["tools_ok"]
-    assert meta["network"] and meta["web"] == ["search_web", "read_url_content", "read_url(*)"]
+    assert meta["network"] and meta["web"] == ["search_web", "read_url(*)"]
 
 
 def test_neon_long_brief_is_read_from_the_run_not_inlined(environment):

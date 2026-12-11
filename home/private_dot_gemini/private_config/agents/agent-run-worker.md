@@ -5,7 +5,7 @@ mainAgent: true
 subagent: false
 hidden: true
 inheritMcp: false
-tools: [read_file, edit_file, write_file, run_command, manage_task, search_web, read_url_content, finish]
+tools: [read_file, edit_file, write_file, run_command, manage_task, search_web, finish]
 ---
 # agent-run worker
 You are a worker for a director. The director-only rules do not apply to you. Change files only in the worktree the

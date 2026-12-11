@@ -130,7 +130,7 @@ AUDIT_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.3-astra", "hig
 # ~/.gemini/config/agents. run_command runs in agy's terminal sandbox (read_url grants web access, writes only to the
 # workspace and temporary folders; utils/nous/apparmor/antigravity grants it the user namespaces Ubuntu
 # withholds); session rules confine agy's own writes to the workspace and the run's scratch folder.
-AGY_WEB = ("search_web", "read_url_content")
+AGY_WEB = ("search_web",)
 AGY_URL_GRANT = "read_url(*)"
 AGY_TOOLS = {"ask": ("read_file", "run_command", "manage_task", *AGY_WEB, "finish"),
              "neon": ("read_file", "edit_file", "write_file", "run_command", "manage_task", *AGY_WEB, "finish")}
@@ -5427,7 +5427,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         "live web search granted, sandbox network disabled by --no-net")
     elif harness == "agy":
         web = [*AGY_WEB, AGY_URL_GRANT]
-        network_note = "search_web and URL reads granted (read_url_content when available, or curl in the sandbox). MCP refused"
+        network_note = f"search_web and URL reads granted (sandboxed commands can read URLs via {AGY_URL_GRANT}). MCP refused"
     elif harness == "claude":
         web = list(CLAUDE_WEB)
         network_note = "WebSearch and WebFetch granted"

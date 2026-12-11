@@ -62,7 +62,7 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
 - DNS as clt: dnsmasq on 53053, Unbound forwards `home.arpa` and `78.77.10.in-addr.arpa`
   to it, `private-domain home.arpa,plex.direct,local.hexos.com` (exempts `*.plex.direct` and
   `*.local.hexos.com` from DNS rebind protection so LAN Plex and HexOS Local TLS resolve),
-  Unbound overrides `photos.weavedweb.com`, `drive.weavedweb.com` and `read.weavedweb.com` (`ceb12d7b`) -> `10.77.78.124` (Split-DNS
+  Unbound overrides `photos.weavedweb.com`, `drive.weavedweb.com` and `read.weavedweb.com` (`ceb12d7b`) and `surf.angl.gg` (`3896d3ae`) -> `10.77.78.124` (Split-DNS
   direct LAN HTTPS), DNSSEC, prefetch, aggressive NSEC, serve-expired (TTL 86400, client timeout
   1800 ms), msg/rrset cache 64m/128m.
 - TV-only Unbound DNSBL & DNS enforcement (`samsung-tv`, `10.77.78.173/32` only; rest of LAN
@@ -122,7 +122,8 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
   `10.77.254.6/30`), peer `oci-relay` (UUID `4ac089ce-c046-47dc-ab3e-35226109df20`, endpoint
   `193.122.213.33:51820`, `keepalive=25`, allowed `10.77.254.5/32`). Firewall rules on
   `wireguard` group: pass TCP/UDP `10.77.254.5/32 -> 10.77.78.124/32` port `443`
-  (`e2bb1605-0ea5-48dd-88fa-876455445a11`) and transit ICMP `10.77.254.4/30`
+  (`e2bb1605-0ea5-48dd-88fa-876455445a11`), pass UDP `10.77.254.5/32 -> 10.77.78.124/32` port `27015`
+  (CS2 surf, max 256 states, `b7a17888-08f1-44f2-a203-b849cc81db6e`) and transit ICMP `10.77.254.4/30`
   (`2c073121-4412-4ad4-a52d-5405d5668c61`). Zero WAN port open on `elsie` for HTTPS.
 - Static neighbor (Interfaces > Neighbors): winbox `10.77.78.120` = `10:ff:e0:b9:a8:21`, so a
   routed magic packet reaches it asleep (its NIC does not answer ARP in S3).
@@ -172,6 +173,7 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Change log
 
+- 2026-12-11 CS2 surf server (`surf.angl.gg`, repo `src/cs2-surf`): added `wireguard` pass UDP `10.77.254.5/32 -> 10.77.78.124/32:27015` max 256 states (`b7a17888`), Unbound override `surf.angl.gg -> 10.77.78.124` (`3896d3ae`); relay gained UDP 27015 DNAT ahead of per-source (1000 pkt/s) and total (3000 pkt/s, 4 MB/s) caps, an OCI ingress rule, and Cloudflare DNS-only `A surf.angl.gg -> 193.122.213.33` (after release audit `20261211T195602-audit-5aff` PASS). Verified `dig +short @10.77.78.1 surf.angl.gg` `(none) -> 10.77.78.124`, A2S via `193.122.213.33:27015` from nous (p50 105 ms), and a winbox CS2 client joined through the relay (`active`, 46 ms); photos/drive still 200.
 - 2026-12-04 vision BIOS `Fast` > `Restore AC Power Loss By IO`: Power Off -> Power On, through glkvm (reboot via TrueNAS API, Delete during POST, F4). vision down 21:22-21:28:40 UTC; apps RUNNING and photos/drive/HexOS HTTP 200 after. Not tested by pulling power.
 - 2026-12-04 GL.iNet KVM `glkvm` added on switch port 6, cabled to vision; dnsmasq host `glkvm` 10.77.78.114 (`7b34cee1`). Verified: login, live 1080p screen of vision's TrueNAS console, Caps Lock LED round trip.
 - 2026-12-04 Power cut 02:46 EST rebooted elsie; the Orbi handed out `192.168.100.21` (no Cox sync) until 08:26:56, so the site was offline ~5h40m. vision stayed off afterwards; a broadcast magic packet from macmini woke it in ~80 s. Added `com.homelab.vision-wake` on macmini (ping every 5 min, wake on no answer); removed the same day: recovery belongs on vision (BIOS power-on after AC loss, open item).

@@ -37,7 +37,7 @@ convention for hosts.
   `0.0.0.0/0,10.77.77.1,10.77.78.120/32,10.77.77.1,10.77.78.122/32,10.77.77.1,10.77.78.124/32,10.77.77.1`. Pushes `/32` host routes for `winbox` (.120), `vision` (.122), and `vision-ingress` (.124) via `10.77.77.1`
   so macOS/iOS clients with Tailscale `accept-routes=true` route them over `wg0` via longest-prefix
   match while preserving the `0.0.0.0/0` default gateway.
-- Unbound `privatedomain`: `home.arpa,plex.direct,local.hexos.com`. Host overrides: `valheim.angl.gg -> 10.77.77.157`, `vision.home.arpa -> 10.77.78.122` (`b0cebe83`), `photos.weavedweb.com -> 10.77.78.124` (`95749f1c`), `drive.weavedweb.com -> 10.77.78.124` (`9e0d4bff`), `read.weavedweb.com -> 10.77.78.124` (`f6439bf4`).
+- Unbound `privatedomain`: `home.arpa,plex.direct,local.hexos.com`. Host overrides: `valheim.angl.gg -> 10.77.77.157`, `vision.home.arpa -> 10.77.78.122` (`b0cebe83`), `photos.weavedweb.com -> 10.77.78.124` (`95749f1c`), `drive.weavedweb.com -> 10.77.78.124` (`9e0d4bff`), `read.weavedweb.com -> 10.77.78.124` (`f6439bf4`), `surf.angl.gg -> 10.77.78.124` (`e2dbc44e`).
 - Site-to-site kernel WireGuard (`if_wg.ko`, `wg0`, MTU `1420`, UDP `51820`): server `s2s-elsie`
   (UUID `f118a4a6-c00d-4be2-baba-1118f6f50256`, `10.77.254.1/30`), peer `elsie-s2s`
   (UUID `6f1a8cf5-c639-45ea-af22-5eec036e9f98`, endpoint `70.175.223.206:51820`, `keepalive=25`,
@@ -78,6 +78,7 @@ GS305E, unmanaged in practice (no agent access recorded).
 
 ## Change log
 
+- 2026-12-11 Added Unbound Split-DNS override `surf.angl.gg -> 10.77.78.124` (`e2dbc44e-bf20-4aac-bc6f-523a6f6effaf`, CS2 surf page and game on Vision). Verified `dig +short @10.77.77.1 surf.angl.gg` `(none) -> 10.77.78.124`.
 - 2026-11-30 Added Unbound Split-DNS override `read.weavedweb.com -> 10.77.78.124` (`f6439bf4-177e-4743-8f22-0807248565d6`, Storyteller via Vision Caddy). Verified `dig +short @10.77.77.1 read.weavedweb.com` `(none) -> 10.77.78.124` and `https://read.weavedweb.com/api/health` HTTP 200 over `wg0`.
 
 - 2026-11-28 Added Unbound `privatedomain` `plex.direct,local.hexos.com`, Split-DNS overrides `photos.weavedweb.com`/`drive.weavedweb.com` -> `10.77.78.124` (`95749f1c`, `9e0d4bff`), and `10.77.78.124/32` to DHCP Option 121 (`08f67009`). Verified valid HTTPS to both over `wg0`.

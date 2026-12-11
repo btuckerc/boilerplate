@@ -122,7 +122,7 @@ AGY_MODELS = {"neon": ("gemini-4-neon-high", "high")}
 CLAUDE_MODELS = {"opus": ("claude-opus-5-5", "high"), "fable": ("fable", "high")}
 WORKER_MODELS = {"sol": ("gpt-6.2-sol", "high"), "astra": ("gpt-6.3-astra", "high"),
                  "neon": ("gemini-4-neon-high", "high")}
-AUDIT_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high")}
+AUDIT_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.3-astra", "high")}
 # agy runs in its native harness: its default prompt, the repo or worktree as its workspace (so the repo's
 # AGENTS.md loads, as for Sol), and Google's full CLI toolset (the migrate-agent-settings skill's "all tools"
 # list) minus subagent spawning, through the agent-run-consult and agent-run-worker agents chezmoi installs in
@@ -7551,8 +7551,8 @@ def main(argv=None):
         if lane != "local":
             sub.add_argument("--ignore-quota", action="store_true", help="skip the cloud quota check")
         if lane == "audit":
-            sub.add_argument("--model", choices=[*AUDIT_MODELS], default="sol",
-                             help="audit model: sol; astra after a Sol provider safety refusal survives one neutral reword")
+            sub.add_argument("--model", choices=[*AUDIT_MODELS], default="astra",
+                             help="audit model: astra (default, gpt-6.3-astra)")
             sub.add_argument("--packet", required=True)
             sub.add_argument("--candidate", required=True)
         else:

@@ -19,9 +19,8 @@ neither audits nor tests grant commit or publish authority.
   packet and audit.
 - When running discovery, run one
   `agent-run ask --model MODEL --repo DIR --brief BRIEF --schema FILE` on a clean
-  checkout of the candidate (`git worktree add --detach DIR COMMIT`), preferring
-  a model outside the auditor's OpenAI family (`opus`, `neon` or `fable`;
-  `astra` and `sol` share the auditor's family). `FILE` holds the output of
+  checkout of the candidate (`git worktree add --detach DIR COMMIT`) with
+  `--model neon`, outside the auditor's family (Astra). `FILE` holds the output of
   `agent-discover schema`, and `BRIEF` holds the `agent-discover brief` preamble
   followed by the contract with its `Threat-Model:` line. Fix every verified
   blocker and major in one batch with the smallest change, deleting or narrowing
@@ -53,9 +52,10 @@ Its `result.json` is the publish receipt. Publish with it enforced: for
 boilerplate, `DECENT_ANGL_PUBLISH_RECEIPT=<run>/result.json
 DECENT_ANGL_PUBLISH_PACKET=packet.md decent-angl-sync reconcile` (without the
 variables the receipt is not checked). If a provider's filter refuses the
-audit, reword the packet in neutral terms once; if Sol refuses again, run the
-same packet with `--model astra`. Only a Sol or Astra audit clears the gate; if
-both refuse, hold the change and ask Tucker.
+audit, reword the packet in neutral terms once. Audits run on Astra 6.3 (the
+default `--model astra`, `gpt-6.3-astra`); Tucker does not use Sol. Only an
+Astra audit clears the gate; if Astra refuses again, hold the change and ask
+Tucker.
 
 ## 3. After a BLOCK
 

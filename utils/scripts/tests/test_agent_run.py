@@ -1564,7 +1564,7 @@ def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
     candidate = git(repo, "rev-parse", "HEAD").decode().strip()
     packet = repo.parent / "packet.md"
     packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: the served model is untrusted\nContract and synthetic evidence\n")
-    p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo)
+    p = invoke(environment, "audit", "--model", "sol", "--packet", packet, "--candidate", candidate, "--repo", repo)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     source = (BIN / "executable_decent-angl-sync").read_text()
@@ -2015,21 +2015,21 @@ def test_audit_astra_model_and_help(repo, environment):
     assert p.returncode == 0, p.stdout + p.stderr
     payload = json.loads(p.stdout)
     meta, result = payload["meta"], payload["result"]
-    assert (meta["model"], meta["effort"]) == runner.AUDIT_MODELS["astra"] == ("gpt-6.2-astra", "high")
+    assert (meta["model"], meta["effort"]) == runner.AUDIT_MODELS["astra"] == ("gpt-6.3-astra", "high")
     assert meta["pool"] == "codex" and meta["sandbox"] == "read-only"
     assert meta["verification"]["model_ok"] is True
     assert meta["verification"]["effort_ok"] is True
     assert meta["verification"]["sandbox_ok"] is True
-    assert result["model"] == "gpt-6.2-astra" and result["accepted"] is True and result["verdict"] == "PASS"
+    assert result["model"] == "gpt-6.3-astra" and result["accepted"] is True and result["verdict"] == "PASS"
     args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
-    assert args[args.index("-m") + 1] == "gpt-6.2-astra"
+    assert args[args.index("-m") + 1] == "gpt-6.3-astra"
     assert 'model_reasoning_effort="high"' in args
     assert args[args.index("-s") + 1] == "read-only"
 
     help_proc = invoke(environment, "audit", "--help")
     assert help_proc.returncode == 0
     normalized = " ".join(help_proc.stdout.split())
-    assert "audit model: sol; astra after a Sol provider safety refusal survives one neutral reword" in normalized
+    assert "audit model: astra (default, gpt-6.3-astra)" in normalized
     bad = invoke(environment, "audit", "--model", "opus", "--packet", packet, "--candidate", candidate, "--repo", repo)
     assert bad.returncode == 2
 
@@ -2905,7 +2905,7 @@ def test_codex_worker_and_audit_keep_legacy_argv(environment, repo, lane):
     if lane == "audit":
         candidate = git(repo, "rev-parse", "HEAD").decode().strip()
         brief.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
-        lane_args = ["--packet", brief, "--candidate", candidate]
+        lane_args = ["--model", "sol", "--packet", brief, "--candidate", candidate]
     else:
         lane_args = ["--brief", brief, "--net"]
     p = invoke(environment, lane, "--repo", repo, *lane_args)
@@ -16921,12 +16921,12 @@ def test_role_separated_model_maps_are_independent(repo, environment, monkeypatc
     # Changing only CODEX_MODELS["sol"] changes ask --model sol, leaving audit and sol worker intact.
     monkeypatch.setitem(runner.CODEX_MODELS, "sol", ("gpt-9-ask-sol", "medium"))
     assert run_meta("ask", "--model", "sol", "--repo", str(repo), "--brief", str(brief)) == ("gpt-9-ask-sol", "medium")
-    assert run_meta("audit", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)) == orig_audit_sol
+    assert run_meta("audit", "--model", "sol", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)) == orig_audit_sol
     assert run_meta("sol", "--repo", str(repo), "--brief", str(brief)) == orig_worker_sol
 
     # Changing only AUDIT_MODELS["sol"] changes only audit.
     monkeypatch.setitem(runner.AUDIT_MODELS, "sol", ("gpt-9-audit-sol", "low"))
-    assert run_meta("audit", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)) == (
+    assert run_meta("audit", "--model", "sol", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)) == (
         "gpt-9-audit-sol", "low"
     )
     assert run_meta("ask", "--model", "sol", "--repo", str(repo), "--brief", str(brief)) == ("gpt-9-ask-sol", "medium")

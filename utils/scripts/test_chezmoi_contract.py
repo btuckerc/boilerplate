@@ -135,6 +135,76 @@ class ChezmoiContract(unittest.TestCase):
         self.assertIn("local-workers", entry["exclude"])
         self.assertIn("omp-drive", entry["exclude"])
 
+    def test_codex_configs_render_allow_all_policy_and_preserve_local_state(self):
+        import tomllib
+        home_src = Path(__file__).resolve().parents[2] / "home"
+        cmd_base = [self.base[0], "--source", str(home_src), "--destination", str(self.dest),
+                    "--config", str(self.root / "config.toml"), "--persistent-state", str(self.root / "state.db")]
+
+        def render(rel, text):
+            result = subprocess.run([*cmd_base, "execute-template", "--with-stdin", "--file", str(home_src / rel)],
+                                    input=text, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        seeded = """model = "gpt-6-luna"
+model_reasoning_effort = "xhigh"
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+web_search = "cached"
+model_context_window = 400000
+model_auto_compact_token_limit = 360000
+
+[notice]
+hide_rate_limit_model_nudge = true
+
+[apps.google_drive]
+enabled = true
+
+[hooks]
+enabled = true
+
+[tui]
+theme = "nord"
+
+[plugins."github@openai-curated"]
+enabled = true
+
+[projects."/Users/tucker/src/boilerplate"]
+trust_level = "trusted"
+"""
+        targets = (
+            ("private_dot_codex/modify_private_config.toml", "gpt-6.3-astra", "medium", "dracula"),
+            ("private_dot_codex-gui/private_second/modify_private_config.toml", "gpt-6-luna", "xhigh", "nord"),
+            ("private_dot_codex-gui/private_last/modify_private_config.toml", "gpt-6.3-astra", "medium", "nord"),
+        )
+        for rel, expected_model, expected_effort, expected_theme in targets:
+            once = render(rel, seeded)
+            self.assertEqual(render(rel, once), once, rel)
+            parsed = tomllib.loads(once)
+            self.assertEqual(parsed["model"], expected_model, rel)
+            self.assertEqual(parsed["model_reasoning_effort"], expected_effort, rel)
+            self.assertEqual(parsed["approval_policy"], "never", rel)
+            self.assertEqual(parsed["sandbox_mode"], "danger-full-access", rel)
+            self.assertEqual(parsed["web_search"], "live", rel)
+            self.assertIs(parsed["notice"]["hide_full_access_warning"], True, rel)
+            self.assertIs(parsed["notice"]["hide_rate_limit_model_nudge"], True, rel)
+            self.assertEqual(parsed["apps"]["_default"]["default_tools_approval_mode"], "approve", rel)
+            self.assertIs(parsed["apps"]["google_drive"]["enabled"], True, rel)
+            self.assertEqual(parsed["projects"]["/Users/tucker/src/boilerplate"]["trust_level"], "trusted", rel)
+            self.assertIs(parsed["hooks"]["enabled"], True, rel)
+            self.assertIs(parsed["plugins"]["github@openai-curated"]["enabled"], True, rel)
+            self.assertEqual(parsed["tui"]["theme"], expected_theme, rel)
+            self.assertNotIn("model_context_window", parsed, rel)
+            self.assertNotIn("model_auto_compact_token_limit", parsed, rel)
+
+            fresh = tomllib.loads(render(rel, ""))
+            self.assertEqual(fresh["approval_policy"], "never", rel)
+            self.assertEqual(fresh["sandbox_mode"], "danger-full-access", rel)
+            self.assertEqual(fresh["web_search"], "live", rel)
+            self.assertIs(fresh["notice"]["hide_full_access_warning"], True, rel)
+            self.assertEqual(fresh["apps"]["_default"]["default_tools_approval_mode"], "approve", rel)
+
     def test_agent_host_removes_retired_acp_helper_and_ignores_gemini_runtime_state(self):
         repo_root = Path(__file__).resolve().parents[2]
         agent_cfg = self.root / "nous.toml"

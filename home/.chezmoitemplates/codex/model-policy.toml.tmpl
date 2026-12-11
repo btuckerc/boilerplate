@@ -2,6 +2,12 @@
 {{- $config := . | setValueAtPath "model" "gpt-6.3-astra" -}}
 {{- $config = setValueAtPath "model_reasoning_effort" "medium" $config -}}
 {{- $config = setValueAtPath "service_tier" "default" $config -}}
+{{- /* Run interactive Codex homes without approval prompts or sandboxing, with live web search. */ -}}
+{{- $config = setValueAtPath "approval_policy" "never" $config -}}
+{{- $config = setValueAtPath "sandbox_mode" "danger-full-access" $config -}}
+{{- $config = setValueAtPath "web_search" "live" $config -}}
+{{- $config = setValueAtPath "notice.hide_full_access_warning" true $config -}}
+{{- $config = setValueAtPath "apps._default.default_tools_approval_mode" "approve" $config -}}
 {{- $config = setValueAtPath "features.context_management.experimental_mode" false $config -}}
 {{- /* Keep optional background inference off, including on fresh runtime homes. */ -}}
 {{- $config = setValueAtPath "features.memories" false $config -}}

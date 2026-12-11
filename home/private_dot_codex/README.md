@@ -18,9 +18,14 @@ The shared model policy is `home/.chezmoitemplates/codex/model-policy.toml.tmpl`
 It selects `gpt-6.3-astra` at medium reasoning, Luna subagents at low effort with
 four concurrent spawned threads, pins `service_tier = "default"` (Fast off),
 uses stable context management, and leaves context and compaction limits
-to the model. Local workers handle bounded tasks through the `local-workers`
-skill; independent Luna subagents receive a focused brief rather than the
-whole parent conversation.
+to the model. Interactive homes run allow-all with live web search
+(`approval_policy = "never"`, `sandbox_mode = "danger-full-access"`,
+`web_search = "live"`, `notice.hide_full_access_warning = true`, and
+`apps._default.default_tools_approval_mode = "approve"`). Per-folder trust
+(`[projects."..."]`), hook trust hashes, and per-server MCP approval settings
+have no global config bypass in Codex 0.177.1 and remain local. Local workers
+handle bounded tasks through the `local-workers` skill; independent Luna
+subagents receive a focused brief rather than the whole parent conversation.
 Chezmoi applies that policy to each runtime's own parsed TOML, preserving its
 other settings. TOML comments and formatting are normalized on apply.
 
@@ -47,8 +52,9 @@ or copy one account's complete config into another. Auth and runtime data remain
 local. OMP model configuration is separate and is not changed by this policy.
 
 The policy manages the default model, parent reasoning effort, service tier,
-subagent model and concurrency, and the experimental context flag, and removes
-root context overrides on each apply. Plugins, MCP connections, and project
+full-access/approval and live web search settings, subagent model and
+concurrency, and the experimental context flag, and removes root context
+overrides on each apply. Plugins, MCP connections, hooks state, and project
 trust remain local. Explicit task selections, project config, or CLI overrides
 can supersede these defaults. Start a new session after applying.
 

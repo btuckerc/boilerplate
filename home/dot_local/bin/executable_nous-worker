@@ -99,7 +99,8 @@ def main():
             print(json.dumps({"status":"unavailable", "model":args.model, "message":str(error)}))
             return 69
         run = Path(tempfile.mkdtemp(prefix="run-", dir=state))
-        permissions = {"*":"deny", "read":"allow", "glob":"allow", "grep":"allow", "list":"allow"}
+        permissions = {"*":"deny", "read":"allow", "glob":"allow", "grep":"allow", "list":"allow",
+                       "websearch":"allow", "webfetch":"allow"}
         if not args.read_only:
             permissions["edit"] = "allow"
         config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}"))
@@ -112,7 +113,7 @@ def main():
         config.setdefault("agent", {})["nous-worker"] = {
             "description":"Bounded local worker", "mode":"primary", "model":MODELS[args.model],
             "temperature":0.6, "top_p":0.95, "steps":args.steps, "permission":permissions,
-            "prompt":"Complete the bounded task using available file tools. Shell and web tools are unavailable. If a needed input is missing or truncated, report that limitation promptly instead of repeating failed reads. Do not claim tests ran unless their results were supplied. Return concise findings or changed paths and unresolved issues.",
+            "prompt":"Complete the bounded task using file tools, websearch and webfetch. Keep private data out of public requests. Shell commands are unavailable. If a needed input is missing or truncated, report that limitation promptly instead of repeating failed reads. Do not claim tests ran unless their results were supplied. Return concise findings or changed paths and unresolved issues.",
         }
         config["compaction"] = {"auto":True, "prune":True, "reserved":4096}
         env = os.environ.copy()

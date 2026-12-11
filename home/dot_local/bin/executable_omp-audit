@@ -57,6 +57,10 @@ async:
   enabled: false
 tools:
   xdev: false
+web_search:
+  enabled: true
+fetch:
+  enabled: true
 # A full-candidate xhigh audit can outlast the global 30-minute child cap; keep yield and caller schemas.
 task:
   maxRuntimeMs: 2400000
@@ -64,6 +68,8 @@ task:
 `;
 const EXPECTED_SETTINGS: [string, boolean][] = [
 	["tools.xdev", false],
+	["web_search.enabled", true],
+	["fetch.enabled", true],
 	["task.structured", true],
 	["async.enabled", false],
 ];
@@ -332,7 +338,8 @@ function main(): number {
 						: "Release audit. ") +
 					`Read the whole packet file ${packetCopy} (sha256 ${packetSha}) with the read tool; it holds the ` +
 					`contract, the exact candidate and the raw check output. Audit candidate ${candidate} adversarially against ` +
-					"that contract and return your verdict through yield. Use only the packet and repository files as evidence. " +
+					"that contract and return your verdict through yield. Use web_search and read on public URLs " +
+					"to check external facts. Require packet or repository evidence for claims about the candidate. " +
 					"Severity follows the packet's Threat-Model line: the user, the director and their own arguments, config, paths and " +
 					"environment are trusted, not adversarial: a finding that needs them to harm themselves is minor unless it breaks normal " +
 					"use, but a normal or documented setup of theirs that gives an untrusted party a way across a contract boundary is a " +

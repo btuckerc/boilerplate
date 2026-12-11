@@ -1,7 +1,7 @@
 ---
 name: sonic
 description: Low-reasoning agent for strictly mechanical updates or data collection only
-tools: [read, grep, glob, edit, write, yield]
+tools: [read, grep, glob, edit, write, web_search, yield]
 model:
   - "@smol"
 thinkingLevel: low

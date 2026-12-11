@@ -113,6 +113,10 @@ prewalk:
 lsp:
   enabled: true
   lazy: true
+web_search:
+  enabled: true
+fetch:
+  enabled: true
 tools:
   approvalMode: yolo
   intentTracing: false

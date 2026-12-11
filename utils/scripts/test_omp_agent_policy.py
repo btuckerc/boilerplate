@@ -25,7 +25,7 @@ REJECTED = (
 NATIVE_DEFAULTS = {
     "todo.enabled": True, "glob.enabled": True, "grep.enabled": True, "astGrep.enabled": False, "astEdit.enabled": True,
     "find.enabled": "auto", "debug.enabled": True, "launch.enabled": True, "checkpoint.enabled": False, "github.enabled": False,
-    "web_search.enabled": True, "security.enabled": False, "ask.enabled": True, "async.enabled": True, "tools.xdev": True,
+    "fetch.enabled": True, "web_search.enabled": True, "security.enabled": False, "ask.enabled": True, "async.enabled": True, "tools.xdev": True,
     "lsp.enabled": True, "task.enableLsp": False, "bash.enabled": True, "ida.enabled": True, "goal.enabled": True,
     "externalThinking": False, "autolearn.enabled": False, "task.maxRecursionDepth": 2, "memory.backend": "off",
     "compaction.experimentalContextManagement": False, "eval.py": True, "eval.js": True,
@@ -98,11 +98,11 @@ class PolicyTests(unittest.TestCase):
         }
         self.add("architect", "@plan:xhigh", "xhigh", ["read", "grep", "glob", "web_search", "yield"])
         shutil.copy(AUDITOR, self.agent / "private_agents/auditor.md")
-        self.add("browser", "@plan:high", "high", ["eval", "yield"])
-        self.add("nous", "vllm/test", "medium", ["read", "grep", "glob", "edit", "write", "yield"])
+        self.add("browser", "@plan:high", "high", ["eval", "web_search", "yield"])
+        self.add("nous", "vllm/test", "medium", ["read", "grep", "glob", "edit", "write", "web_search", "yield"])
         self.add("scout", "vllm/test", "low", ["read", "grep", "glob", "web_search", "yield"])
         self.add("sol", "@plan", "high")
-        self.add("sonic", "vllm/test", "low", ["read", "grep", "glob", "edit", "write", "yield"])
+        self.add("sonic", "vllm/test", "low", ["read", "grep", "glob", "edit", "write", "web_search", "yield"])
         consult = ["read", "grep", "glob", "web_search", "yield"]
         self.add("astra", "@astra", "high", consult)
         (self.agent / "private_commands/private_review").mkdir(parents=True)
@@ -149,13 +149,33 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("UNVERIFIED architect thinking xhigh unclamped: openai-codex/gpt-6.1-sol needs native catalog evidence", result.stderr)
 
+    def test_web_grants_for_managed_agents(self):
+        for name in ("nous", "sonic", "browser"):
+            shutil.copy(AUDITOR.with_name(name + ".md"), self.agent / "private_agents")
+        # The real nous selector is a concrete local model.
+        nous = self.agent / "private_agents/nous.md"
+        nous.write_text(nous.read_text().replace("vllm/Qwen4-35B-A3B", "vllm/test"))
+        result = self.run_checker("--json", "--catalog", self.evidence())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("architect", "auditor", "astra", "scout", "nous", "sonic", "sol", "task", "browser"):
+            tools = self.agent_report(result, name)["callable"]
+            self.assertIn("web_search", tools)
+            self.assertIn("eval" if name == "browser" else "read", tools)
+
+    def test_web_disabled_by_settings(self):
+        for key in ("web_search", "fetch"):
+            override = self.root / "web.yml"
+            override.write_text(f"{key}:\n  enabled: false\n")
+            result = self.run_checker("--config", str(override))
+            self.assertIn(f"RUNTIME {key}.enabled is off", result.stderr)
+
     def test_02_plan_suffix_clamps(self):
         self.add("architect", "@plan", "xhigh", ["read", "grep", "glob", "web_search", "yield"])
         result = self.run_checker()
         self.assertIn("EFFORT architect expected xhigh resolved high via selector-suffix", result.stderr)
 
     def test_03_browser_cannot_lower_pinned_effort(self):
-        self.add("browser", "@plan:medium", "medium", ["eval", "yield"])
+        self.add("browser", "@plan:medium", "medium", ["eval", "web_search", "yield"])
         result = self.run_checker()
         self.assertIn("EFFORT browser expected high resolved medium", result.stderr)
 

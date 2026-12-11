@@ -15,6 +15,14 @@
 {{- /* Opus 5.5 ignores a top-level effortLevel in user settings. */ -}}
 {{- $config = setValueAtPath "modelSettings.claude-opus-5-5.effortLevel" "high" $config -}}
 {{- $config = setValueAtPath "permissions.defaultMode" "bypassPermissions" $config -}}
+{{- /* The domain form also allows sandboxed commands to reach web hosts. */ -}}
+{{- $allow := dig "permissions" "allow" (list) $config -}}
+{{- if kindIs "slice" $allow -}}
+{{- range (list "WebSearch" "WebFetch(domain:*)") -}}
+{{- if not (has . $allow) -}}{{- $allow = append $allow . -}}{{- end -}}
+{{- end -}}
+{{- $config = setValueAtPath "permissions.allow" $allow $config -}}
+{{- end -}}
 {{- $config = setValueAtPath "skipDangerousModePermissionPrompt" true $config -}}
 {{- /* The object form: Claude Code's schema treats false as exactly this object and warns that
      older versions reject a boolean, so hosts on different versions agree. */ -}}

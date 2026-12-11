@@ -15,7 +15,7 @@
 {{- if kindIs "map" $perms -}}
 {{- $allow := list -}}{{- if hasKey $perms "allow" -}}{{- $allow = get $perms "allow" -}}{{- end -}}
 {{- if kindIs "slice" $allow -}}
-{{- range (list "read_file(*)" "write_file(*)") -}}
+{{- range (list "read_file(*)" "write_file(*)" "read_url(*)") -}}
 {{- if not (has . $allow) -}}{{- $allow = append $allow . -}}{{- end -}}
 {{- end -}}
 {{- $_ := set $perms "allow" $allow -}}

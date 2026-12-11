@@ -44,7 +44,13 @@ class ChezmoiContract(unittest.TestCase):
                             "PreToolUse": [{"matcher": "Edit", "hooks": [{"command": "other", "type": "command"}]},
                                            {"matcher": "Write", "hooks": [{"command": str(Path.home() / ".local/bin/agent-launch-guard"),
                                                                             "type": "command"}]}]}}
+        seeded["permissions"] = {"allow": ["Read", "WebSearch"], "deny": ["Bash(rm *)"]}
         once = render(json.dumps(seeded))
+        permissions = json.loads(once)["permissions"]
+        self.assertEqual(permissions["allow"], ["Read", "WebSearch", "WebFetch(domain:*)"])
+        self.assertEqual(permissions["deny"], seeded["permissions"]["deny"])
+        self.assertEqual(permissions["defaultMode"], "bypassPermissions")
+        self.assertEqual(json.loads(render(""))["permissions"]["allow"], ["WebSearch", "WebFetch(domain:*)"])
         self.assertEqual(render(once), once)
         hooks = json.loads(once)["hooks"]
         self.assertEqual(hooks["SessionStart"], seeded["hooks"]["SessionStart"])
@@ -95,9 +101,10 @@ class ChezmoiContract(unittest.TestCase):
         self.assertIn("command(git)", parsed["permissions"]["allow"])
         self.assertIn("read_file(*)", parsed["permissions"]["allow"])
         self.assertIn("write_file(*)", parsed["permissions"]["allow"])
+        self.assertIn("read_url(*)", parsed["permissions"]["allow"])
         # Empty / fresh file and malformed permissions shapes never abort.
         fresh = json.loads(render("private_dot_gemini/private_antigravity-cli/modify_private_settings.json", ""))
-        self.assertEqual(fresh["permissions"]["allow"], ["read_file(*)", "write_file(*)"])
+        self.assertEqual(fresh["permissions"]["allow"], ["read_file(*)", "write_file(*)", "read_url(*)"])
         self.assertNotIn("showTips", fresh)
         self.assertNotIn("showFeedbackSurvey", fresh)
         for broken in ({"permissions": "bad"}, {"permissions": {"allow": "bad"}}):

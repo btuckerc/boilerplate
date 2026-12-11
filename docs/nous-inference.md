@@ -791,8 +791,8 @@ nous-worker --dir /absolute/task-directory --session SESSION_ID 'Apply this foll
 ```
 
 The only model is `qwen` (the default, production's served model). `--read-only`
-disables edits. By default the worker can read/search/edit files; shell, web
-and further delegation tools are denied. These are OpenCode permissions, not
+disables edits. The worker can search and fetch public sources in either mode.
+Shell commands and further delegation are denied. These are OpenCode permissions, not
 an OS filesystem sandbox. Use a task checkout/directory and have the parent
 run required builds/tests. Project instructions still apply. Prompt text can
 come from stdin. The command neither chooses models for other sessions nor

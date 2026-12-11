@@ -24,7 +24,7 @@ argv = sys.argv[1:]
 if argv == ["--version"]:
     print("omp/18.10.4")
 elif argv[:2] == ["config", "get"]:
-    defaults = {"tools.xdev": False, "task.structured": True, "async.enabled": False}
+    defaults = {"tools.xdev": False, "web_search.enabled": True, "fetch.enabled": True, "task.structured": True, "async.enabled": False}
     print(json.dumps({"value": fx.get("settings", {}).get(argv[2], defaults[argv[2]])}))
 elif "-p" in argv:
     pathlib.Path(os.environ["DISPATCHED"]).write_text("yes")
@@ -111,6 +111,8 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(mcp["mcpServers"]["mac"]["enabled"], False)
         sent = json.loads((self.state / "runs/Case/args.json").read_text())["tasks"][0]
         self.assertEqual((sent["agent"], sent["schemaMode"]), ("auditor", "strict"))
+        self.assertIn("web_search and read on public URLs", sent["task"])
+        self.assertIn("Require packet or repository evidence", sent["task"])
         self.assertNotIn("effort", sent)
         self.assertEqual(sent["outputSchema"]["properties"]["verdict"]["enum"], ["PASS", "BLOCK", "UNVERIFIED"])
 
@@ -180,6 +182,13 @@ class AuditTests(unittest.TestCase):
         self.assertEqual((proc.returncode, result["release"]), (0, True))
         served = self.state / "runs/Release/project/.omp/agents/auditor.md"
         self.assertEqual(served.read_bytes(), AUDITOR.read_bytes())
+
+    def test_web_grants_checked_before_dispatch(self):
+        for i, key in enumerate(("web_search.enabled", "fetch.enabled")):
+            proc, result = self.audit({"settings": {key: False}}, name=f"Web{i}")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(f"effective {key}=false expected true", result["problems"])
+            self.assertFalse(self.dispatched.exists())
 
     def test_preconditions_stop_before_dispatch(self):
         proc, result = self.audit({"settings": {"tools.xdev": True}})

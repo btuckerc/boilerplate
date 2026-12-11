@@ -28,7 +28,8 @@ FAKE = """
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ['FIXTURE'])
-(root/'invocation.json').write_text(json.dumps({'args':sys.argv[1:], 'config':json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])}))
+(root/'invocation.json').write_text(json.dumps({'args':sys.argv[1:], 'exa':os.getenv('OPENCODE_ENABLE_EXA'),
+                                               'config':json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])}))
 if os.environ.get('HANG'):
     child = subprocess.Popen([sys.executable, '-c', 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])
     (root/'pids.json').write_text(json.dumps([os.getpid(), child.pid]))
@@ -42,7 +43,13 @@ else:
 
 @pytest.fixture
 def fixture(tmp_path):
-    binary = tmp_path / "opencode-baseline"
+    wrapper = tmp_path / "opencode-baseline"
+    wrapper.write_bytes(WORKER.with_name("executable_opencode-baseline").read_bytes())
+    wrapper.chmod(0o700)
+    mise = tmp_path / "mise"
+    mise.write_text('#!/bin/sh\necho "$FIXTURE/opencode"\n')
+    mise.chmod(0o700)
+    binary = tmp_path / "opencode"
     binary.write_text(f"#!{sys.executable}\n" + FAKE)
     binary.chmod(0o700)
     env = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
@@ -64,6 +71,7 @@ def test_compact_result_preserves_full_trace_and_scoped_invocation(fixture):
     assert (evidence / "events.jsonl").stat().st_size > 57000
     assert evidence.stat().st_mode & 0o077 == 0
     invocation = json.loads((root / "invocation.json").read_text())
+    assert invocation["exa"] == "1"
     config = invocation["config"]
     assert config["enabled_providers"] == ["nous"]
     assert config["small_model"] == config["model"] == config["agent"]["compaction"]["model"] == "nous/Qwen4-35B-A3B"
@@ -71,7 +79,11 @@ def test_compact_result_preserves_full_trace_and_scoped_invocation(fixture):
     worker = invocation["config"]["agent"]["nous-worker"]
     assert worker["steps"] == 5 and worker["model"] == "nous/Qwen4-35B-A3B"
     assert worker["permission"].get("edit", "deny") == "deny"
-    assert worker["permission"]["*"] == "deny"
+    assert worker["permission"] == config["permission"] == {
+        "*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow",
+        "websearch": "allow", "webfetch": "allow",
+    }
+    assert "websearch and webfetch" in worker["prompt"]
 
 
 def test_busy_and_offline_do_not_start_a_worker(fixture):

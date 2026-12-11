@@ -461,6 +461,7 @@ context = {"type": "turn_context", "payload": {"model": model, "effort": effort,
 if "default_permissions" in config:
     name = config["default_permissions"]
     profile = config["permissions"][name]
+    context["payload"]["sandbox_policy"]["network_access"] = profile["network"]["enabled"]
     entries = [{"path": {"type": "special", "value": {"kind": "minimal"}} if key == ":minimal"
                 else {"type": "path", "path": key}, "access": access}
                for key, access in profile["filesystem"].items()]
@@ -1511,7 +1512,7 @@ def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment,
         assert "Do not commit," in text and "git is read-only in your worktree" in text
         assert "no shell or process execution" not in text
         if command[0] in {"sol", "astra", "audit"}:
-            assert "Network: live web search granted; sandbox network not granted (Codex sandbox policy applies)." in text
+            assert "Network: live web search and sandbox network granted." in text
 
     # ask runs get the read-only consult contract without acceptance-check or commit/worktree boilerplate.
     for command in (
@@ -1773,6 +1774,7 @@ def test_audit_prior_audit_valid_appends_reaudit_contract_and_findings(repo, env
     assert second_meta["prior_audit"] == first_run_id
     assert second_meta["prior_candidate"] == cand1
     repair_diff_path = root / second_meta["run"] / "repair.diff"
+    assert str(repair_diff_path) in second_meta["codex_consult_permissions"]["readable_roots"]
     assert repair_diff_path.is_file()
     assert (repair_diff_path.stat().st_mode & 0o777) == 0o444
     repair_diff = repair_diff_path.read_bytes()
@@ -2024,7 +2026,8 @@ def test_audit_astra_model_and_help(repo, environment):
     args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
     assert args[args.index("-m") + 1] == "gpt-6.3-astra"
     assert 'model_reasoning_effort="high"' in args
-    assert args[args.index("-s") + 1] == "read-only"
+    assert "-s" not in args and "--strict-config" in args
+    assert meta["network"] and meta["sandbox_policies"][0]["network_access"]
 
     help_proc = invoke(environment, "audit", "--help")
     assert help_proc.returncode == 0
@@ -2260,7 +2263,8 @@ def test_nonrepo_consult_json_output_and_network_default(environment, monkeypatc
     p = invoke(environment, "ask", "--model", "luna", "--name", "demo-sol-r1", "--brief", brief, "--json")
     assert p.returncode == 0, p.stdout + p.stderr
     output = json.loads(p.stdout)
-    assert output["meta"]["network"] is False
+    assert output["meta"]["network"] is True
+    assert output["meta"]["web"] == ["web_search=live"]
     assert output["meta"]["state"] == "ok"
     assert output["meta"]["run"].endswith("-ask-demo-sol-r1")
     args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
@@ -2268,20 +2272,28 @@ def test_nonrepo_consult_json_output_and_network_default(environment, monkeypatc
     assert "sandbox_workspace_write.network_access=true" not in args
 
 
-def test_sandbox_and_network_checked_in_later_turn(tmp_path):
+@pytest.mark.parametrize("network", [True, False])
+def test_sandbox_and_network_checked_in_later_turn(tmp_path, network):
     path = tmp_path / "rollout.jsonl"
     contexts = [
         {"type": "turn_context", "payload": {"model": "sol", "effort": "high",
-                                            "sandbox_policy": {"type": "workspace-write", "network_access": False,
+                                            "sandbox_policy": {"type": "workspace-write", "network_access": network,
                                                                "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}}},
         {"type": "turn_context", "payload": {"model": "sol", "effort": "high",
-                                            "sandbox_policy": {"type": "workspace-write", "network_access": True,
+                                            "sandbox_policy": {"type": "workspace-write", "network_access": not network,
                                                                "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}}},
     ]
     path.write_text("".join(json.dumps(r) + "\n" for r in contexts))
-    verification, _, _ = runner.verify_rollout(path, "sol", "high", "workspace-write", False)
+    verification, _, _ = runner.verify_rollout(path, "sol", "high", "workspace-write", network)
     assert verification["sandbox_ok"] is False
     assert verification["issues"]
+    # A conflicting managed policy must fail even if the legacy projection matches.
+    contexts[1]["payload"]["sandbox_policy"]["network_access"] = network
+    contexts[1]["payload"]["permission_profile"] = {
+        "type": "managed", "network": "restricted" if network else "enabled"}
+    write_records(path, contexts)
+    verification, _, _ = runner.verify_rollout(path, "sol", "high", "workspace-write", network)
+    assert verification["sandbox_ok"] is False
 
 
 def test_quota_missing_stale_and_reset(tmp_path):
@@ -2416,7 +2428,7 @@ def test_claude_transcript_is_authority(tmp_path, monkeypatch, bad):
         {"type": "tool_use", "name": "Read", "input": {"file_path": "packet.md"}}]}}]
     records[:0] = [
         {"type": "api-request", "params": {"model": model, "output_config": {"effort": "high"}}},
-        {"type": "attachment", "attachment": {"type": "prompt_snapshot", "tools": [{"name": "Read"}]}}]
+        {"type": "attachment", "attachment": {"type": "prompt_snapshot", "tools": [{"name": "Read"}, {"name": "WebSearch"}, {"name": "WebFetch"}]}}]
     if bad == "later-model":
         records.append({"type": "assistant", "message": {"model": "wrong", "content": []}})
     elif bad in {"Bash", "Task", "mcp__x"}:
@@ -2513,7 +2525,9 @@ def test_claude_ask_add_dir_and_packet_access(environment):
     assert str(extra) in [args[i + 1] for i, arg in enumerate(args) if arg == "--add-dir"]
     assert str(brief.parent) in args
     assert args[args.index("--allowedTools") + 1] == "Read,Grep,Glob,WebSearch,WebFetch"
-    assert "No network unless" not in called["prompt"]
+    _, meta = last_run(environment)
+    assert meta["network"] is False and meta["web"] == ["WebSearch", "WebFetch"]
+    assert "Network: WebSearch and WebFetch granted" in called["prompt"]
 
 
 @pytest.mark.parametrize("model", ["opus"])
@@ -2698,13 +2712,13 @@ def test_codex_ask_uses_read_allowlist_without_outer_wrapper(environment, repo, 
              str(mise_config.resolve()), str(fake_mise.resolve().parent), codex_dir],
             "read",
         ),
-        "network": {"enabled": False},
+        "network": {"enabled": True},
     }}
     assert config["approval_policy"] == "never"
     assert config["skills"] == {"include_instructions": False}
     assert config["model_reasoning_effort"] == runner.CODEX_MODELS[model][1]
     assert config["web_search"] == "live"
-    assert "Network: live web search granted; sandbox network not granted (Codex sandbox policy applies)." in called["prompt"]
+    assert "Network: live web search and sandbox network granted." in called["prompt"]
     assert [args[i + 1] for i, arg in enumerate(args) if arg == "--disable"] == [
         "hooks", "multi_agent", "plugins", "apps", "goals"]
 
@@ -2860,9 +2874,9 @@ def test_codex_ask_attests_every_turn(tmp_path, monkeypatch, change):
 
     def make_payload():
         return {
-            "model": "m", "effort": "high", "sandbox_policy": {"type": "read-only"},
+            "model": "m", "effort": "high", "sandbox_policy": {"type": "read-only", "network_access": True},
             "approval_policy": "never", "active_permission_profile": {"id": "consult-test"},
-            "permission_profile": {"type": "managed", "network": "restricted", "file_system": {
+            "permission_profile": {"type": "managed", "network": "enabled", "file_system": {
                 "type": "restricted", "entries": [
                     entry(repo), entry(extra),
                     {"path": {"type": "special", "value": {"kind": "minimal"}}, "access": "read"},
@@ -2885,7 +2899,7 @@ def test_codex_ask_attests_every_turn(tmp_path, monkeypatch, change):
     elif change == "write":
         entries[0]["access"] = "write"
     elif change == "network":
-        payload["permission_profile"]["network"] = "enabled"
+        payload["permission_profile"]["network"] = "restricted"
     elif change == "approval":
         payload["approval_policy"] = "on-request"
     elif change == "missing-grant":
@@ -2895,44 +2909,75 @@ def test_codex_ask_attests_every_turn(tmp_path, monkeypatch, change):
     rollout = tmp_path / "rollout"
     write_records(rollout, [{"type": "turn_context", "payload": p} for p in [make_payload(), payload]])
 
-    verification, _, _ = runner.verify_rollout(rollout, "m", "high", "read-only", False, consult=consult)
+    verification, _, _ = runner.verify_rollout(rollout, "m", "high", "read-only", True, consult=consult)
     assert verification["sandbox_ok"] is (change is None)
 
 
 @pytest.mark.parametrize("lane", ["sol", "astra", "audit"])
-def test_codex_worker_and_audit_keep_legacy_argv(environment, repo, lane):
+def test_codex_worker_and_audit_network_and_filesystem_grants(environment, repo, lane):
     env, brief = environment
     if lane == "audit":
         candidate = git(repo, "rev-parse", "HEAD").decode().strip()
         brief.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
         lane_args = ["--model", "sol", "--packet", brief, "--candidate", candidate]
     else:
-        lane_args = ["--brief", brief, "--net"]
+        lane_args = ["--brief", brief]
     p = invoke(environment, lane, "--repo", repo, *lane_args)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
     args = called["args"]
     expected_model = runner.WORKER_MODELS[lane][0] if lane in ("sol", "astra") else runner.AUDIT_MODELS["sol"][0]
-    expected = ["exec", "--ignore-user-config", "--ignore-rules", "-m", expected_model,
-                "-c", f'model_reasoning_effort="{meta["effort"]}"', "-c", 'web_search="live"', "-s",
-                "workspace-write" if lane in ("sol", "astra") else "read-only",
-                "--disable", "hooks", "--disable", "multi_agent", "--disable", "plugins",
-                "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
+    expected = ["exec", "--ignore-user-config", "--ignore-rules"]
+    assert meta["web"] == ["web_search=live"] and meta["network"] is True
+    assert meta["sandbox_policies"][0]["network_access"] is True
+    assert "Network: live web search and sandbox network granted." in called["prompt"]
+    if lane == "audit":
+        profile = meta["codex_consult_permissions"]
+        roots = profile["readable_roots"]
+        assert {str(run / "tree"), str(run / "packet.md")} <= set(roots)
+        assert str(repo) not in roots and str(run) not in roots
+        config = tomllib.loads("\n".join(args[i + 1] for i, arg in enumerate(args) if arg == "-c"))
+        name = profile["profile"]
+        assert config["default_permissions"] == name and config["approval_policy"] == "never"
+        assert config["permissions"] == {name: {
+            "filesystem": dict.fromkeys([":minimal", *roots], "read"), "network": {"enabled": True}}}
+        assert "--strict-config" in args and "-s" not in args and "--add-dir" not in args
+        assert args[:4] == expected + ["--strict-config"]
+        args = args[args.index("-m"):]
+        expected = []
+    else:
+        assert "codex_consult_permissions" not in meta
+    expected += ["-m", expected_model, "-c", f'model_reasoning_effort="{meta["effort"]}"', "-c", 'web_search="live"']
+    if lane != "audit":
+        expected += ["-s", "workspace-write"]
+    expected += ["--disable", "hooks", "--disable", "multi_agent", "--disable", "plugins",
+                 "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
     if lane in ("sol", "astra"):
         expected += ["-c", "sandbox_workspace_write.exclude_slash_tmp=true",
                      "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                      "--add-dir", str(run / "child/tmp"), "-c", "sandbox_workspace_write.network_access=true"]
-        assert "Network: live web search and sandbox network granted." in called["prompt"]
     else:
         expected += ["--skip-git-repo-check"]
-        assert "Network: live web search granted; sandbox network not granted (Codex sandbox policy applies)." in called["prompt"]
     cwd = meta["worktree"] if lane in ("sol", "astra") else str(run / "tree")
     assert args[:len(expected) + 3] == expected + ["-C", cwd, "--output-schema"]
     assert re.fullmatch(r"/dev/fd/\d+", args[-5])
     assert args[-4] == "-o" and re.fullmatch(r"/dev/fd/\d+", args[-3])
     assert args[-2:] == ["--json", "-"]
-    assert "codex_consult_permissions" not in meta
+
+
+@pytest.mark.parametrize("flag, network", [("--net", True), ("--no-net", False)])
+def test_codex_worker_network_override_keeps_live_search(environment, repo, flag, network):
+    env, brief = environment
+    p = invoke(environment, "sol", "--repo", repo, "--brief", brief, flag)
+    assert p.returncode == 0, p.stdout + p.stderr
+    _, meta = last_run(environment)
+    called = json.loads(Path(env["FAKE_CALLED"]).read_text())
+    assert meta["network"] is network and meta["web"] == ["web_search=live"]
+    assert meta["sandbox_policies"][0]["network_access"] is network
+    assert 'web_search="live"' in called["args"]
+    assert f"sandbox_workspace_write.network_access={str(network).lower()}" in called["args"]
+    assert ("sandbox network disabled by --no-net" in called["prompt"]) is (not network)
 
 
 @pytest.mark.parametrize("model", ["opus"])
@@ -3592,7 +3637,7 @@ def test_local_transcript_model_tools_and_sandbox(tmp_path, bad):
     write_records(run / "events.jsonl", [{"type": "session", "id": "session"},
                                        {"type": "message_end", "message": message}])
     meta = {"model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
             "child": {"transcript_path": None}}
     verification = runner.verify_local(run, meta)
     assert bool(verification["issues"]) == (bad is not None)
@@ -3618,7 +3663,7 @@ def test_verify_local_extracts_the_json_that_ends_the_reply(tmp_path, shape):
     write_records(run / "events.jsonl", [{"type": "session", "id": "session"},
                                        {"type": "message_end", "message": message}])
     meta = {"model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
             "child": {"transcript_path": None}}
     verification = runner.verify_local(run, meta)
     assert verification["issues"] == []
@@ -3641,7 +3686,7 @@ def test_local_profile_integrity_preserves_failure_states(repo, environment, mon
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--unshare-net", "--ro-bind", "/", "/"])
     snapshots = iter([{"local_profile_inputs": "before"}, {"local_profile_inputs": "after"}])
     monkeypatch.setattr(runner, "profile_snapshot", lambda: next(snapshots))
     monkeypatch.setattr(runner, "verify_local", lambda *args, **kw: dict(
@@ -3701,7 +3746,8 @@ def claude_attestation_fixture(tmp_path, monkeypatch):
     records = [
         {"type": "api-request", "params": {"model": model, "output_config": {"effort": "high"}}},
         {"type": "attachment", "attachment": {"type": "prompt_snapshot", "tools": [
-            {"name": "Read", "schema": {}}, {"name": "StructuredOutput", "schema": {}}]}},
+            {"name": "Read", "schema": {}}, {"name": "StructuredOutput", "schema": {}},
+            {"name": "WebSearch"}, {"name": "WebFetch"}]}},
         {"type": "assistant", "message": {"model": model, "content": [{"type": "tool_use", "name": "Read"}]}}]
     transcript = tmp_path / "claude/projects/test/session.jsonl"
     (run / "events.jsonl").write_text(json.dumps({
@@ -3710,7 +3756,7 @@ def claude_attestation_fixture(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("bad", [None, "missing-effort", "later-effort", "missing-request",
-                               "request-model", "missing-snapshot", "malformed-snapshot", "Bash", "mcp__x"])
+                               "request-model", "missing-snapshot", "malformed-snapshot", "missing-fetch", "Bash", "mcp__x"])
 def test_r2_claude_attestations(tmp_path, monkeypatch, bad):
     run, transcript, records, meta = claude_attestation_fixture(tmp_path, monkeypatch)
     if bad == "missing-effort":
@@ -3724,6 +3770,8 @@ def test_r2_claude_attestations(tmp_path, monkeypatch, bad):
         records.pop(0)
     elif bad == "missing-snapshot":
         records.pop(1)
+    elif bad == "missing-fetch":
+        records[1]["attachment"]["tools"].pop()
     elif bad == "malformed-snapshot":
         records[1]["attachment"]["tools"] = None
     elif bad in {"Bash", "mcp__x"}:
@@ -3762,7 +3810,7 @@ def test_r2_local_attestations(tmp_path, bad):
     write_records(tmp_path / "events.jsonl", [
         {"type": "session", "id": "session"}, {"type": "message_end", "message": message}])
     meta = {"model": "local", "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
             "child": {"transcript_path": None}}
     if bad == "unwrapped":
         meta["sandbox_argv"] = ["omp-local"]
@@ -3911,7 +3959,7 @@ def test_r2_records_codex_tmp_exclusions(environment):
     p = invoke(environment, "ask", "--model", "luna", "--brief", brief)
     assert p.returncode == 0, p.stdout + p.stderr
     _, meta = last_run(environment)
-    assert meta["sandbox_policies"] == [{"exclude_slash_tmp": True, "exclude_tmpdir_env_var": False}]
+    assert meta["sandbox_policies"] == [{"exclude_slash_tmp": True, "exclude_tmpdir_env_var": False, "network_access": True}]
     assert meta["verification"]["sandbox_evidence"] == "transcript"
 
 
@@ -4838,7 +4886,7 @@ def test_r6_local_receipt_labels_worker_writable_evidence_and_rejects_bash(tmp_p
         {"type": "thinking_level_change", "thinkingLevel": "medium"},
         {"type": "message", "message": dict(message, content=[{"type": "toolCall", "name": "bash"}])}])
     meta = {"model": "local", "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/"], "child": {"transcript_path": None}}
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/"], "child": {"transcript_path": None}}
     verification = runner.verify_local(tmp_path, meta)
     assert verification["tools_ok"] is False
     assert verification["attestation_evidence"] == "omp-session-worker-writable"
@@ -5377,7 +5425,8 @@ def test_neon_ask_runs_agy_read_only_with_a_transcript_receipt(environment):
     assert {"write_file(*)", "mcp(*)"} <= set(settings["permissions"]["deny"]) and settings["enableTerminalSandbox"]
     assert settings["toolPermission"] == "proceed-in-sandbox" and settings["allowNonWorkspaceAccess"] is False
     assert args[-2] == "-p" and "Brief:" in args[-1] and called["child"] == "1"
-    assert "commands run without network; MCP refused" in args[-1]
+    assert "read_url(*)" in settings["permissions"]["allow"]
+    assert "search_web and URL reads granted" in args[-1] and "MCP refused" in args[-1]
     assert str(Path.cwd().resolve()) in args[-1] and args[-1] == (run / "prompt.md").read_text()
     workspace = json.loads(Path(env["FAKE_ENV"]).with_name("agy.json").read_text())
     assert workspace["cwd"] == str(run / "child/tmp") and workspace["agent"] == "agent-run-consult"
@@ -5683,9 +5732,12 @@ def test_local_ask_symlinked_parent_is_read_only_on_a_local_slot(tmp_path, envir
         prompt = runner.read_bytes(run / "prompt.md").decode()
         assert "read-only consult" in prompt and "checks_run list" not in prompt
         assert "private writable copies" in prompt and "read-only inputs" not in prompt
+        assert meta["network"] is False and meta["web"] == []
+        assert "local vLLM relay only, no web access" in prompt
         assert f"127.0.0.1:{runner.RELAY_PORT} is reserved for the model" in prompt
         overlay = runner.read_bytes(Path(command[command.index("--config") + 1])).decode()
-        assert "fetch:\n  enabled: false\n" in overlay  # no URL reads over the shared network
+        assert "web_search:\n  enabled: false\n" in overlay
+        assert "fetch:\n  enabled: false\n" in overlay
         assert "mcp:\n  enableProjectConfig: false\n" in overlay and "tools:\n  xdev: false\n" in overlay
         assert all(f"\n  - {p}\n" in overlay for p in ("native", "agents", "mcp-json", "ssh-json", "vscode"))
         raise ValueError("inspected command")
@@ -5746,7 +5798,7 @@ def test_verify_local_rejects_result_event_from_another_model(tmp_path):
     write_records(tmp_path / "events.jsonl", [{"type": "session", "id": "session"},
                                              {"type": "message_end", "message": dict(message, model="other")}])
     meta = {"lane": "ask", "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,grep,glob,bash"],
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "omp-local", "--tools", "read,grep,glob,bash"],
             "child": {"transcript_path": None}}
     verification = runner.verify_local(tmp_path, meta)
     assert "local events model mismatch" in verification["issues"]
@@ -5765,7 +5817,7 @@ def test_verify_local_ask_rejects_edit_tools(tmp_path, lane, flagged):
     write_records(tmp_path / "events.jsonl", [{"type": "session", "id": "session"},
                                              {"type": "message_end", "message": message}])
     meta = {"lane": lane, "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", ",".join(runner.LOCAL_ASK_TOOLS if lane == "ask" else runner.LOCAL_TOOLS)],
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "omp-local", "--tools", ",".join(runner.LOCAL_ASK_TOOLS if lane == "ask" else runner.LOCAL_TOOLS)],
             "child": {"transcript_path": None}}
     verification = runner.verify_local(tmp_path, meta)
     assert ("prohibited tool: edit" in verification["issues"]) == flagged
@@ -5784,7 +5836,7 @@ def test_verify_local_refuses_prose_after_the_object(tmp_path):
     write_records(tmp_path / "events.jsonl", [{"type": "session", "id": "session"},
                                              {"type": "message_end", "message": message}])
     meta = {"lane": "ask", "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,grep,glob,bash"],
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "omp-local", "--tools", "read,grep,glob,bash"],
             "child": {"transcript_path": None}}
     verification = runner.verify_local(tmp_path, meta)
     assert verification["issues"] and not (tmp_path / "result.json").exists()
@@ -5811,7 +5863,7 @@ def _local_reply(tmp_path, text, *, lane="ask", tools=None, event_tool=None, exe
     write_records(tmp_path / "events.jsonl", events)
     allowed = runner.LOCAL_ASK_TOOLS if lane == "ask" else runner.LOCAL_TOOLS
     meta = {"lane": lane, "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local",
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "omp-local",
                              "--tools", tools if tools is not None else ",".join(allowed)],
             "child": {"transcript_path": None}}
     return runner.verify_local(tmp_path, meta)
@@ -6653,12 +6705,12 @@ def test_neon_worker_runs_in_its_worktree_with_agys_sandbox_and_returns_a_patch(
     assert settings["enableTerminalSandbox"] and settings["toolPermission"] == "proceed-in-sandbox"
     assert settings["allowNonWorkspaceAccess"] is False
     allow = settings["permissions"]["allow"]
-    assert not any(rule.startswith("read_url(") for rule in allow)
+    assert "read_url(*)" in allow
     assert f"write_file({meta['worktree']})" in allow and f"write_file({run / 'child/tmp'})" in allow
     assert f"read_file({brief.parent.resolve()})" in allow and "write_file(*)" not in settings["permissions"]["deny"]
     assert f"write_file({Path(env['AGENT_RUN_AGY_HOME']).resolve()})" in settings["permissions"]["deny"]
     assert "Run the brief's acceptance check yourself." in args[-1] and "voids your answer" in args[-1]
-    assert "read_url_content" not in args[-1]
+    assert "read_url_content" in args[-1] and "without network" not in args[-1]
     agy = json.loads(Path(env["FAKE_ENV"]).with_name("agy.json").read_text())
     assert agy["cwd"] == meta["worktree"] and agy["tmpdir"] == str(run / "child/tmp")
     accepted = invoke(environment, "accept", meta["run"], "--no-check")
@@ -6676,14 +6728,16 @@ def test_neon_worker_write_into_agys_folders_is_unverified(repo, environment):
     assert any(i.startswith("agy edit_file into agy's own folders") for i in meta["verification"]["issues"])
 
 
-def test_neon_worker_receipt_rejects_url_reads(repo, environment):
+@pytest.mark.parametrize("lane", ["ask", "neon"])
+def test_neon_receipt_accepts_url_reads(repo, environment, lane):
     env, brief = environment
     env["FAKE_MODE"] = "agy-worker-url-read"
-    p = invoke(environment, "neon", "--repo", repo, "--brief", brief)
-    assert p.returncode == 1
+    args = ["--model", "neon"] if lane == "ask" else []
+    p = invoke(environment, lane, *args, "--repo", repo, "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
     _, meta = last_run(environment)
-    assert meta["state"] == "unverified"
-    assert "prohibited agy tool: read_url_content" in meta["verification"]["issues"]
+    assert meta["state"] == "ok" and meta["verification"]["tools_ok"]
+    assert meta["network"] and meta["web"] == ["search_web", "read_url_content", "read_url(*)"]
 
 
 def test_neon_long_brief_is_read_from_the_run_not_inlined(environment):
@@ -6882,7 +6936,7 @@ def test_verify_local_bash_events_by_lane(tmp_path, lane, ok):
                                              {"type": "message_end", "message": message}])
     tools = runner.LOCAL_ASK_TOOLS if lane == "ask" else runner.LOCAL_TOOLS
     meta = {"lane": lane, "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", ",".join(tools)],
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "omp-local", "--tools", ",".join(tools)],
             "child": {"transcript_path": None}}
     verification = runner.verify_local(tmp_path, meta)
     assert verification["tools_ok"] is ok
@@ -8441,9 +8495,16 @@ def test_verify_local_checks_omp_tools_after_executable_and_shell_flags(tmp_path
             meta["offered_tools"] = offered_tools
         return runner.verify_local(case, meta)
 
+    for name, flags in (("missing_net", []), ("shared_net", ["--unshare-net", "--share-net"])):
+        result = run_verify(name, [
+            "/usr/bin/bwrap", *flags, "--ro-bind", "/", "/", "--setenv", "FAKE", "--unshare-net",
+            "omp-local", "--tools", "read,grep,glob,bash",
+        ])
+        assert not result["sandbox_ok"]
+
     # Env value spoofing --tools read,grep,glob,bash while omp-local actually gets edit/write.
     v = run_verify("spoof_env", [
-        "/usr/bin/bwrap", "--ro-bind", "/", "/",
+        "/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/",
         "--setenv", "FAKE1", "--tools", "--setenv", "FAKE2", "read,grep,glob,bash",
         "omp-local", "--tools", "read,edit,write,grep,glob",
     ], offered_tools="read,grep,glob,bash")
@@ -8451,14 +8512,14 @@ def test_verify_local_checks_omp_tools_after_executable_and_shell_flags(tmp_path
 
     # local_shell=True requires --clearenv and --disable-userns as real bwrap flags (not env values).
     v_missing_clear = run_verify("missing_clear", [
-        "/usr/bin/bwrap", "--ro-bind", "/", "/", "--disable-userns",
+        "/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "--disable-userns",
         "--setenv", "FAKE", "--clearenv",
         "omp-local", "--tools", "read,grep,glob,bash",
     ], local_shell=True, offered_tools="read,grep,glob,bash")
     assert not v_missing_clear["sandbox_ok"]
 
     v_missing_userns = run_verify("missing_userns", [
-        "/usr/bin/bwrap", "--ro-bind", "/", "/", "--clearenv",
+        "/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "--clearenv",
         "--setenv", "FAKE", "--disable-userns",
         "omp-local", "--tools", "read,grep,glob,bash",
     ], local_shell=True, offered_tools="read,grep,glob,bash")
@@ -8466,7 +8527,7 @@ def test_verify_local_checks_omp_tools_after_executable_and_shell_flags(tmp_path
 
     # Full SHELL_LAUNCHER argv with --clearenv and --disable-userns passes both checks.
     v_ok = run_verify("full_shell_ok", [
-        "/usr/bin/bwrap", "--die-with-parent", "--unshare-user", "--disable-userns", "--clearenv",
+        "/usr/bin/bwrap", "--die-with-parent", "--unshare-net", "--unshare-user", "--disable-userns", "--clearenv",
         "--ro-bind", "/r/usr", "/usr", "--remount-ro", "/",
         runner.LOCAL_ROOTFS_PYTHON, "-I", "-c", runner.SHELL_LAUNCHER,
         str(runner.RELAY_PORT), runner.RELAY_INSIDE, "/run/agent-run-inputs/manifest.json",
@@ -9813,7 +9874,7 @@ def test_finalization_deadline_prevents_ok_or_blockers_after_profile_reread(
     caller.mkdir()
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     if lane == "local":
-        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--unshare-net", "--ro-bind", "/", "/"])
 
     clock = [5000.0]
     monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
@@ -10352,7 +10413,7 @@ def test_local_decision_time_and_final_deadline_check_ordering(
     caller.mkdir()
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     if lane == "local":
-        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--unshare-net", "--ro-bind", "/", "/"])
 
     model = "test-local"
     payload = {"paths": [], "checks_run": [], "summary": "verified", "blockers": []}
@@ -11433,7 +11494,7 @@ def test_local_schema_validation_failure_is_unverified_including_omp_max_time(
     caller.mkdir()
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     if lane == "local":
-        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--unshare-net", "--ro-bind", "/", "/"])
 
     model = "test-local"
     final_msg = {
@@ -11502,7 +11563,7 @@ def test_late_local_finalization_skips_post_run_profile_snapshot(
     caller.mkdir()
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
     if lane == "local":
-        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+        monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--unshare-net", "--ro-bind", "/", "/"])
 
     clock = [8000.0]
     monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
@@ -11814,7 +11875,7 @@ def test_local_deadline_crossed_during_patch_capture_stops_git_diff_and_profile_
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--unshare-net", "--ro-bind", "/", "/"])
 
     clock = [9000.0]
     monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
@@ -12260,7 +12321,7 @@ def test_local_stub_git_sleeping_past_deadline_is_killed_and_publishes_unverifie
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--ro-bind", "/", "/"])
+    monkeypatch.setattr(runner, "local_sandbox", lambda *args, **kw: ["bwrap", "--unshare-net", "--ro-bind", "/", "/"])
 
     import shlex
     real_git = shutil.which("git")
@@ -12393,7 +12454,7 @@ def test_local_setup_returning_after_deadline_skips_profile_snapshot_and_execute
     def slow_sandbox(*args, **kwargs):
         if expire_during == "sandbox_setup":
             clock[0] += 20.0  # cross 10s deadline right before returning from setup
-        return ["bwrap", "--ro-bind", "/", "/"]
+        return ["bwrap", "--unshare-net", "--ro-bind", "/", "/"]
 
     monkeypatch.setattr(runner, "local_sandbox", slow_sandbox)
     monkeypatch.setattr(runner, "probe_scope", lambda **kw: None)
@@ -13112,7 +13173,7 @@ def test_local_worker_patch_capture_timeout_or_missing_is_unverified(
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(runner, "local_configuration", lambda: ("test-local", None))
-    monkeypatch.setattr(runner, "local_sandbox", lambda *a, **kw: ["bwrap", "--ro-bind", "/", "/"])
+    monkeypatch.setattr(runner, "local_sandbox", lambda *a, **kw: ["bwrap", "--unshare-net", "--ro-bind", "/", "/"])
 
     payload = {"paths": ["keep.txt"], "checks_run": [], "summary": "edited", "blockers": []}
     final_msg = {
@@ -14065,7 +14126,7 @@ def test_verify_local_indented_fence_errors_and_leading_blank_lines_extract(tmp_
         ])
         meta = {
             "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
             "child": {"transcript_path": None},
         }
         return run, runner.verify_local(run, meta)
@@ -14097,7 +14158,7 @@ def test_claude_ask_missing_result_file_with_null_schema_is_unverified(
     transcript = claude_dir / "projects/test/session-null.jsonl"
     write_records(transcript, [
         {"type": "api-request", "params": {"model": model, "output_config": {"effort": "high"}}},
-        {"type": "attachment", "attachment": {"type": "prompt_snapshot", "tools": [{"name": "Read"}]}},
+        {"type": "attachment", "attachment": {"type": "prompt_snapshot", "tools": [{"name": "Read"}, {"name": "WebSearch"}, {"name": "WebFetch"}]}},
         {"type": "assistant", "message": {"model": model, "content": [
             {"type": "tool_use", "name": "Read", "input": {"file_path": "brief.md"}}]}},
     ])
@@ -14308,7 +14369,7 @@ def test_verify_local_closing_fence_trailing_tab_errors_and_newlines_extract(tmp
         ])
         meta = {
             "model": model, "effort": "medium", "sandbox": "bwrap", "sandbox_probe_ok": True,
-            "sandbox_argv": ["/usr/bin/bwrap", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
+            "sandbox_argv": ["/usr/bin/bwrap", "--unshare-net", "--ro-bind", "/", "/", "omp-local", "--tools", "read,edit,write,grep,glob"],
             "child": {"transcript_path": None},
         }
         return run, runner.verify_local(run, meta)
@@ -16992,7 +17053,7 @@ def test_worker_lane_help_uses_worker_models():
 
 def test_astra_worker_lane_lifecycle_flags_quota_and_accept(repo, environment):
     env, brief = environment
-    # 1. Default astra worker run (no --net): worktree, child/tmp, web_search="live", no network_access, edit + accept.
+    # 1. Default astra worker run (no --net): worktree, child/tmp, live web search and network_access, edit + accept.
     env["FAKE_MODE"] = "edit"
     env["FAKE_WRITE_TMP"] = "1"
     base_head = git(repo, "rev-parse", "HEAD").decode().strip()
@@ -17008,7 +17069,7 @@ def test_astra_worker_lane_lifecycle_flags_quota_and_accept(repo, environment):
     assert meta["effort"] == "high"
     assert meta["pool"] == "codex"
     assert meta["sandbox"] == "workspace-write"
-    assert meta["network"] is False
+    assert meta["network"] is True
     assert meta["base"] == base_head
     assert meta["child"]["harness"] == "codex"
     assert meta["child"]["transcript_verified"] is True
@@ -17025,10 +17086,11 @@ def test_astra_worker_lane_lifecycle_flags_quota_and_accept(repo, environment):
     config = tomllib.loads("\n".join(args[i + 1] for i, a in enumerate(args) if a == "-c"))
     assert config["web_search"] == "live"
     assert config["model_reasoning_effort"] == "high"
-    assert config["sandbox_workspace_write"] == {"exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}
+    assert config["sandbox_workspace_write"] == {
+        "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True, "network_access": True}
     assert args[args.index("--add-dir") + 1] == str(run / "child/tmp")
     assert called["tmp"]["TMPDIR"] == str(run / "child/tmp")
-    assert "Network: live web search granted; sandbox network not granted (Codex sandbox policy applies)." in called["prompt"]
+    assert "Network: live web search and sandbox network granted." in called["prompt"]
 
     # accept stages and cleans up the astra worker patch cleanly (reset repo to base_head so patch applies cleanly).
     git(repo, "reset", "--hard", "-q", base_head)

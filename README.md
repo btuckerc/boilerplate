@@ -60,7 +60,7 @@ harnesses) to refuse detached or grouped `agent-run` calls. Since Google's
 2026-12-01 Antigravity terms (clause 6) allow calling the unmodified harness
 headless or from another harness, agents may run `agy`; they still never use its
 OAuth token outside agy. Both directors delegate through
-`agent-run` (Codex Sol workers in their own worktrees, read-only consults,
+`agent-run` (Neon, Sol and Astra workers in their own worktrees, read-only consults,
 release audits, local Qwen runs), with receipts under
 `~/.local/state/agent-runs/`. A receipt is `ok` only when the child's own
 transcript shows the expected model and effort on every request, only the
@@ -77,7 +77,7 @@ committed or in the brief. `/tmp`, `/run` and `~/.cache` are private scratch
 discarded at exit. Every `.omp` directory from OMP's working directory up to
 HOME shows as empty inside (a linked `.omp` there, or an input inside one, is
 refused), so a reviewed repository cannot add OMP plugin tools. Local inputs may not be HOME, an ancestor of it, or inside a
-hidden directory directly under it other than `~/.local/state/{council,model-eval,briefs}`. Codex Sol
+hidden directory directly under it other than `~/.local/state/{council,model-eval,briefs}`. Codex Sol and Astra
 workers exclude implicit `/tmp` and `$TMPDIR` writes; their only writable
 roots are the worktree and `RUN/child/tmp`, also their `TMPDIR`, `TMP` and
 `TEMP`; other lanes retain their temporary-directory environment, with local
@@ -111,9 +111,26 @@ receipt unverified. Workers cannot launch
 `--setup` is director input: it runs unsandboxed in the worktree with the
 director's own rights before the worker starts. Setup keeps director SSH,
 IPC and temporary-directory settings, but drops session identity and provider
-credential variables; it is not marked as an agent-run child. `--net` gives a Sol worker
-network access while Codex can read the director's files: it requires
-director-level trust, the same as `--setup`.
+credential variables; it is not marked as an agent-run child.
+
+Cloud runs can search and fetch public sources. Keep private content and
+secrets out of public requests. In `meta.json`, `web` lists configured web
+grants and `network` records whether sandbox commands get network access.
+Neither guarantees a site is reachable.
+
+- Codex uses live search and checks command networking on every rollout
+  turn. Consults and audits use read-only profiles. Audit inputs are the
+  exported candidate, packet and any repair diff. Sol and Astra workers
+  have network access by default while commands can read the director's
+  files. Use trusted tasks and dependencies. `--no-net` disables worker
+  command networking while leaving hosted search on. `--net` still works.
+- Claude consults offer WebSearch and WebFetch without a shell. Neon uses
+  `search_web` and `read_url(*)` for URL reads and sandbox web requests.
+  agy's transcript shows tool calls, not the effective network policy.
+- Isolated `agent-run local` and `ask --model local` allow only the model
+  relay. Interactive `omp-local` keeps inference local and can use third-party
+  search and URL reads. OMP's `read` tool fetches URLs.
+
 `agent-quota` prints the percent used of the Claude, Codex and agy Gemini quotas (rounded up to 0.1, so a figure over a threshold never displays under it); agy reports its own through `agy -p /usage`. `--json` adds each window's UTC reset time. `agent-triage`
 (formerly `omp-triage`) is an optional advisory that names the lane a request
 fits. The status line shows fleet guard markers (`fleet: config drift`,

@@ -27,4 +27,6 @@ done
 [ -n "$mise_bin" ] || { echo "mise is required for opencode-baseline." >&2; exit 127; }
 opencode_bin="$("$mise_bin" -C "$HOME" which opencode)"
 [ -x "$opencode_bin" ] || { echo "Install the shared OpenCode pin with mise install opencode." >&2; exit 127; }
+# The pinned OpenCode gates websearch for non-Zen providers such as nous.
+export OPENCODE_ENABLE_EXA=1
 exec "$opencode_bin" "$@"

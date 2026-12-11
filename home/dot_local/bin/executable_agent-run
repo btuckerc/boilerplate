@@ -80,8 +80,10 @@ AUDIT_SCHEMA = {
 AUDIT_CONTRACT = """You are the release auditor. Accept or reject one fixed candidate against the
 supplied contract. Do not design, implement, rank alternatives or give general advice.
 Read the whole packet first. Audit only the exact candidate stated below.
-Evidence is the packet's diffs, hashes and raw command output, and the files it
-names. Author plans, summaries and pointers are claims to check, never evidence.
+Use web search and URL reads to verify external facts such as API behavior.
+For claims about this candidate, require the packet's diffs, hashes and raw
+command output or the candidate files. Author plans, summaries and pointers
+are claims to check, never evidence.
 Try to break every acceptance item: changed paths, callers, consumers, rollback,
 and what the recorded checks did not exercise. PASS only when every acceptance
 item is evidenced. BLOCK when you can state a blocker or major counterexample at
@@ -124,13 +126,14 @@ WORKER_MODELS = {"sol": ("gpt-6.2-sol", "high"), "astra": ("gpt-6.3-astra", "hig
                  "neon": ("gemini-4-neon-high", "high")}
 AUDIT_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.3-astra", "high")}
 # agy runs in its native harness: its default prompt, the repo or worktree as its workspace (so the repo's
-# AGENTS.md loads, as for Sol), and Google's full CLI toolset (the migrate-agent-settings skill's "all tools"
-# list) minus subagent spawning, through the agent-run-consult and agent-run-worker agents chezmoi installs in
-# ~/.gemini/config/agents. run_command runs in agy's own terminal sandbox (no network, writes only to the
+# AGENTS.md loads, as for Sol), and the agent-run-consult and agent-run-worker agents chezmoi installs in
+# ~/.gemini/config/agents. run_command runs in agy's terminal sandbox (read_url grants web access, writes only to the
 # workspace and temporary folders; utils/nous/apparmor/antigravity grants it the user namespaces Ubuntu
 # withholds); session rules confine agy's own writes to the workspace and the run's scratch folder.
-AGY_TOOLS = {"ask": ("read_file", "run_command", "manage_task", "search_web", "finish"),
-             "neon": ("read_file", "edit_file", "write_file", "run_command", "manage_task", "search_web", "finish")}
+AGY_WEB = ("search_web", "read_url_content")
+AGY_URL_GRANT = "read_url(*)"
+AGY_TOOLS = {"ask": ("read_file", "run_command", "manage_task", *AGY_WEB, "finish"),
+             "neon": ("read_file", "edit_file", "write_file", "run_command", "manage_task", *AGY_WEB, "finish")}
 AGY_AGENTS = {"ask": "agent-run-consult", "neon": "agent-run-worker"}
 AGY_WRITE_TOOLS = ("write_file", "edit_file")
 # agy's own folders (its OAuth token among them) are denied by path: agy resolves .., symlinks and
@@ -140,7 +143,9 @@ AGY_SPAWN_TOOLS = {"invoke_subagent", "manage_subagents", "define_subagent", "se
 MAX_AGY_PROMPT = 120 * 1024  # agy takes the prompt only as an argument; Linux caps one at 128 KiB
 DISABLE_FLAGS = ["--disable", "hooks", "--disable", "multi_agent", "--disable", "plugins",
                  "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
-CLAUDE_TOOLS = {"Read", "Grep", "Glob", "WebSearch", "WebFetch", "StructuredOutput"}
+CLAUDE_WEB = ("WebSearch", "WebFetch")
+CLAUDE_READ_TOOLS = ("Read", "Grep", "Glob", *CLAUDE_WEB)
+CLAUDE_TOOLS = {*CLAUDE_READ_TOOLS, "StructuredOutput"}
 LOCAL_TOOLS = ("read", "edit", "write", "grep", "glob")
 CODEX_WORKER_LANES = ("sol", "astra")
 WORKER_LANES = ("sol", "astra", "local", "neon")  # each returns result.patch from its own worktree
@@ -3052,8 +3057,7 @@ def blank_verification():
             "spawned_subagents": 0, "mcp_calls": 0, "issues": []}
 
 
-def codex_consult_args(repo, add_dirs):
-    codex_cmd, real_codex, mise_exe = _resolve_mise_tool("codex")
+def codex_git_paths(repo):
     extra = []
     with contextlib.suppress(RuntimeError, OSError):
         if git(repo, "rev-parse", "--is-inside-work-tree").strip() == b"true":
@@ -3064,6 +3068,13 @@ def codex_consult_args(repo, add_dirs):
             dot_git = toplevel / ".git"
             if dot_git.is_file() and not dot_git.is_relative_to(repo):
                 extra.append(dot_git)
+    return extra
+
+
+def codex_consult_args(repo, add_dirs, *, audit=False):
+    codex_cmd, real_codex, mise_exe = _resolve_mise_tool("codex")
+    # An audit sees an exported tree and its evidence, never the live checkout.
+    extra = [] if audit else codex_git_paths(repo)
     for mise_dir in (_mise_data_dir(), _mise_config_dir()):
         if mise_dir.is_dir():
             extra.append(mise_dir)
@@ -3087,7 +3098,7 @@ def codex_consult_args(repo, add_dirs):
     filesystem = "{" + ",".join(f'{key}="read"' for key in keys) + "}"
     return codex_cmd, ["--strict-config", "-c", f'default_permissions="{profile}"',
                        "-c", f"permissions.{profile}.filesystem={filesystem}",
-                       "-c", f"permissions.{profile}.network.enabled=false", "-c", 'approval_policy="never"'], {
+                       "-c", f"permissions.{profile}.network.enabled=true", "-c", 'approval_policy="never"'], {
                            "profile": profile, "readable_roots": roots}
 
 
@@ -3099,7 +3110,7 @@ def codex_consult_policy_ok(payload, consult):
     if (payload.get("approval_policy") != "never" or not isinstance(active, dict)
             or active.get("id") != consult["profile"] or active.get("extends") is not None
             or not isinstance(profile, dict) or profile.get("type") != "managed"
-            or profile.get("network") != "restricted"):
+            or profile.get("network") != "enabled"):
         return False
     filesystem = profile.get("file_system")
     if (not isinstance(filesystem, dict) or filesystem.get("type") != "restricted"
@@ -3151,13 +3162,18 @@ def verify_rollout(path, model, effort, sandbox, network, writable_roots=(), *, 
             turns += 1
             policy = payload.get("sandbox_policy", {})
             verification["sandbox_policies"].append({
-                key: policy.get(key, False) for key in ("exclude_slash_tmp", "exclude_tmpdir_env_var")})
+                key: policy.get(key, False) for key in ("exclude_slash_tmp", "exclude_tmpdir_env_var", "network_access")})
             model_ok &= payload.get("model") == model
             effort_ok &= payload.get("effort") == effort
-            # Codex omits network_access for read-only: its default is false.
-            sandbox_ok &= (policy.get("type") == sandbox and policy.get("network_access", False) == network)
+            # The legacy projection can omit a false network_access. When
+            # both forms are present they must agree on every turn.
+            sandbox_ok &= (policy.get("type") == sandbox and policy.get("network_access", False) is network)
             if consult is not None:
                 sandbox_ok &= codex_consult_policy_ok(payload, consult)
+            elif "permission_profile" in payload:
+                profile = payload["permission_profile"]
+                sandbox_ok &= (isinstance(profile, dict) and profile.get("type") == "managed"
+                               and profile.get("network") == ("enabled" if network else "restricted"))
             if sandbox == "workspace-write":
                 sandbox_ok &= (policy.get("exclude_slash_tmp") is True
                                and policy.get("exclude_tmpdir_env_var") is True)
@@ -3551,9 +3567,15 @@ def verify_claude(run, meta, cwd):
     verification["model_ok"] &= bool(requests) and all(p.get("model") == meta["model"] for p in requests)
     verification["effort_ok"] = bool(requests) and all(
         p.get("output_config", {}).get("effort") == meta.get("effort") for p in requests)
-    verification["sandbox_ok"] = bool(snapshots) and verification["tools_ok"] and all(
-        isinstance(s.get("tools"), list) and all(isinstance(tool, dict) and tool.get("name") in CLAUDE_TOOLS
-                                               for tool in s["tools"]) for s in snapshots)
+
+    def allowed_snapshot(snapshot):
+        tools = snapshot["tools"]
+        if not isinstance(tools, list) or not all(isinstance(t, dict) and isinstance(t.get("name"), str) for t in tools):
+            return False
+        names = {t["name"] for t in tools}
+        return set(CLAUDE_WEB) <= names <= CLAUDE_TOOLS
+
+    verification["sandbox_ok"] = bool(snapshots) and verification["tools_ok"] and all(map(allowed_snapshot, snapshots))
     for field in ("model_ok", "effort_ok", "sandbox_ok"):
         if verification[field] is not True:
             verification["issues"].append(f"Claude {field}: missing or mismatched transcript attestation")
@@ -3778,13 +3800,15 @@ def read_local_file(label, path, *, max_bytes):
 
 
 def agy_settings(worktree=None, readable=(), scratch=None):
-    """Session-only rules: commands proceed inside agy's terminal sandbox (no network; writes only the
+    """Session-only rules: commands proceed inside agy's terminal sandbox (web access; writes only the
     workspace and temporary folders); outside the workspace only the named folders are readable and only the
     run's scratch folder is writable; a consult may not write. Nothing may touch agy's own folders. In
     headless mode one denied action voids agy's whole result, so the prompt states these bounds."""
     private = [str(p) for p in agy_private()]
     deny = AGY_DENY + [f"{kind}({p})" for p in private for kind in ("read_file", "write_file")]
-    allow = [f"read_file({d})" for d in readable] + ([f"write_file({scratch})"] if scratch else [])
+    allow = [AGY_URL_GRANT, *(f"read_file({d})" for d in readable)]
+    if scratch:
+        allow.append(f"write_file({scratch})")
     if worktree is None:
         deny.append("write_file(*)")
     else:
@@ -4112,6 +4136,7 @@ def verify_local(run, meta, *, deadline=None, cancelled=None):
         sandbox_ok = (meta.get("sandbox") == "bwrap" and
                       meta.get("sandbox_probe_ok") is True and
                       "--ro-bind" in bwrap_flags and
+                      "--unshare-net" in bwrap_flags and "--share-net" not in bwrap_flags and
                       (not meta.get("local_shell") or
                        ("--clearenv" in bwrap_flags and "--disable-userns" in bwrap_flags)))
         verification.update(sandbox_ok=sandbox_ok,
@@ -5368,9 +5393,15 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         sandbox = "bwrap"
     if harness == "codex":
         strict_schema(schema)
-    codex_ask = lane == "ask" and harness == "codex"
+    codex_read_only = harness == "codex" and sandbox == "read-only"
     claude_ask = lane == "ask" and harness == "claude"
-    if codex_ask:
+    if lane == "audit":
+        audit_root = root.path / args.run_id
+        evidence = [audit_root / "packet.md"]
+        if args.prior_audit is not None:
+            evidence.append(audit_root / "repair.diff")
+        codex_cmd, consult_args, consult_permissions = codex_consult_args(audit_root / "tree", evidence, audit=True)
+    elif codex_read_only:
         codex_cmd, consult_args, consult_permissions = codex_consult_args(repo, args.resolved_add_dirs)
     elif claude_ask:
         claude_cmd, claude_exe, mise_exe = _resolve_mise_tool("claude")
@@ -5387,7 +5418,24 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     atomic_bytes(run / "events.jsonl", b"")
     atomic_bytes(run / "stderr.log", b"")
     atomic_json(run / "schema.json", schema)
-    network = bool(getattr(args, "net", False)) or harness == "agy"  # search_web; the model is remote
+    # These are launch grants, not connectivity probes. Only Codex reports
+    # the effective command network policy in every turn of its rollout.
+    network = codex_read_only or harness == "agy" or (lane in CODEX_WORKER_LANES and args.net)
+    if harness == "codex":
+        web = ["web_search=live"]
+        network_note = ("live web search and sandbox network granted" if network else
+                        "live web search granted, sandbox network disabled by --no-net")
+    elif harness == "agy":
+        web = [*AGY_WEB, AGY_URL_GRANT]
+        network_note = "search_web and URL reads granted (read_url_content when available, or curl in the sandbox). MCP refused"
+    elif harness == "claude":
+        web = list(CLAUDE_WEB)
+        network_note = "WebSearch and WebFetch granted"
+    else:
+        web = []
+        network_note = "local vLLM relay only, no web access"
+    if not omp:
+        network_note += ". Search and fetch public sources as needed. Keep secrets and private content out of public requests"
     start_utc = dt.datetime.now(dt.timezone.utc)
     start_mono = time.monotonic()
     deadline, allowance = worker_deadline(args, start_mono)
@@ -5397,7 +5445,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     deadline_at = deadline_utc.isoformat(timespec="microseconds")
     meta = {"schema_version": 1, "run": run_id, "lane": lane, "model": model, "effort": effort,
             "pool": pool, "queued_seconds": queued_seconds,
-            "sandbox": sandbox, "network": network, "repo": str(repo), "base": None, "worktree": None,
+            "sandbox": sandbox, "network": network, "web": web, "repo": str(repo), "base": None, "worktree": None,
             "brief_sha256": hashlib.sha256(brief).hexdigest(), "host": socket.gethostname(),
             "parent": parent_identity(os.environ),
             "child": {"harness": harness, "session_id": None, "transcript_path": None, "transcript_verified": False},
@@ -5406,7 +5454,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             "deadline_at": deadline_at, "decided_at": None, "ended_at": None,
             "state": "running", "exit_code": None, "tokens": None, "verification": blank_verification()}
     isolate_ask = lane == "ask" and harness == "claude"
-    if codex_ask:
+    if codex_read_only:
         meta["codex_consult_permissions"] = consult_permissions
     if isolate_ask:
         meta["ask_state_isolated"] = False
@@ -5435,11 +5483,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     try:
         atomic_json(run / "meta.json", meta)
         append_index(root, meta)
-        network_note = ("WebSearch and WebFetch granted" if harness == "claude" else
-                        "search_web granted; commands run without network; MCP refused" if harness == "agy" else
-                        "granted to local vLLM" if omp else
-                        "live web search and sandbox network granted" if network else
-                        "live web search granted; sandbox network not granted (Codex sandbox policy applies)")
         if lane == "ask":
             execution = (
                 (f"You may run short commands (bash) in a sandbox with no network except the model endpoint "
@@ -5530,7 +5573,8 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             # fetch: read would otherwise fetch URLs (the sandbox has no network, but say so).
             # mcp/xdev: a repository's MCP config would otherwise start its servers and
             # mount their tools (plus a write transport) as xd:// devices behind --tools.
-            atomic_bytes(overlay, ("retry:\n  modelFallback: false\n  enabled: false\nfetch:\n  enabled: false\n"
+            atomic_bytes(overlay, ("retry:\n  modelFallback: false\n  enabled: false\n"
+                                   "web_search:\n  enabled: false\nfetch:\n  enabled: false\n"
                                    "mcp:\n  enableProjectConfig: false\ntools:\n  xdev: false\n"
                                    "disabledProviders:\n" + "".join(f"  - {p}\n" for p in OMP_CAPABILITY_PROVIDERS) +
                                    "modelRoles:\n" +
@@ -5575,9 +5619,9 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             _check_local_abort(deadline, is_cancelled, "Local launch")
         elif harness == "claude":
             command = [claude_cmd, "-p", "--safe-mode", "--model", model, "--effort", effort,
-                       "--tools", "Read,Grep,Glob,WebSearch,WebFetch",
+                       "--tools", ",".join(CLAUDE_READ_TOOLS),
                        "--disallowedTools", "mcp__*,Bash,Edit,Write,NotebookEdit",
-                       "--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch",
+                       "--allowedTools", ",".join(CLAUDE_READ_TOOLS),
                        "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                        "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", json.dumps(schema)]
             add_dirs = args.resolved_add_dirs
@@ -5586,7 +5630,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         elif harness == "agy":
             readable = dict.fromkeys(str(refuse_agy_private(d)) for d in
                                      [*([] if lane == "neon" else [repo]), brief_path.parent, *getattr(args, "add_dir", [])])
-            tools = ("run_command runs in a sandbox without network. Write only " +
+            tools = (f"run_command runs in agy's sandbox with {AGY_URL_GRANT} granted. Write only " +
                      (f"in your worktree {cwd} and in $TMPDIR" if lane == "neon" else
                       f"in $TMPDIR (the repository {cwd} is read-only; cd there to run commands)") +
                      ": any other write is denied and voids your answer")
@@ -5611,19 +5655,18 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                         "--output-format", "json", "--json-schema", json.dumps(schema), "-p", prompt]
             cwd = workspace
         else:
-            command = [codex_cmd if codex_ask else "codex", "exec", "--ignore-user-config", "--ignore-rules"]
-            if codex_ask:
+            command = [codex_cmd if codex_read_only else "codex", "exec", "--ignore-user-config", "--ignore-rules"]
+            if codex_read_only:
                 command += consult_args
             command += ["-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'web_search="live"']
-            if not codex_ask:
+            if not codex_read_only:
                 command += ["-s", sandbox]
             command += DISABLE_FLAGS
             if lane in CODEX_WORKER_LANES:
                 command += ["-c", "sandbox_workspace_write.exclude_slash_tmp=true",
                             "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                             "--add-dir", str(child / "tmp")]
-            if network:
-                command += ["-c", "sandbox_workspace_write.network_access=true"]
+                command += ["-c", f"sandbox_workspace_write.network_access={str(network).lower()}"]
             try:
                 git(cwd, "rev-parse", "--show-toplevel")
             except RuntimeError:
@@ -7501,7 +7544,7 @@ LANE_HELP = {
     "astra": f"{WORKER_MODELS['astra'][0]} ({WORKER_MODELS['astra'][1]}), the strongest Codex implementer, "
              "implements in its own worktree and returns result.patch: for substantial or design-heavy work",
     "neon": f"{WORKER_MODELS['neon'][0]} ({WORKER_MODELS['neon'][1]}), the default implementer, works in its own "
-            "worktree in agy's native harness (commands in agy's sandbox without network), runs the acceptance check "
+            "worktree in agy's native harness (web access in agy's sandbox), runs the acceptance check "
             "itself and returns result.patch",
     "local": "the nous model implements in its own worktree (read/edit/write/grep/glob, no process execution) and "
              "returns result.patch: zero-cloud work only (low success record). Its model and effort "
@@ -7530,6 +7573,8 @@ under it --timeout + --wait may not exceed {CLAUDE_BUDGET} s.
 Omit --timeout: the defaults ({DEFAULT_TIMEOUT} s, audit {AUDIT_TIMEOUT} s) fit over 99% of recorded runs; set it only for
 a step measured to need longer. The default --wait is 1200 s.
 Shared slots by provider ({", ".join(f"{pool} {size}" for pool, size in SLOT_POOLS.items())}).
+Cloud lanes can search and fetch public sources. Codex and Neon commands have web access by default.
+Local lanes reach only the model relay.
 Exit 75 means no slot within --wait, and 77 means quota exceeded.
 After a worker run, review result.patch, then `agent-run accept ID` stages it, runs `repo-check` and cleans up.
 Receipts live in $AGENT_RUN_HOME (default ~/.local/state/agent-runs); `agent-report` summarizes them."""
@@ -7560,8 +7605,9 @@ def main(argv=None):
         if lane in WORKER_LANES:
             sub.add_argument("--base")
         if lane in CODEX_WORKER_LANES:
-            sub.add_argument("--net", action="store_true",
-                             help="network access while Codex can read your files: director-level trust")
+            sub.add_argument("--net", action=argparse.BooleanOptionalAction, default=True,
+                             help="sandbox commands have network access by default while Codex can read your files. "
+                                  "--no-net disables command networking and leaves live web search on")
             sub.add_argument("--setup", help="unsandboxed director command run in the worktree first "
                              "(director-level trust; keeps SSH/IPC and TMPDIR, drops session and provider credentials)")
         if lane != "audit":

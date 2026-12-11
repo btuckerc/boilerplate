@@ -212,12 +212,15 @@ trust_level = "trusted"
             self.assertIs(fresh["notice"]["hide_full_access_warning"], True, rel)
             self.assertEqual(fresh["apps"]["_default"]["default_tools_approval_mode"], "approve", rel)
 
-    def test_agent_host_removes_retired_acp_helper_and_ignores_gemini_runtime_state(self):
+    def agent_host_command(self):
         repo_root = Path(__file__).resolve().parents[2]
         agent_cfg = self.root / "nous.toml"
         agent_cfg.write_text('[data.decentangl]\nmachine_id = "nous"\n')
-        cmd = [self.base[0], "--source", str(repo_root), "--destination", str(self.dest),
-               "--config", str(agent_cfg), "--persistent-state", str(self.root / "nous-state.db")]
+        return [self.base[0], "--source", str(repo_root), "--destination", str(self.dest),
+                "--config", str(agent_cfg), "--persistent-state", str(self.root / "nous-state.db")]
+
+    def test_agent_host_removes_retired_acp_helper_and_ignores_gemini_runtime_state(self):
+        cmd = self.agent_host_command()
         # Seed retired helper and sensitive Antigravity runtime files.
         retired = self.dest / ".local/bin/agent-run-acp"
         retired.parent.mkdir(parents=True, exist_ok=True)
@@ -250,6 +253,53 @@ trust_level = "trusted"
                                   str(retired)], stdin=subprocess.DEVNULL, capture_output=True, text=True)
         self.assertEqual(applied.returncode, 0, applied.stderr)
         self.assertFalse(retired.exists())
+
+    def test_agent_host_manages_only_codex_config_and_ignores_runtime_state(self):
+        import tomllib
+        cmd = self.agent_host_command()
+
+        def chezmoi(*args):
+            result = subprocess.run([*cmd, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.splitlines()
+
+        codex = self.dest / ".codex"
+        codex.mkdir(mode=0o700)
+        config = codex / "config.toml"
+        seeded = """approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+web_search = "cached"
+projects."/home/tux/hearth".trust_level = "trusted"
+hooks.enabled = true
+plugins."local@test".enabled = false
+"""
+        config.write_text(seeded)
+        # Include an unknown file to exercise the role allowlist beyond Codex's own ignores.
+        runtime = ("auth.json", "sessions/rollout.jsonl", "history.jsonl", "models_cache.json",
+                   "state_5.sqlite", "logs_1.sqlite", "log/codex.log", "local-extra.dat")
+        for name in runtime:
+            path = codex / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+
+        managed = chezmoi("managed")
+        self.assertIn("hearth/AGENTS.md", managed)
+        self.assertNotIn(".bashrc", managed)
+        self.assertEqual({p for p in managed if p == ".codex" or p.startswith(".codex/")},
+                         {".codex", ".codex/config.toml"})
+        self.assertEqual(chezmoi("unmanaged", str(codex)), [])
+
+        chezmoi("apply", "--no-tty", "--exclude", "scripts", str(codex))
+        self.assertFalse((codex / "README.md").exists())
+        for name in runtime:
+            self.assertEqual((codex / name).read_text(), name)
+        parsed = tomllib.loads(config.read_text())
+        self.assertEqual(parsed["approval_policy"], "never")
+        self.assertEqual(parsed["sandbox_mode"], "danger-full-access")
+        self.assertEqual(parsed["web_search"], "live")
+        original = tomllib.loads(seeded)
+        for table in ("projects", "hooks", "plugins"):
+            self.assertEqual(parsed[table], original[table])
 
     def test_excluding_scripts_still_installs_executable_files(self):
         (self.source / "executable_helper").write_text("#!/bin/sh\necho helper\n")

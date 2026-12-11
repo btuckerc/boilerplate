@@ -29,7 +29,10 @@ subagents receive a focused brief rather than the whole parent conversation.
 Chezmoi applies that policy to each runtime's own parsed TOML, preserving its
 other settings. TOML comments and formatting are normalized on apply.
 
-- Primary CLI and desktop: `~/.codex/config.toml`.
+- Primary CLI and desktop: `~/.codex/config.toml`. On agent hosts such as
+  `nous`, this is the only file chezmoi manages under `~/.codex`. The primary
+  template replaces the `[tui]` table with the shared baseline. Interactive
+  Codex reads the policy, while `agent-run` passes `--ignore-user-config`.
 - T3 second account: `~/.codex-t3/second/config.toml` links to the primary config.
 - T3 last account: `~/.codex-t3/last/config.toml` links to the primary config.
 - Second desktop: `~/.codex-gui/second/config.toml` stays independent and uses

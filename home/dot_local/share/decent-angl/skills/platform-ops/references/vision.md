@@ -22,6 +22,20 @@ LincPlus LincStation N2 all-flash NAS at `elsie` (Intel N100 4C Quick Sync, 16 G
   - `read.weavedweb.com` hardening (Storyteller has no login lockout): `/init` and `/opds*` 404; any `Authorization: Basic` 401; reader routes `^/api/v2/books/[^/]+/read/` gated by `forward_auth` to `/api/v2/user` and served `private, no-store`; two global `rate_limit` buckets (the relay masquerades every client to one source, so no per-IP key): credential POSTs 10/min, secret-key lookups (invites, reset, device codes, app-token exchange) 120/min. Signed-in apps keep working while a bucket is full.
 
 ## Agentic Operations (`vision-ctl`)
+For delegated SSH work, use `agent-run astra --net --repo DIR --brief FILE` on a host
+with a route to Vision, a verified host key and the fleet identity. Scope the brief to
+the required operations. Check with `timeout 15 ssh -o BatchMode=yes vision true`.
+Codex workers use the identity file directly. The runner strips `SSH_AUTH_SOCK`.
+In a Linux user namespace, OpenSSH can reject a root-owned include under
+`/etc/ssh/ssh_config.d` because the owner appears as `nobody`. The runner supplies
+a worker-only `ssh` on PATH for this case, including calls from `vision-ctl`.
+For an older worker use `timeout 15 ssh -F ~/.ssh/config -o BatchMode=yes vision true`.
+Keep host key verification enabled.
+
+For Neon or a consult, supply sanitized output from the director or that Astra worker.
+Hosted search and URL permissions do not establish SSH access. A 401 from
+`http://10.77.78.122/api/v2.0/system/info` confirms HTTP reachability only.
+
 HexOS Local is the human Command Deck UI layer on top of TrueNAS SCALE; automated and agentic operations run against TrueNAS's official API via `vision-ctl` (reads 1Password item `truenas-vision` via `op-secret`):
 - `vision-ctl status` — OS, uptime, pool health/space, app states, HexOS Local & HTTPS probes.
 - `vision-ctl apps` / `pools` / `backups` / `smart` — focused operational views.

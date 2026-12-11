@@ -308,6 +308,10 @@ receipt(called, json.dumps({"argv0": sys.argv[0], "args": args, "prompt": prompt
                             "child": os.environ.get("AGENT_RUN_CHILD"), **keep_info}))
 check = {k: k in os.environ for k in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "ANTHROPIC_API_KEY", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "OPENAI_API_KEY", "PI_SESSION_FILE", "OMPCODE", "CODEX_THREAD_ID")}
 receipt(environment_receipt, json.dumps(check))
+if mode == "ssh-path":
+    import shutil
+    pathlib.Path(os.environ["FAKE_SSH"]).write_text(json.dumps({
+        "ssh": shutil.which("ssh"), "socket": os.getenv("SSH_AUTH_SOCK")}))
 if "-C" in args:
     os.chdir(args[args.index("-C") + 1])
 if mode == "ask-state":
@@ -2298,6 +2302,73 @@ def test_sandbox_and_network_checked_in_later_turn(tmp_path, network):
     write_records(path, contexts)
     verification, _, _ = runner.verify_rollout(path, "sol", "high", "workspace-write", network)
     assert verification["sandbox_ok"] is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux user namespace")
+def test_worker_ssh_only_selects_safe_config_for_unmapped_include(environment, tmp_path):
+    env, _ = environment
+    tools = tmp_path / "bin"
+    ssh = tools / "ssh"
+    ssh.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 23\n')
+    ssh.chmod(0o755)
+    # Simulate the UID of a host-owned config as observed in a tool sandbox.
+    includes = tmp_path / "system includes"
+    includes.mkdir()
+    (includes / "example.conf").touch()
+    stat = tools / "stat"
+    stat.write_text('''#!/bin/sh
+if [ "$2" = %u ]; then echo "$INCLUDE_UID"; else exec /usr/bin/stat "$@"; fi
+''')
+    stat.chmod(0o755)
+    config = Path(env["HOME"]) / ".ssh/config"
+    config.parent.mkdir()
+    config.write_text("Host vision\n")
+    config.chmod(0o600)
+    with runner.pin_directory(tmp_path) as run:
+        runner.codex_worker_ssh(run, env, includes=str(includes))
+    args = ["-o", "BatchMode=yes", "vision", "echo 'a b'"]
+
+    def invoke_ssh():
+        p = subprocess.run(["ssh", *args], env=env, capture_output=True, text=True)
+        assert p.returncode == 23, p.stderr
+        return p.stdout.splitlines()
+
+    env["INCLUDE_UID"] = "0"
+    assert invoke_ssh() == args
+    env["INCLUDE_UID"] = Path("/proc/sys/kernel/overflowuid").read_text().strip()
+    assert invoke_ssh() == ["-F", str(config), *args]
+    config.chmod(0o620)
+    assert invoke_ssh() == args
+    config.unlink()
+    assert invoke_ssh() == args
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux user namespace")
+def test_astra_ssh_path_is_run_local_and_receipted(environment, repo):
+    env, brief = environment
+    ssh = repo.parent / "bin/ssh"
+    ssh.write_text("#!/bin/sh\nexit 1\n")
+    ssh.chmod(0o755)
+    env.update(FAKE_MODE="ssh-path", FAKE_SSH=str(repo.parent / "ssh.json"), SSH_AUTH_SOCK="/host/socket")
+    p = invoke(environment, "astra", "--net", "--repo", repo, "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
+    run, meta = last_run(environment)
+    assert meta["network"] and meta["verification"]["sandbox_ok"]
+    assert meta["ssh_wrapper"] == str(run / "ssh-bin/ssh")
+    assert json.loads(Path(env["FAKE_SSH"]).read_text()) == {"ssh": meta["ssh_wrapper"], "socket": None}
+    assert "ssh -F ~/.ssh/config" in (run / "prompt.md").read_text()
+
+
+@pytest.mark.parametrize("lane", [("ask", "--model", "astra"), ("ask", "--model", "neon"), ("neon",)])
+def test_consults_and_neon_route_ssh_checks_to_director(environment, repo, lane):
+    env, brief = environment
+    p = invoke(environment, *lane, "--repo", repo, "--brief", brief)
+    assert p.returncode == 0, p.stdout + p.stderr
+    run, meta = last_run(environment)
+    assert "ssh_wrapper" not in meta and not (run / "ssh-bin").exists()
+    assert "agent-run astra --net" in (run / "prompt.md").read_text()
+    args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
+    assert all("/.ssh" not in arg for arg in args)
 
 
 def test_quota_missing_stale_and_reset(tmp_path):

@@ -4809,6 +4809,40 @@ def reap_strays(before):
                 os.waitpid(pid, 0)
 
 
+def codex_worker_ssh(run, env, *, includes="/etc/ssh/ssh_config.d"):
+    """Keep plain ssh (including vision-ctl) working inside Codex's Linux user namespace."""
+    ssh = shutil.which("ssh", path=env.get("PATH"))
+    if not ssh or not os.path.isabs(ssh) or os.pathsep in str(run):
+        return None
+    # In the tool sandbox host root can appear as the overflow UID. OpenSSH
+    # rejects those included files before connecting. Only in that case
+    # select the user's config explicitly. -F skips OpenSSH's mode check on
+    # the top-level file, so require a private, user-owned config ourselves.
+    # A caller's own -F still wins. Never retry a remote command.
+    script = f"""#!/bin/sh
+config="$HOME/.ssh/config"
+for include in {shlex.quote(includes)}/*.conf; do
+    [ -f "$config" ] || break
+    [ -f "$include" ] || continue
+    overflow=$(cat /proc/sys/kernel/overflowuid) || break
+    [ "$(stat -Lc %u "$include")" = "$overflow" ] || continue
+    case "$(stat -Lc '%u:%a' "$config")" in
+        "$(id -u)":[0-7][0145][0145]) set -- -F "$config" "$@" ;;
+    esac
+    break
+done
+exec {shlex.quote(ssh)} "$@"
+"""
+    # Outside child/tmp so the worker cannot edit the wrapper. No key,
+    # agent socket, or config contents enter the run directory.
+    folder = run / "ssh-bin"
+    folder.mkdir(mode=0o700)
+    atomic_bytes(folder / "ssh", script.encode())
+    (folder / "ssh").chmod(0o700)
+    env["PATH"] = str(folder) + os.pathsep + env.get("PATH", os.defpath)
+    return str(folder / "ssh")
+
+
 def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runner_lock=None, slot_lock=None, unstopped=None):
     output = run / ("setup.log" if setup else "events.jsonl")
     with contextlib.ExitStack() as descriptors, open_read(run / "prompt.md") as inp, \
@@ -4854,7 +4888,10 @@ def execute(command, cwd, run, meta, deadline, interrupted, *, setup=False, runn
         input_data = memoryview(inp.read())
         tmpdir = run / "child/tmp" if not setup and (meta["lane"] in CODEX_WORKER_LANES or meta.get("child", {}).get("harness") == "agy") else None
         before = child_pids()
-        proc = subprocess.Popen(command, cwd=cwd, env=child_env(tmpdir=tmpdir, setup=setup), stdin=subprocess.PIPE, preexec_fn=child_setup,
+        env = child_env(tmpdir=tmpdir, setup=setup)
+        if is_codex and meta["lane"] in CODEX_WORKER_LANES and meta["network"] and sys.platform == "linux":
+            meta["ssh_wrapper"] = codex_worker_ssh(run, env)
+        proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, preexec_fn=child_setup,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=pass_fds)
         orphan = [False]
         if unstopped is not None:
@@ -5523,6 +5560,13 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                           "In checks_run list the checks you could not run." if lane == "local" else
                           "Run the brief's acceptance check yourself.")
             prompt = WORKER_CONTRACT.format(acceptance=acceptance) + f"\nTime limit: {allowance:g} seconds. Network: {network_note}.\n"
+        if harness == "codex" and lane in CODEX_WORKER_LANES and network:
+            prompt += ("For authorized fleet work use the host's SSH aliases and file identities. "
+                       "No SSH agent is forwarded. If OpenSSH rejects /etc/ssh/ssh_config.d ownership, "
+                       "use ssh -F ~/.ssh/config -o BatchMode=yes HOST COMMAND. Keep key material private.\n")
+        elif harness == "agy" or (lane == "ask" and harness == "codex"):
+            prompt += ("Fleet SSH access is not implicit. If you need an unavailable server check, "
+                       "name it for the director to run or delegate to agent-run astra --net.\n")
         cwd = repo
         if lane in WORKER_LANES:
             git_kw = {"deadline": deadline, "cancelled": is_cancelled} if omp else {}

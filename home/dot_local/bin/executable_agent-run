@@ -114,7 +114,7 @@ prior blocker or major whose counterexample still reproduces, or the repair intr
 major as minor with its claim starting "Non-blocking major: ". Prior minors change nothing in the verdict.
 """
 SLOT_POOLS = {"codex": 3, "claude": 2, "agy": 10, "local": 4}
-CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.2-astra", "high"),
+CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.3-astra", "high"),
                 "luna": ("gpt-6-luna", "low")}
 # Neon runs the unmodified Antigravity CLI in print mode on Tucker's sign-in, which Google's terms
 # (clause 6, 2026-12-01) allow as a subagent of another harness. The slug carries the effort.

@@ -113,3 +113,16 @@ the Codex interactive default (cheaper and stronger than 6 Astra).
 Sources: [Introducing GPT-6.2 Astra and Sol](https://openai.com/index/introducing-gpt-6-2-astra-sol/),
 [OfficeChai chart reads](https://officechai.com/ai/gpt-6-2-sol-gpt-6-2-astra-benchmarks/),
 [Artificial Analysis](https://x.com/ArtificialAnlys/status/2122750634210529569)
+## 2026-12-11: GPT-6.3 Astra (no 6.3 Sol)
+
+OpenAI shipped `gpt-6.3-astra` to Plus/Pro/Business/Edu/Enterprise in ChatGPT, Codex and the API, with 3x
+the Plus/Pro/Business usage of 6.2 Astra, a 272K default Codex context (configurable to 872K), API prices
+unchanged at $8/$40/$0.40 cache read, and a new "persistent" reasoning mode (desktop app and Responses API
+beta). No GPT-6.3 Sol was announced: `gpt-6.3-sol` is refused for a ChatGPT account on Codex 0.177.1. Light
+admission on the launch kit (`~/.local/state/model-eval/2026-12-launch/kit`): 6.3 Astra high on Codex 0.177.1
+returned a verified receipt and scored 6/6 on consult q1 in 53 s; incumbent 6.2 Sol passes on 0.177.1.
+Verdict: 6.3 Astra takes the Astra ask/seat and the Codex interactive default. The audit fallback stays on
+6.2 Astra until it passes the kit's seeded/clean audit pair (the clean control still needs one text-format
+fix). Benchmarks were not compared (unverified).
+Sources: [Introducing GPT-6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/),
+[9to5Mac](https://9to5mac.com/2026/12/11/openai-gpt-6-3-astra-announcement/)

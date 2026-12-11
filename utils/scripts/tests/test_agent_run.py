@@ -2010,7 +2010,7 @@ def test_audit_astra_model_and_help(repo, environment):
     assert p.returncode == 0, p.stdout + p.stderr
     payload = json.loads(p.stdout)
     meta, result = payload["meta"], payload["result"]
-    assert (meta["model"], meta["effort"]) == runner.CODEX_MODELS["astra"] == ("gpt-6.2-astra", "high")
+    assert (meta["model"], meta["effort"]) == runner.AUDIT_MODELS["astra"] == ("gpt-6.2-astra", "high")
     assert meta["pool"] == "codex" and meta["sandbox"] == "read-only"
     assert meta["verification"]["model_ok"] is True
     assert meta["verification"]["effort_ok"] is True

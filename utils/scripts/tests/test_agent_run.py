@@ -2027,7 +2027,11 @@ def test_audit_astra_model_and_help(repo, environment):
     assert args[args.index("-m") + 1] == "gpt-6.3-astra"
     assert 'model_reasoning_effort="high"' in args
     assert "-s" not in args and "--strict-config" in args
-    assert meta["network"] and meta["sandbox_policies"][0]["network_access"]
+    _, saved = last_run(environment)
+    config = tomllib.loads("\n".join(args[i + 1] for i, arg in enumerate(args) if arg == "-c"))
+    grant = config["permissions"][config["default_permissions"]]["network"]["enabled"]
+    assert saved["network"] is meta["network"] is grant is True
+    assert saved["sandbox_policies"][0]["network_access"] is grant
 
     help_proc = invoke(environment, "audit", "--help")
     assert help_proc.returncode == 0
@@ -2665,6 +2669,54 @@ def test_real_ask_state_isolation(environment, model, monkeypatch):
         assert not tmp_ephemeral.exists()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Codex Linux :minimal mounts")
+@pytest.mark.parametrize("lane", ["ask", "audit"])
+def test_codex_consult_network_file_grants(environment, repo, tmp_path, monkeypatch, lane):
+    env, brief = environment
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("MISE_DATA_DIR", str(tmp_path / "mise-data"))
+    monkeypatch.setenv("MISE_CONFIG_DIR", str(tmp_path / "mise-config"))
+    monkeypatch.setattr(runner, "_resolve_mise_tool", lambda name: (name, None, None))
+
+    # Model /etc independently of the test machine, including a relative
+    # resolver symlink, duplicate CA targets, a directory and missing files.
+    stub = tmp_path / "run/systemd/resolve/stub-resolv.conf"
+    stub.parent.mkdir(parents=True)
+    stub.touch()
+    bundle = tmp_path / "run/certs.pem"
+    bundle.touch()
+    etc = tmp_path / "etc"
+    (etc / "ssl/certs").mkdir(parents=True)
+    (etc / "resolv.conf").symlink_to("../run/systemd/resolve/stub-resolv.conf")
+    (etc / "ssl/certs/ca-certificates.crt").symlink_to(bundle)
+    (etc / "ssl/cert.pem").symlink_to(bundle)
+    (etc / "hosts").symlink_to(stub.parent)
+    monkeypatch.setattr(runner, "CODEX_NETWORK_FILES",
+                        [tmp_path / name.lstrip("/") for name in runner.CODEX_NETWORK_FILES])
+
+    args = [lane, "--model", "astra", "--repo", str(repo)]
+    if lane == "audit":
+        candidate = git(repo, "rev-parse", "HEAD").decode().strip()
+        brief.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
+        args += ["--packet", str(brief), "--candidate", candidate]
+    else:
+        args += ["--brief", str(brief)]
+    assert runner.main(args) == 0
+    run, meta = last_run(environment)
+    expected = {str(run / "tree"), str(run / "packet.md")} if lane == "audit" else {str(repo)}
+    expected.update([str(stub), str(bundle)])
+    profile = meta["codex_consult_permissions"]
+    assert sorted(profile["readable_roots"]) == sorted(expected)
+    argv = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
+    config = tomllib.loads("\n".join(argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"))
+    grant = config["permissions"][profile["profile"]]
+    assert grant["filesystem"] == dict.fromkeys([":minimal", *expected], "read")
+    assert grant["network"]["enabled"] is meta["network"] is True
+    assert meta["sandbox_policies"][0]["network_access"] is True
+    assert meta["verification"]["sandbox_ok"] is True
+
+
 @pytest.mark.parametrize("model", ["sol", "astra", "luna"])
 def test_codex_ask_uses_read_allowlist_without_outer_wrapper(environment, repo, model):
     env, brief = environment
@@ -2709,7 +2761,8 @@ def test_codex_ask_uses_read_allowlist_without_outer_wrapper(environment, repo, 
     assert config["permissions"] == {name: {
         "filesystem": dict.fromkeys(
             [":minimal", str(repo), str(extra), str(other), str(mise_data.resolve()),
-             str(mise_config.resolve()), str(fake_mise.resolve().parent), codex_dir],
+             str(mise_config.resolve()), str(fake_mise.resolve().parent), codex_dir,
+             *map(str, runner.codex_network_read_roots())],
             "read",
         ),
         "network": {"enabled": True},
@@ -2792,12 +2845,14 @@ def test_codex_ask_mise_shim_launches_real_binary_and_grants_toolchain(environme
     config = tomllib.loads("\n".join(args[i + 1] for i, arg in enumerate(args) if arg == "-c"))
     filesystem = config["permissions"][config["default_permissions"]]["filesystem"]
     assert filesystem == dict.fromkeys(
-        [":minimal", str(repo), str(mise_data.resolve()), str(mise_bin_dir.resolve()), str(real_install_dir.resolve())],
+        [":minimal", str(repo), str(mise_data.resolve()), str(mise_bin_dir.resolve()), str(real_install_dir.resolve()),
+         *map(str, runner.codex_network_read_roots())],
         "read",
     )
     assert str(shims_dir.resolve()) not in filesystem
     assert set(meta["codex_consult_permissions"]["readable_roots"]) == {
         str(repo), str(mise_data.resolve()), str(mise_bin_dir.resolve()), str(real_install_dir.resolve()),
+        *map(str, runner.codex_network_read_roots()),
     }
 
 

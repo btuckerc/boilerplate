@@ -3071,7 +3071,26 @@ def codex_git_paths(repo):
     return extra
 
 
-def codex_consult_args(repo, add_dirs, *, audit=False):
+CODEX_NETWORK_FILES = (
+    "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/hosts",
+    "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt",
+)
+
+
+def codex_network_read_roots():
+    # Codex 0.177.1 linux-sandbox/src/bwrap.rs mounts /etc and /usr for
+    # :minimal. The /etc/resolv.conf symlink can therefore be visible while
+    # its systemd-resolved target under /run is missing. Bind only the file,
+    # never its parent (which can also contain service sockets).
+    if not sys.platform.startswith("linux"):
+        return
+    for name in CODEX_NETWORK_FILES:
+        target = Path(name).resolve()
+        if not target.is_relative_to("/etc") and not target.is_relative_to("/usr") and target.is_file():
+            yield target
+
+
+def codex_consult_args(repo, add_dirs, *, audit=False, network=True):
     codex_cmd, real_codex, mise_exe = _resolve_mise_tool("codex")
     # An audit sees an exported tree and its evidence, never the live checkout.
     extra = [] if audit else codex_git_paths(repo)
@@ -3082,6 +3101,8 @@ def codex_consult_args(repo, add_dirs, *, audit=False):
         extra.append(mise_exe.parent)
     if real_codex is not None:
         extra.append(real_codex.parent)
+    if network:
+        extra.extend(codex_network_read_roots())
     roots = list(dict.fromkeys(str(p) for p in (repo, *add_dirs, *extra)))
     for root in roots:
         # Even TOML-quoted keys are interpreted as globs by Codex. In particular,
@@ -3098,11 +3119,12 @@ def codex_consult_args(repo, add_dirs, *, audit=False):
     filesystem = "{" + ",".join(f'{key}="read"' for key in keys) + "}"
     return codex_cmd, ["--strict-config", "-c", f'default_permissions="{profile}"',
                        "-c", f"permissions.{profile}.filesystem={filesystem}",
-                       "-c", f"permissions.{profile}.network.enabled=true", "-c", 'approval_policy="never"'], {
+                       "-c", f"permissions.{profile}.network.enabled={str(network).lower()}",
+                       "-c", 'approval_policy="never"'], {
                            "profile": profile, "readable_roots": roots}
 
 
-def codex_consult_policy_ok(payload, consult):
+def codex_consult_policy_ok(payload, consult, network):
     # 0.166 serializes even a full-host read-only policy as legacy "read-only".
     # Check the actual managed profile and its exact read grants instead.
     active = payload.get("active_permission_profile")
@@ -3110,7 +3132,7 @@ def codex_consult_policy_ok(payload, consult):
     if (payload.get("approval_policy") != "never" or not isinstance(active, dict)
             or active.get("id") != consult["profile"] or active.get("extends") is not None
             or not isinstance(profile, dict) or profile.get("type") != "managed"
-            or profile.get("network") != "enabled"):
+            or profile.get("network") != ("enabled" if network else "restricted")):
         return False
     filesystem = profile.get("file_system")
     if (not isinstance(filesystem, dict) or filesystem.get("type") != "restricted"
@@ -3169,7 +3191,7 @@ def verify_rollout(path, model, effort, sandbox, network, writable_roots=(), *, 
             # both forms are present they must agree on every turn.
             sandbox_ok &= (policy.get("type") == sandbox and policy.get("network_access", False) is network)
             if consult is not None:
-                sandbox_ok &= codex_consult_policy_ok(payload, consult)
+                sandbox_ok &= codex_consult_policy_ok(payload, consult, network)
             elif "permission_profile" in payload:
                 profile = payload["permission_profile"]
                 sandbox_ok &= (isinstance(profile, dict) and profile.get("type") == "managed"
@@ -5394,15 +5416,19 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     if harness == "codex":
         strict_schema(schema)
     codex_read_only = harness == "codex" and sandbox == "read-only"
+    # Both Codex asks and audits use the same grant for the command profile,
+    # prompt and receipt. Only the rollout attests the effective policy.
+    network = codex_read_only or harness == "agy" or (lane in CODEX_WORKER_LANES and args.net)
     claude_ask = lane == "ask" and harness == "claude"
     if lane == "audit":
         audit_root = root.path / args.run_id
         evidence = [audit_root / "packet.md"]
         if args.prior_audit is not None:
             evidence.append(audit_root / "repair.diff")
-        codex_cmd, consult_args, consult_permissions = codex_consult_args(audit_root / "tree", evidence, audit=True)
+        codex_cmd, consult_args, consult_permissions = codex_consult_args(
+            audit_root / "tree", evidence, audit=True, network=network)
     elif codex_read_only:
-        codex_cmd, consult_args, consult_permissions = codex_consult_args(repo, args.resolved_add_dirs)
+        codex_cmd, consult_args, consult_permissions = codex_consult_args(repo, args.resolved_add_dirs, network=network)
     elif claude_ask:
         claude_cmd, claude_exe, mise_exe = _resolve_mise_tool("claude")
     run_id = args.run_id
@@ -5418,9 +5444,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     atomic_bytes(run / "events.jsonl", b"")
     atomic_bytes(run / "stderr.log", b"")
     atomic_json(run / "schema.json", schema)
-    # These are launch grants, not connectivity probes. Only Codex reports
-    # the effective command network policy in every turn of its rollout.
-    network = codex_read_only or harness == "agy" or (lane in CODEX_WORKER_LANES and args.net)
     if harness == "codex":
         web = ["web_search=live"]
         network_note = ("live web search and sandbox network granted" if network else

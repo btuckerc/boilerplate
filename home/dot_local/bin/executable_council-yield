@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Council accounting from agent-run receipts.
 
-add RUN LINES SEAT=ALONE/SHARED/DECLINED ... [NAME ...] [--dry-run]
+add RUN LINES [SEAT=ALONE/SHARED/DECLINED ...] [NAME ...] [--dry-run]
     RUN is <YYYY-MM-DD>-<slug>. Counted seats are sol, fable, astra, opus, local or neon,
     optionally followed by a positive integer (e.g. neon2); named ask runs
     <run>-<seat>-rN (and historical -bounce) supply rounds, verdicts and optional scores.
-    Bare NAMEs identify uncounted ask runs (design, tiebreak, probe). Append one yield.tsv row per seat.
+    Discover ask attempts in AGENT_RUN_HOME and refresh RUN/receipts.jsonl.
+    Bare NAMEs still select uncounted asks. Append yield.tsv rows only for explicit counts.
 summary [--last N]
     Per base seat on its current model (aggregating numbered duplicate seats such as
     neon2 under neon): counted councils, verified findings alone in the last N
     councils, cost per verified finding, declined share and seat rows with
-    unknown cost.
+    unknown cost. Also show active time and wall span for the last N recorded runs.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -37,13 +39,15 @@ HARNESS = {"sol": "codex", "astra": "codex", "fable": "claude", "opus": "claude"
 COUNTS = re.compile(r"^(?P<seat>[^=]+)=(?P<alone>\d+)/(?P<shared>\d+)/(?P<declined>\d+)$")
 RUN = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})-(?P<slug>[A-Za-z0-9][A-Za-z0-9_-]*)$")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+ASK = re.compile(r"^\d{8}T\d{6}-ask-(?P<name>[A-Za-z0-9][A-Za-z0-9_-]*)$")
+ROUND = re.compile(r"r\d+(?:-bounce)?")
 
 
 class ReceiptError(Exception):
     pass
 
 
-def _settle(path, meta):
+def _settle(path, meta, *, persist):
     # Use the dispatcher's single lifecycle implementation in installed and
     # chezmoi-source layouts alike; do not duplicate orphan/patch handling.
     script = Path(__file__).with_name("agent-run")
@@ -53,7 +57,7 @@ def _settle(path, meta):
     spec = importlib.util.spec_from_loader(loader.name, loader)
     runner = importlib.util.module_from_spec(spec)
     loader.exec_module(runner)
-    return runner.settle_abandoned(path, meta)
+    return runner.settle_abandoned(path, meta, persist=persist)
 
 
 def _time(stamp: str) -> dt.datetime:
@@ -67,7 +71,7 @@ def _number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _sum_cost(values) -> float | None:
+def _sum_known(values) -> float | None:
     values = list(values)
     return None if any(value is None for value in values) else sum(values)
 
@@ -89,21 +93,23 @@ def _claude_cost(path: Path) -> float | None:
     return None
 
 
-def _receipt(path: Path) -> dict:
+def _receipt(path: Path, *, persist: bool) -> dict:
     try:
         meta = json.loads((path / "meta.json").read_text())
         if meta.get("state") == "running":
-            meta = _settle(path, meta)
-        if meta.get("state") == "running":
-            raise ReceiptError(f"{path.name}: run is still running")
-        started, ended = _time(meta["started_at"]), _time(meta["ended_at"])
-        seconds = (ended - started).total_seconds()
-        if seconds < 0:
+            meta = _settle(path, meta, persist=persist)
+        started = _time(meta["started_at"])
+        ended = None if meta["state"] == "running" else _time(meta["ended_at"])
+        seconds = (ended - started).total_seconds() if ended else None
+        if seconds is not None and seconds < 0:
             raise ValueError("ended_at precedes started_at")
+        queued = meta.get("queued_seconds")
+        if queued is not None and (not _number(queued) or queued < 0):
+            raise ValueError("queued_seconds must be nonnegative")
         model, effort = meta["model"], meta["effort"]
         if not isinstance(model, str) or not model or not isinstance(effort, str) or not effort:
             raise ValueError("missing model or effort")
-        # Only a verified, completed seat run (ok or blockers) counts toward rounds and time.
+        # Failed attempts contribute usage, never findings, scores or verified rounds.
         result_path = path / "result.json"
         verified = meta.get("state") in {"ok", "blockers"} and result_path.exists()
         result = json.loads(result_path.read_text()) if verified else {}
@@ -117,9 +123,12 @@ def _receipt(path: Path) -> dict:
             raise ValueError("verdict must be a string")
         review = verified and (score is not None or verdict in {"APPROVE", "CHANGES"})
         cost = _claude_cost(path / "events.jsonl") if meta["child"]["harness"] == "claude" else None
-        return {"model": f"{model}:{effort}", "score": score, "verdict": verdict, "review": review,
-                "seconds": seconds, "cost": cost, "ended": ended, "run": path.name,
-                "harness": meta["child"]["harness"]}
+        return {"run": path.name, "model": f"{model}:{effort}", "harness": meta["child"]["harness"],
+                "pool": meta.get("pool"), "state": meta["state"], "ask_state_isolated": meta.get("ask_state_isolated"),
+                "started_at": meta["started_at"], "ended_at": meta["ended_at"] if ended else None,
+                "active_s": seconds, "queued_seconds": queued,
+                "tokens": meta.get("tokens"), "cost_usd": cost,
+                "score": score, "verdict": verdict, "review": review}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ReceiptError(f"{path.name}: invalid agent-run receipt: {exc}") from exc
 
@@ -129,56 +138,117 @@ def _base_seat(seat: str) -> str | None:
     return match["base"] if match else None
 
 
-def read_seat(home: Path, slug: str, seat: str) -> dict:
+def _phase(suffix: str) -> tuple[str | None, str, int | None]:
+    seat, _, task = suffix.partition("-")
+    if seat == "tiebreak":
+        return None, "tiebreak", None  # K identifies the dispute, not a round.
+    if not _base_seat(seat):
+        return None, "other", None
+    if task.startswith("design"):
+        return seat, "design", 0
+    match = re.search(r"(?:^|-)r(\d+)", task)
+    number = int(match[1]) if match else None
+    if task.startswith("probe"):
+        return seat, "probe", number
+    if task.startswith("compare"):
+        return seat, "comparison", number
+    if number is not None:
+        return seat, "follow-up" if number > 1 else "review", number
+    return seat, "other", None
+
+
+def discover(home: Path, run: str, bare=(), *, persist=True) -> list[dict]:
+    """One snapshot for both all-attempt telemetry and the narrower verified TSV."""
+    attempts = []
+    # A design run and its separate <run>-review council can share a prefix.
+    siblings = tuple(p.name + "-" for p in COUNCIL_DIR.glob(f"{run}-*") if p.is_dir())
+    for path in sorted(home.iterdir()) if home.is_dir() else []:
+        match = ASK.fullmatch(path.name)
+        if not match:
+            continue
+        name = match["name"]
+        belongs = name.startswith(run + "-") and not name.startswith(siblings)
+        if not belongs and name not in bare:
+            continue
+        # A bare legacy name from outside this prefix must never supply credit.
+        suffix = name.removeprefix(run + "-") if belongs else ""
+        seat, phase, number = _phase(suffix)
+        if not path.is_dir():
+            continue
+        receipt = _receipt(path, persist=persist)
+        # Legacy retry suffixes are telemetry only. Credit only -rN and -rN-bounce.
+        counted_name = seat and ROUND.fullmatch(suffix.partition("-")[2])
+        receipt.update(name=name, seat=seat, phase=phase, round=number,
+                       review=bool(counted_name and receipt["review"]))
+        attempts.append(receipt)
+    return attempts
+
+
+def read_seat(home: Path, slug: str, seat: str, attempts=None) -> dict:
     base = _base_seat(seat)
     if base is None:
         raise ReceiptError(f"{seat}: {SEAT_ERROR}")
-    pattern = re.compile(r"^\d{8}T\d{6}-ask-" + re.escape(f"{slug}-{seat}") + r"-r(?P<round>\d+)(?P<bounce>-bounce)?$")
     grouped = defaultdict(list)
-    for path in sorted(home.iterdir()) if home.is_dir() else []:
-        match = pattern.search(path.name)
-        if match and path.is_dir():
-            receipt = _receipt(path)
-            problem = (f"must use the {HARNESS[base]} harness, not {receipt['harness']}"
-                       if base in HARNESS and receipt["harness"] != HARNESS[base] else
-                       f"served {receipt['model']}" if base != "local" and base not in _base_model(receipt["model"]).lower()
-                       else None)
-            if problem and receipt["review"]:
-                raise ReceiptError(f"{path.name}: a {seat} seat run {problem}")
-            # Rounds and time count only verified review runs: an unverified run's
-            # metadata names what was requested, not what served it.
-            if receipt["review"]:
-                grouped[int(match["round"])].append((receipt, bool(match["bounce"])))
+    if attempts is None:
+        attempts = discover(home, slug)
+    for receipt in attempts:
+        if receipt["seat"] != seat:
+            continue
+        if receipt["state"] == "running" and receipt["phase"] in {"review", "follow-up"}:
+            raise ReceiptError(f"{receipt['run']}: run is still running")
+        if not receipt["review"]:
+            continue
+        problem = (f"must use the {HARNESS[base]} harness, not {receipt['harness']}"
+                   if receipt["harness"] != HARNESS[base] else
+                   f"served {receipt['model']}" if base != "local" and base not in _base_model(receipt["model"]).lower()
+                   else None)
+        if problem:
+            raise ReceiptError(f"{receipt['run']}: a {seat} seat run {problem}")
+        grouped[receipt["round"]].append(receipt)
     if not grouped:
         raise ReceiptError(f"{seat}: no verified review round (no agent-run runs named {slug}-{seat}-r<N> "
                            f"with a verified review under {home}); report the seat as skipped, not counted")
-    models = {r["model"] for runs in grouped.values() for r, _ in runs}
+    models = {r["model"] for runs in grouped.values() for r in runs}
     if len(models) != 1:
         raise ReceiptError(f"{seat}: model/effort changed between runs: {', '.join(sorted(models))}")
     model = models.pop()
     rounds = {}
     for number, runs in sorted(grouped.items()):
         # A historical bounce corrects its original result without creating another round.
-        final, _ = max(runs, key=lambda item: (item[0]["score"] is not None, item[1], item[0]["ended"], item[0]["run"]))
-        round_data = {"score": final["score"], "seconds": sum(r["seconds"] for r, _ in runs),
-                      "cost": _sum_cost(r["cost"] for r, _ in runs)}
+        final = max(runs, key=lambda r: (r["score"] is not None, r["name"].endswith("-bounce"),
+                                         _time(r["ended_at"]), r["run"]))
+        round_data = {"score": final["score"], "seconds": sum(r["active_s"] for r in runs),
+                      "cost": _sum_known(r["cost_usd"] for r in runs)}
         if final["verdict"] is not None:
             round_data["verdict"] = final["verdict"]
         rounds[number] = round_data
     return {"seat": seat, "model": model, "rounds": rounds,
             "seconds": sum(r["seconds"] for r in rounds.values()),
-            "cost": _sum_cost(r["cost"] for r in rounds.values())}
+            "cost": _sum_known(r["cost"] for r in rounds.values())}
 
 
-def read_unscored(home: Path, name: str) -> dict:
-    if not NAME.fullmatch(name):
-        raise ReceiptError(f"{name}: invalid bare run name")
-    runs = [_receipt(path) for path in sorted(home.iterdir())
-            if path.is_dir() and path.name.endswith("-ask-" + name)] if home.is_dir() else []
-    if not runs:
-        raise ReceiptError(f"{name}: no agent-run runs ending -ask-{name} under {home}")
-    return {"model": ", ".join(sorted({r["model"] for r in runs})),
-            "seconds": sum(r["seconds"] for r in runs), "cost": _sum_cost(r["cost"] for r in runs)}
+def wall_span(attempts: list[dict]) -> float | None:
+    if not attempts or any(r["ended_at"] is None for r in attempts):
+        return None
+    start = min(_time(r["started_at"]) for r in attempts)
+    end = max(_time(r["ended_at"]) for r in attempts)
+    return (end - start).total_seconds()
+
+
+def save_attempts(run: str, attempts: list[dict]):
+    directory = COUNCIL_DIR / run
+    directory.mkdir(parents=True, exist_ok=True)
+    # Replace the snapshot atomically. Adding another seat or refreshing after
+    # a late probe must not append the same attempts a second time.
+    span = wall_span(attempts)
+    out = tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False)
+    try:
+        with out:
+            for receipt in attempts:
+                print(json.dumps(dict(receipt, wall_s=span), separators=(",", ":"), allow_nan=False), file=out)
+        os.replace(out.name, directory / "receipts.jsonl")
+    finally:
+        Path(out.name).unlink(missing_ok=True)
 
 
 def _duration(seconds: float | None) -> str:
@@ -197,9 +267,19 @@ def _cell(round_: dict) -> str:
     return f"{label} · {_duration(round_['seconds'])} · {_money(round_['cost'])}"
 
 
-def report(named: dict[str, dict], counted: set[str]) -> str:
+def usage_table(councils: dict[str, list[dict]]) -> str:
+    out = ["| council | attempts | active seat-time | wall span | queued |",
+           "|---|---|---|---|---|"]
+    for run, attempts in councils.items():
+        active = _sum_known(r["active_s"] for r in attempts)
+        queued = _sum_known(r["queued_seconds"] for r in attempts)
+        out.append(f"| {run} | {len(attempts)} | {_duration(active)} | "
+                   f"{_duration(wall_span(attempts))} | {_duration(queued)} |")
+    return "\n".join(out)
+
+
+def report(run: str, seats: dict[str, dict], attempts: list[dict], existing: set[str]) -> str:
     out = []
-    seats = {name: data for name, data in named.items() if name in counted}
     if seats:
         numbers = sorted({number for seat in seats.values() for number in seat["rounds"]})
         head = ["seat", "model"] + [f"round {number}" for number in numbers] + ["total"]
@@ -209,11 +289,24 @@ def report(named: dict[str, dict], counted: set[str]) -> str:
             out.append(f"| {seat} | {data['model']} | " + " | ".join(cells) +
                        f" | {_duration(data['seconds'])} · {_money(data['cost'])} |")
         out.append("")
-    for name, data in named.items():
-        if name not in counted:
-            out.append(f"Unscored run {name} ({data['model']}): {_duration(data['seconds'])} · {_money(data['cost'])}")
-    total = _sum_cost(data["cost"] for data in named.values())
-    return "\n".join(out + [f"Total seat cost: {_money(total)}"])
+    extras = defaultdict(list)
+    for r in attempts:
+        if r["ask_state_isolated"] is False:
+            out.append(f"{r['run']}: ask_state_isolated=false (blinding compromised)")
+        if r["state"] not in {"ok", "blockers"}:
+            out.append(f"{r['run']}: {r['state']} · {_duration(r['active_s'])} · {_money(r['cost_usd'])}")
+        elif not r["review"] or r["seat"] not in seats:
+            extras[r["name"]].append(r)
+    for name, runs in extras.items():
+        label = "Unscored run"
+        if runs[0]["review"]:
+            label = "Existing seat row for" if runs[0]["seat"] in existing else "Uncounted review"
+        models = ", ".join(sorted({r["model"] for r in runs}))
+        seconds = _sum_known(r["active_s"] for r in runs)
+        cost = _sum_known(r["cost_usd"] for r in runs)
+        out.append(f"{label} {name} ({models}): {_duration(seconds)} · {_money(cost)}")
+    total = _sum_known(r["cost_usd"] for r in attempts)
+    return "\n".join(out + ["", usage_table({run: attempts}), "", f"Total seat cost: {_money(total)}"])
 
 
 def _rows() -> list[dict]:
@@ -234,33 +327,46 @@ def add(args: argparse.Namespace) -> int:
         return 2
     date, slug = run["date"], run["slug"]
     home = Path(os.environ.get("AGENT_RUN_HOME", "~/.local/state/agent-runs")).expanduser()
-    counted, named = {}, {}
+    counted, bare = {}, set()
     try:
         for spec in args.seats:
             match = COUNTS.fullmatch(spec)
             name = match["seat"] if match else spec
             if "=" in spec and not match:
                 raise ReceiptError(f"{spec}: expected SEAT=ALONE/SHARED/DECLINED")
-            if name in named:
+            if name in counted or name in bare:
                 raise ReceiptError(f"{name}: duplicate entry")
             if match:
                 if _base_seat(name) is None:
                     raise ReceiptError(f"{name}: {SEAT_ERROR}")
                 counted[name] = match
-                named[name] = read_seat(home, args.run, name)
+            elif NAME.fullmatch(name):
+                bare.add(name)
             else:
-                named[name] = read_unscored(home, name)
-        existing = {(r["date"], r["slug"], r["seat"].lower()) for r in _rows()}
+                raise ReceiptError(f"{name}: invalid bare run name")
+        attempts = discover(home, args.run, bare, persist=not args.dry_run)
+        for name in bare:
+            runs = [r for r in attempts if r["name"] == name]
+            if not runs:
+                raise ReceiptError(f"{name}: no agent-run runs ending -ask-{name} under {home}")
+            if any(r["state"] == "running" for r in runs):
+                raise ReceiptError(f"{name}: run is still running")
+        seats = {name: read_seat(home, args.run, name, attempts) for name in counted}
+        if not attempts:
+            raise ReceiptError(f"{args.run}: no ask receipts under {home}")
+        existing = {r["seat"].lower() for r in _rows() if (r["date"], r["slug"]) == (date, slug)}
         new = []
         for seat, counts in counted.items():
-            data = named[seat]
-            if (date, slug, seat) in existing:
+            data = seats[seat]
+            if seat in existing:
                 raise ReceiptError(f"{date} {slug} {seat} already has a row")
             new.append({"date": date, "slug": slug, "seat": seat, "model": data["model"],
                         "lines": str(args.lines), "rounds": str(len(data["rounds"])),
                         "alone": counts["alone"], "shared": counts["shared"], "declined": counts["declined"],
                         "cost_usd": "" if data["cost"] is None else f"{data['cost']:.2f}",
                         "active_s": "" if data["seconds"] is None else str(round(data["seconds"]))})
+        if not args.dry_run:
+            save_attempts(args.run, attempts)
         if new and not args.dry_run:
             YIELD.parent.mkdir(parents=True, exist_ok=True)
             fresh = not YIELD.exists() or YIELD.stat().st_size == 0
@@ -272,7 +378,7 @@ def add(args: argparse.Namespace) -> int:
     except (ReceiptError, OSError, ValueError, KeyError) as exc:
         print(f"council-yield: {exc}", file=sys.stderr)
         return 1
-    print(report(named, set(counted)))
+    print(report(args.run, seats, attempts, existing))
     return 0
 
 
@@ -305,6 +411,11 @@ def summary(args: argparse.Namespace) -> int:
         share = f"{100 * declined / (verified + declined):.0f}" if verified + declined else "-"
         per = f"{cost / verified:.2f}" if verified and not unknown else "-"
         print(f"| {seat} | {model} | {len(councils)} | {recent} | {verified} | {share} | {cost:.2f} | {unknown} | {per} |")
+    snapshots = sorted(p for p in COUNCIL_DIR.glob("*/receipts.jsonl") if RUN.fullmatch(p.parent.name))
+    if snapshots:
+        recent_runs = {p.parent.name: [json.loads(line) for line in p.read_text().splitlines()]
+                       for p in snapshots[-args.last:]}
+        print("\n" + usage_table(recent_runs))
     return 0
 
 
@@ -328,7 +439,7 @@ def main(argv: list[str] | None = None) -> int:
     p_add = sub.add_parser("add", help="append seat rows and print the report table")
     p_add.add_argument("run", help="<YYYY-MM-DD>-<slug>")
     p_add.add_argument("lines", type=nonnegative, help="insertions plus deletions of the round-1 diff")
-    p_add.add_argument("seats", nargs="+", metavar="SEAT=ALONE/SHARED/DECLINED|NAME")
+    p_add.add_argument("seats", nargs="*", metavar="SEAT=ALONE/SHARED/DECLINED|NAME")
     p_add.add_argument("--dry-run", action="store_true", help="print without appending")
     p_add.set_defaults(func=add)
     p_sum = sub.add_parser("summary", help="per-seat yield on each seat's current model")

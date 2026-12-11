@@ -15,11 +15,11 @@ skill produces the decision and its evidence.
 | Lane | Entry point | Pool | Current |
 | --- | --- | --- | --- |
 | Director | `claude` / `agy` | Claude Max / Google AI | Opus 5.5 high / Gemini 4 Neon |
-| Implementation | `agent-run neon` (fallback `sol`) | Google AI / Codex | Gemini 4 Neon high / GPT-6.2 Sol high |
-| Consults | `agent-run ask --model <by question>` | per model | Neon fast, Astra design/lifecycle, Sol repro, Opus skeptic, Fable visual (director rules) |
-| Release audit | `agent-run audit` | Codex | GPT-6.2 Sol xhigh |
+| Implementation | `agent-run neon` or `agent-run astra` | Google AI / Codex | Gemini 4 Neon high / GPT-6.3 Astra high |
+| Consults | `agent-run ask --model <by question>` | per model | Astra 6.3 first, Neon for validation and input, Opus or Fable only by request |
+| Release audit | `agent-run audit` | Codex | GPT-6.3 Astra high |
 | Extraction | `agent-run ask --model luna` | Codex | Luna low |
-| Council seats | `agent-run ask --model astra/sol/neon/opus/fable/local` | per seat | Astra high, Sol xhigh, Neon high, Opus high, Fable high; Local sits by default as a non-voting probe on code the probe image can run (voting only when named or under `AGENT_LOCAL_ONLY`) |
+| Council seats | `agent-run ask --model astra/neon` | per seat | Astra 6.3 high and Neon high. Other seats only by name or Local under `AGENT_LOCAL_ONLY`. Never Sol. |
 | Local worker | `agent-run local`, `ask --model local`, `omp-local` | nous GPU, no quota | Qwen4-35B-A3B (vllm-rdna4; llama.cpp and DaisyRose-27B archived) |
 | Legacy OMP roles | `config.yml` roles | Codex | Sol high default, Luna `task`/`vision` |
 
@@ -81,19 +81,22 @@ escalation, because it spreads load.
    the seeded defect must come back as a blocker or should with its file:line,
    the clean packet must draw no blocker or should, and you verify every
    finding. Compare verified findings, false positives and usage with the
-   incumbent. Weigh
-   incumbents with `council-yield summary` (from
-   `~/.local/state/council/yield.tsv`): a seat with no verified blocker or
-   should alone in its last 5 councils on its current model is a drop
-   candidate; put it to the user with its cost. Neon rows recorded before
-   2026-12-01 read `gemini-4-neon:inherit` (the retired `research`-subagent
-   seat) and do not count toward the current model's runs.
+   incumbent. Use `council-yield summary` as a starting point. Check the
+   actual `yield.tsv` rows against each run's `receipts.jsonl` and `ledger.md`.
+   Match task type, scope, roster, phase, served version and effort. Separate
+   older aliases and harnesses (including pre-December `gemini-4-neon:inherit`).
+   Compare unique verified material findings, decisions changed, decline rate
+   and director verification work against active time and attributable quota.
+   Account for clean work, overlapping reports and failed attempts. Keep
+   unknown usage explicit. Propose removal to Tucker only on repeated evidence
+   of lower added value on comparable work. Sparse samples or a streak with
+   no solo findings are inconclusive.
 6. **Decide.** Write a one-line verdict per lane (adopt / trial / reject) with
    the deciding number. Then adopt: an `agent-run` lane is its model map
-   in `executable_agent-run`: `WORKER_MODELS` (sol and neon workers),
-   `AUDIT_MODELS` (release audit; the publish gate accepts any `gpt-N-sol|astra`,
-   so pass audit admission before changing it and audit that commit with the
-   incumbent), `CODEX_MODELS`/`AGY_MODELS`/`CLAUDE_MODELS` (asks and council
+   in `executable_agent-run`: `WORKER_MODELS` (Astra and Neon workers),
+   `AUDIT_MODELS` (pass audit admission and get Tucker's approval before
+   changing it, then audit that commit with the incumbent),
+   `CODEX_MODELS`/`AGY_MODELS`/`CLAUDE_MODELS` (asks and council
    seats), plus the
    lane text in `director-rules.md` (rendered to `~/.claude/CLAUDE.md` and
    `~/.gemini/GEMINI.md`) and the council seat table; confirm with

@@ -3,9 +3,9 @@
 Local (whatever nous serves through the local OMP profile) left the default
 seats on 2026-12-04 after its trial with DaisyRose-27B: 13 councils, 1 verified
 finding alone, 17 shared, 45% declined, about 15 active minutes each. As a
-voting seat it sits only when named or under `AGENT_LOCAL_ONLY`; since
-2026-12-05 it also sits by default as a non-voting probe (see "Probe seat"
-below). A new local model reruns the admission pair and may be proposed for
+voting seat it sits only when named or under `AGENT_LOCAL_ONLY`. The historical
+probe trial below now requires Tucker to request a Local probe explicitly.
+A new local model reruns the admission pair and may be proposed for
 re-admission through `model-eval`.
 
 Measured 2026-11-30 (`~/.local/state/council/measure-2026-11-30/numbers.md`):
@@ -51,7 +51,7 @@ Rootfs reruns (2026-12-05): pk-7f3 seeded blocker found and verified live, 23 ba
 
 Decision (promotion council `2026-12-05-local-seat-promotion`, round 0: Astra,
 Opus and Neon for a default non-voting seat, Sol for an opt-in trial): Local
-sits by default in `council` and `full council` as a non-voting probe only when
+originally sat by default in `council` and `full council` as a non-voting probe only when
 the change is code the probe image can run (Python stdlib/scripts or POSIX
 shell), with the probe emphasis and rules in SKILL.md and the procedure
 (`--timeout 900`, `--wait 0`, diff-first triage and sandboxed reproduction,

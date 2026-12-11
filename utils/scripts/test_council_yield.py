@@ -513,3 +513,157 @@ def test_historical_scored_bounce_and_scoreless_councils_coexist(receipts, capsy
     assert "APPROVE · 0m35s · $0.15" in new_out
     assert module.main(["summary"]) == 0
     assert "| fable | claude-fable-5-5 | 2 | 3 | 4 | 20 | 0.30 | 0 | 0.07 |" in capsys.readouterr().out
+
+
+def attempts(run):
+    path = module.COUNCIL_DIR / run / "receipts.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def update_meta(path, **fields):
+    meta = path / "meta.json"
+    meta.write_text(json.dumps({**json.loads(meta.read_text()), **fields}))
+
+
+def test_discover_numbered_seats_even_if_only_one_seat_gets_counts(receipts, capsys):
+    _, create = receipts
+    run = "2026-12-04-publish"
+    neon = dict(model="gemini-4-neon-high", effort="high", harness="agy", score=None)
+    create(run + "-neon1-r1", verdict="CHANGES", **neon)
+    create(run + "-neon2-r1", verdict="CHANGES", **neon)
+    create(run + "-fable-r1", harness="claude", cost=0.10)
+    create(run + "-neon1-r3", verdict="APPROVE", **neon)
+    create("extra-ask-" + run + "-neon1-r2", **neon)
+    create("2026-12-03-publish-neon2-r1", **neon)
+    create(run + "er-neon2-r1", **neon)
+    (module.COUNCIL_DIR / (run + "-review")).mkdir()
+    create(run + "-review-neon1-r1", **neon)
+
+    assert module.main(["add", run, "20", "fable=1/0/0"]) == 0
+    out = capsys.readouterr().out
+    assert "Uncounted review " + run + "-neon2-r1" in out
+    assert [row["seat"] for row in rows()] == ["fable"]
+    snapshot = attempts(run)
+    assert [(r["seat"], r["phase"], r["round"]) for r in snapshot] == [
+        ("neon1", "review", 1), ("neon2", "review", 1), ("fable", "review", 1), ("neon1", "follow-up", 3)]
+    assert module.main(["add", run, "20", "neon1=1/1/0", "neon2=0/1/0"]) == 0
+    assert "Existing seat row for " + run + "-fable-r1" in capsys.readouterr().out
+    assert [row["rounds"] for row in rows()] == ["1", "2", "1"]
+    assert attempts(run) == snapshot
+
+
+def test_design_only_parallel_usage_and_unknown_cost(receipts, capsys):
+    _, create = receipts
+    run = "2026-12-11-decision"
+    first = create(run + "-astra-design", model="gpt-6.3-astra", effort="high", score=None, seconds=150, cost=99)
+    second = create(run + "-neon-design", model="gemini-4-neon-high", effort="high", harness="agy",
+                    score=None, seconds=30)
+    update_meta(first, queued_seconds=15, tokens={"total_tokens": 100}, pool="codex")
+    update_meta(second, queued_seconds=0, pool="agy")
+    assert module.main(["add", run, "0", "--dry-run"]) == 0
+    assert not (module.COUNCIL_DIR / run).exists()
+    capsys.readouterr()
+    assert module.main(["add", run, "0"]) == 0
+    assert not module.YIELD.exists()
+    one, two = attempts(run)
+    assert one["run"] == first.name and one["phase"] == two["phase"] == "design"
+    assert one["round"] == two["round"] == 0
+    assert one["model"] == "gpt-6.3-astra:high" and one["pool"] == "codex"
+    assert one["tokens"] == {"total_tokens": 100} and two["tokens"] is None
+    assert one["queued_seconds"] == 15 and two["queued_seconds"] == 0
+    assert one["active_s"] == 150 and two["active_s"] == 30
+    assert one["wall_s"] == two["wall_s"] == 150
+    assert one["cost_usd"] is two["cost_usd"] is one["ask_state_isolated"] is None
+    expected = f"| {run} | 2 | 3m00s | 2m30s | 0m15s |"
+    assert expected in capsys.readouterr().out
+    assert module.main(["summary", "--last", "1"]) == 0
+    assert expected in capsys.readouterr().out
+
+
+def test_probe_comparison_and_unmasked_tiebreak_are_never_review_credit(receipts, capsys):
+    _, create = receipts
+    run = "2026-12-11-compare"
+    local = dict(harness="omp", model="lab/Qwen", effort="medium", score=None, verdict="CHANGES")
+    create(run + "-local-probe-r1", **local)
+    check = create(run + "-local-probe-r1-check-1", **local)
+    update_meta(check, tokens=234)
+    create(run + "-neon2-compare-r2", score=None, harness="agy", model="gemini-4-neon-high")
+    judge = create(run + "-tiebreak-3", harness="claude", score=None, cost=0.3)
+    update_meta(judge, ask_state_isolated=False)
+    create(run + "-tiebreak-4", harness="claude", score=None)
+    assert module.main(["add", run, "0", run + "-tiebreak-3"]) == 0
+    out = capsys.readouterr().out
+    assert "ask_state_isolated=false" in out and "Total seat cost: $?" in out
+    assert not module.YIELD.exists()
+    snapshot = attempts(run)
+    assert not any(r["review"] for r in snapshot)
+    assert [(r["phase"], r["round"]) for r in snapshot] == [
+        ("probe", 1), ("probe", 1), ("comparison", 2), ("tiebreak", None), ("tiebreak", None)]
+    assert snapshot[1]["tokens"] == 234
+    assert snapshot[3]["ask_state_isolated"] is False and snapshot[3]["cost_usd"] == 0.3
+    assert snapshot[4]["cost_usd"] is None
+
+
+def test_failed_attempts_and_retries_contribute_usage_but_never_verified_time(receipts, capsys):
+    _, create = receipts
+    run = "2026-12-11-retry"
+    for state in ("failed", "timeout", "unverified"):
+        path = create(run + "-astra-r1", state=state, model="gpt-6.2-astra", seconds=10)
+        (path / "result.json").write_text("partial")
+    create(run + "-astra-r1-retry", state="cancelled", seconds=10)
+    assert module.main(["add", run, "10"]) == 0
+    assert not module.YIELD.exists()
+    assert [r["state"] for r in attempts(run)] == ["failed", "timeout", "unverified", "cancelled"]
+    capsys.readouterr()
+    create(run + "-astra-r1", model="gpt-6.3-astra", effort="high", seconds=20, score=None, verdict="APPROVE")
+    assert module.main(["add", run, "10", "astra=0/0/0"]) == 0
+    snapshot = attempts(run)
+    assert len({r["run"] for r in snapshot}) == 5
+    assert [r["review"] for r in snapshot] == [False] * 4 + [True]
+    assert all(r["score"] is None and r["phase"] == "review" for r in snapshot)
+    assert f"| {run} | 5 | 1m00s | 4m20s | ? |" in capsys.readouterr().out
+    row, = rows()
+    assert (row["active_s"], row["rounds"], row["model"]) == ("20", "1", "gpt-6.3-astra:high")
+
+
+def test_running_probe_does_not_hold_review_and_refresh_does_not_duplicate(receipts):
+    _, create = receipts
+    run = "2026-12-11-async"
+    create(run + "-astra-r1", model="gpt-6.3-astra", effort="high")
+    probe = create(run + "-local-probe-r1", harness="omp", model="Qwen", state="running")
+    with (probe / "runner.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert module.main(["add", run, "1", "astra=1/0/0"]) == 0
+        _, active = attempts(run)
+        assert active["state"] == "running" and active["wall_s"] is active["active_s"] is None
+    update_meta(probe, state="timeout")
+    assert module.main(["add", run, "1"]) == 0
+    _, done = attempts(run)
+    assert done["state"] == "timeout" and done["wall_s"] == 90
+    assert len(rows()) == 1
+
+
+def test_explicit_bare_name_cannot_supply_missing_review_or_double_count(receipts, capsys):
+    _, create = receipts
+    run = "2026-12-11-legacy"
+    create("neon-r1", harness="agy", model="gemini-4-neon-high")
+    assert module.main(["add", run, "0", "neon-r1", "neon=1/0/0"]) == 1
+    assert "no verified review round" in capsys.readouterr().err
+    assert not module.YIELD.exists() and not (module.COUNCIL_DIR / run).exists()
+    create(run + "-fable-r1", harness="claude", cost=0.12)
+    assert module.main(["add", run, "0", run + "-fable-r1", "fable=0/0/0"]) == 0
+    assert "Total seat cost: $0.12" in capsys.readouterr().out
+    assert len(attempts(run)) == 1
+
+
+def test_invalid_refresh_keeps_previous_snapshot_and_yield(receipts, capsys):
+    _, create = receipts
+    run = "2026-12-11-atomic"
+    create(run + "-astra-design", model="gpt-6.3-astra", score=None)
+    assert module.main(["add", run, "0"]) == 0
+    snapshot = attempts(run)
+    path = create(run + "-astra-r1", model="gpt-6.3-astra")
+    update_meta(path, queued_seconds=-1)
+    assert module.main(["add", run, "20", "astra=0/0/0"]) == 1
+    assert "queued_seconds" in capsys.readouterr().err
+    assert attempts(run) == snapshot and not module.YIELD.exists()

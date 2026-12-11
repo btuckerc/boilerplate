@@ -2563,30 +2563,44 @@ def test_nonstrict_schema_rejected_before_run(environment):
     assert not list(Path(env["AGENT_RUN_HOME"]).glob("*/meta.json"))
 
 
+def council_schemas():
+    refs = ROOT / "home/dot_local/share/decent-angl/skills/council/references"
+    return [json.loads(block) for path in sorted(refs.glob("*.md"))
+            for block in re.findall(r"^```json\s*\n(.*?)^```", path.read_text(), re.MULTILINE | re.DOTALL)]
+
+
 def test_council_schemas_are_strict():
-    text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
-    schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', text)]
-    assert len(schemas) == 4  # round 0, default review, targeted scored review, tiebreak ruling
+    schemas = council_schemas()
     for schema in schemas:
         runner.strict_schema(schema)
-    design, review, scored, ruling = schemas
+        runner.validate_local_schema(schema)
+
+    # Match by contract, independently of reference filenames and section order.
     finding = {"id": "s-01", "status": "new", "severity": "should", "location": "a.py:1",
-               "claim": "fails on empty input", "evidence": "", "fix": "guard empty"}
-    # A seat that ran out of reasoning budget once answered with a blank placeholder;
-    # it must fail its receipt, not count as a review with no findings.
-    blank_review = {"verdict": "CHANGES", "top_risk": "", "findings": []}
-    with pytest.raises(ValueError):
-        runner.validate(blank_review, review)
-    runner.validate({"verdict": "APPROVE", "top_risk": "none found", "findings": [finding]}, review)
-    blank_scored = {"score": 0, "verdict": "CHANGES", "top_risk": "", "raise": "", "findings": []}
-    with pytest.raises(ValueError):
-        runner.validate(blank_scored, scored)
-    runner.validate(dict(blank_scored, score=9.1, verdict="APPROVE", top_risk="none found",
-                         findings=[dict(finding, evidence="python3 -c 'f()' -> ValueError")]), scored)
-    with pytest.raises(ValueError):
-        runner.validate({"approach": "", "objection": "", "cut": ""}, design)
-    runner.validate({"approach": "SKIP", "objection": "x", "cut": "none"}, design)
-    runner.validate({"ruling": "upheld", "reason": "verified"}, ruling)
+               "claim": "fails on empty input", "evidence": "f('') raises", "fix": "guard empty and test f('')"}
+    review = {"verdict": "CHANGES", "top_risk": "empty input", "findings": [finding]}
+    for example in (
+        {"approach": "A", "objection": "cost", "cut": "none", "experiment": "compare latency"},
+        {"choice": "tie", "evidence": "identical renders", "risk": "motion untested"},
+        review,
+        {**review, "score": 7.1, "raise": "handle empty input"},
+        {"ruling": "upheld", "reason": "verified"},
+    ):
+        schema, = [s for s in schemas if set(s["properties"]) == set(example)]
+        runner.validate(example, schema)
+        # A seat once exhausted its reasoning budget and returned a blank placeholder.
+        for key, value in example.items():
+            if isinstance(value, str):
+                with pytest.raises(ValueError):
+                    runner.validate(dict(example, **{key: ""}), schema)
+        if "findings" in example:
+            clean = dict(example, verdict="APPROVE", top_risk="none", findings=[])
+            if "score" in clean:
+                clean.update({"score": 10, "raise": "none"})
+            runner.validate(clean, schema)
+            for key in finding:
+                with pytest.raises(ValueError):
+                    runner.validate(dict(example, findings=[dict(finding, **{key: ""})]), schema)
 
 
 def test_claude_ask_add_dir_and_packet_access(environment):
@@ -11783,17 +11797,8 @@ def test_validate_visit_budget_deadline_cancel_and_council_schemas(
     assert "may not use" in err and ("'$defs'" in err or "'$ref'" in err), err
     assert not runs_dir.exists() or not any(runs_dir.glob("*/meta.json"))
 
-    # Council schemas and RESULT_SCHEMA pass the Local subset check and validate normally.
-    text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
-    schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', text)]
-    assert len(schemas) == 4
-    for s in (*schemas, runner.RESULT_SCHEMA):
-        runner.validate_local_schema(s)
-    runner.validate({"approach": "A", "objection": "none", "cut": "none"}, schemas[0])
-    runner.validate({"verdict": "APPROVE", "top_risk": "none", "findings": []}, schemas[1])
-    runner.validate({"score": 9.2, "verdict": "APPROVE", "top_risk": "none", "raise": "",
-                     "findings": []}, schemas[2])
-    runner.validate({"ruling": "upheld", "reason": "verified"}, schemas[3])
+    for schema in (*council_schemas(), runner.RESULT_SCHEMA):
+        runner.validate_local_schema(schema)
 
 
 @pytest.mark.parametrize("event_record,expect_ok", [
@@ -12788,12 +12793,8 @@ def test_local_schema_subset_accepts_council_and_refuses_disallowed_keywords_and
     # accepts all council schemas and RESULT_SCHEMA, and leaves cloud lanes unchanged.
     assert not hasattr(runner, "schema_uses_pattern")
 
-    # All council schemas in procedure.md and RESULT_SCHEMA pass validate_local_schema.
-    proc_text = (ROOT / "home/dot_local/share/decent-angl/skills/council/references/procedure.md").read_text()
-    council_schemas = [json.loads(s) for s in re.findall(r'(?<![^\s`])(\{"type":"object".*?\})(?=`|\n)', proc_text)]
-    assert len(council_schemas) == 4
-    for s in (*council_schemas, runner.RESULT_SCHEMA):
-        runner.validate_local_schema(s)
+    for schema in (*council_schemas(), runner.RESULT_SCHEMA):
+        runner.validate_local_schema(schema)
 
     # Full allowed subset passes validate_local_schema and validate.
     full_subset = {

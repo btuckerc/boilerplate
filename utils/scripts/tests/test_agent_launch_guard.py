@@ -297,3 +297,8 @@ def test_agy_wrapper_runs_in_agent_sessions_on_the_personal_login(tmp_path):
     p = subprocess.run(["sh", str(wrapper), "models"], env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
                        capture_output=True, text=True)
     assert p.returncode == 127 and "mise install http:antigravity" in p.stderr
+
+
+def test_continued_executable_still_requires_background():
+    code, reason = run("agent-\\\nrun ask --model neon --brief task.md", background=False)
+    assert code == 2 and "background" in reason

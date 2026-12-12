@@ -647,6 +647,9 @@ if mode == "has-check":
     assert options == ["--timeout", os.environ.get("FAKE_CHECK_TIMEOUT", "900")]
     assert not (target / ".git").exists()  # a staged export, like run
     assert os.environ["MISE_TRUSTED_CONFIG_PATHS"] == str(target)
+    if detail := os.environ.get("FAKE_CHECK_DIAGNOSTIC"):
+        print("task chatter " * 2000, file=sys.stderr)
+        print("repo-check: " + detail, file=sys.stderr)
     sys.exit(int(os.environ.get("FAKE_HAS_CHECK_EXIT", 0 if definition and (target / definition).is_file() else 1)))
 assert mode == "run" and options == ["--timeout", os.environ.get("FAKE_CHECK_TIMEOUT", "900")]
 assert os.environ["MISE_TRUSTED_CONFIG_PATHS"] == str(target)
@@ -799,9 +802,12 @@ def test_accept_discovery_error_keeps_target_unchanged(repo, environment, accept
     run, meta = accept_worker
     env, _ = environment
     env["FAKE_HAS_CHECK_EXIT"] = "2"
+    env["FAKE_CHECK_DIAGNOSTIC"] = "mise tasks ls timed out\x1b" + "!" * 450
     result = invoke(environment, "accept", meta["run"])
     assert result.returncode == 1
     assert "has-check could not discover" in result.stderr
+    assert "mise tasks ls timed out" in result.stderr
+    assert "task chatter" not in result.stderr and "\x1b" not in result.stderr and "!" * 241 not in result.stderr
     decision = json.loads((run / "meta.json").read_text())["accept"]
     assert decision["applied"] is False and decision["outcome"] == "rejected" and decision["had_check"] is None
     assert not git(repo, "status", "--porcelain") and Path(meta["worktree"]).is_dir()
@@ -2519,6 +2525,95 @@ def test_quota_scans_at_most_twenty_newest_files(tmp_path):
             "primary": {"window_minutes": 10080, "used_percent": 20}}}}) + "\n" if i == 0 else "{}\n")
         os.utime(path, (1000 + i, 1000 + i))
     assert quota.codex_snapshot(tmp_path, 1100)["seven_day"] is None
+
+
+def test_quota_index_rescans_only_changed_files_and_rechecks_resets(tmp_path, monkeypatch):
+    sessions = tmp_path / "sessions/2026/11/07"
+    sessions.mkdir(parents=True)
+    index = tmp_path / "quota/readings.json"
+    now = 2_000_000_000
+    def row(captured, used):
+        return json.dumps({"timestamp": captured, "type": "event_msg", "payload": {
+            "type": "token_count", "rate_limits": {"primary": {
+                "window_minutes": 10080, "used_percent": used, "resets_at": now + 10}}}}) + "\n"
+    first = sessions / "rollout-one.jsonl"
+    second = sessions / "rollout-two.jsonl"
+    first.write_text(row(now - 1, 75) + row(now - 100, 95))
+    second.write_bytes(b'{"text":"private message"}\n\xff\n' +
+                       row(now, 80).replace("token_count", r"token_\u0063ount").encode())
+    scan = quota.rollout_reading
+    scans = []
+    def count(src, mtime):
+        scans.append(Path(src.name))
+        return scan(src, mtime)
+    monkeypatch.setattr(quota, "rollout_reading", count)
+    assert quota.codex_snapshot(tmp_path, now, index)["seven_day"] == 80
+    assert index.stat().st_mode & 0o777 == 0o600
+    assert all(x not in index.read_text() for x in ("private", "rollout", "sessions", "event_msg"))
+    before = index.stat().st_ino
+    assert quota.codex_snapshot(tmp_path, now+10, index)["stale"]
+    assert len(scans) == 2 and index.stat().st_ino == before
+    mtime = second.stat().st_mtime_ns
+    replacement = sessions / "tmp"
+    replacement.write_bytes(second.read_bytes().replace(b": 80,", b": 93,"))
+    os.utime(replacement, ns=(mtime, mtime))
+    os.replace(replacement, second)
+    assert quota.codex_snapshot(tmp_path, now, index)["seven_day"] == 93
+    assert len(scans) == 3 and scans[-1] == second
+    second.unlink()
+    assert quota.codex_snapshot(tmp_path, now, index)["seven_day"] == 75
+    assert len(scans) == 3 and len(json.loads(index.read_bytes())) == 1
+    with first.open("a") as f:
+        f.write(row(now + 2, 90.04))
+    assert quota.codex_snapshot(tmp_path, now + 2, index)["seven_day"] == 90.1
+    assert len(scans) == 4 and scans[-1] == first
+    index.write_text("{")
+    assert quota.codex_snapshot(tmp_path, now+2, index)["seven_day"] == 90.1
+    assert len(scans) == 5
+    # A read-only or unavailable index must not make quota unknown.
+    index.unlink()
+    index.mkdir()
+    assert quota.codex_snapshot(tmp_path, now+2, index)["seven_day"] == 90.1
+    assert len(scans) == 6 and list(index.parent.iterdir()) == [index]
+
+
+def test_quota_does_not_cache_a_changing_rollout(tmp_path, monkeypatch):
+    sessions = tmp_path / "sessions/2026/11/07"
+    sessions.mkdir(parents=True)
+    index = tmp_path / "index.json"
+    p = sessions / "rollout-one.jsonl"
+    p.write_text("{}\n")
+    def grow(src, mtime):
+        p.write_text("{}\n{}\n")
+        return []
+    monkeypatch.setattr(quota, "rollout_reading", grow)
+    assert quota.codex_snapshot(tmp_path, 0, index)["seven_day"] is None
+    assert not index.exists()
+
+
+def test_statusline_coalesces_repeats_but_refreshes_changed_stale_and_corrupt(tmp_path):
+    status = load("statusline", STATUS)
+    path = tmp_path / "claude.json"
+    limits = {"seven_day": {"used_percentage": 4}}
+    status.save_limits(tmp_path, "one", limits)
+    stamp = path.stat().st_ino
+    for _ in range(25):
+        status.save_limits(tmp_path, "one", limits)
+        assert path.stat().st_ino == stamp
+    assert path.stat().st_mode & 0o777 == 0o600
+    status.save_limits(tmp_path, "two", limits)
+    assert json.loads(path.read_bytes())["session_id"] == "two"
+    limits["seven_day"]["used_percentage"] = 91
+    status.save_limits(tmp_path, "two", limits)
+    fresh = json.loads(path.read_bytes())
+    assert fresh["rate_limits"] == limits
+    for broken in ("{", json.dumps(dict(fresh, captured_at="2020-01-01T00:00:00+00:00")),
+                   json.dumps(dict(fresh, captured_at="2100-01-01T00:00:00+00:00"))):
+        path.write_text(broken)
+        status.save_limits(tmp_path, "two", limits)
+        assert path.read_text() != broken
+        assert quota.claude_snapshot(tmp_path, time.time())["seven_day"] == 91
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_statusline_snapshot_omission_and_bad_input(environment):

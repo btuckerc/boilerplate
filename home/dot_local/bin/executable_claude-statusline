@@ -32,6 +32,37 @@ def fleet():
     return "fleet: " + ", ".join(found) if found else None
 
 
+def recent_snapshot(path, now, session, limits):
+    """Coalesce identical events for up to a minute, including across processes."""
+    try:
+        if not path.is_file() or path.stat().st_size > 65536:
+            return False
+        previous = json.loads(path.read_bytes())
+        age = (now - dt.datetime.fromisoformat(previous["captured_at"])).total_seconds()
+        return (0 <= age < 60 and session == previous["session_id"]
+                and limits == previous["rate_limits"])
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return False
+
+
+def save_limits(root, session, limits):
+    path = root / "claude.json"
+    now = dt.datetime.now(dt.timezone.utc)
+    if recent_snapshot(path, now, session, limits):
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    snapshot = {"captured_at": now.isoformat(), "session_id": session, "rate_limits": limits}
+    fd, tmp = tempfile.mkstemp(prefix=".claude-", dir=root)
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(snapshot, out, allow_nan=False)
+            out.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -45,24 +76,10 @@ def main():
         limits = data.get("rate_limits")
         if isinstance(limits, dict):
             root = Path(os.environ.get("AGENT_QUOTA_HOME", "~/.local/state/agent-quota")).expanduser()
-            tmp = None
             try:
-                root.mkdir(parents=True, exist_ok=True)
-                snapshot = {"captured_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                            "session_id": data.get("session_id"), "rate_limits": limits}
-                fd, tmp = tempfile.mkstemp(prefix=".claude-", dir=root)
-                with os.fdopen(fd, "w") as out:
-                    json.dump(snapshot, out, allow_nan=False)
-                    out.write("\n")
-                os.replace(tmp, root / "claude.json")
+                save_limits(root, data.get("session_id"), limits)
             except (OSError, ValueError, TypeError):
                 pass
-            finally:
-                if tmp:
-                    try:
-                        os.unlink(tmp)
-                    except OSError:
-                        pass
             value = (limits.get("seven_day") or {}).get("used_percentage")
             if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 100:
                 parts.append(f"7d {value:g}% used")

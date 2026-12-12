@@ -46,9 +46,9 @@ REDIR = re.compile(r"(?:(?:(?<=^)|(?<=\s))[0-9]+|(?<![<>]))[<>]+(?!\()[&|]?[ \t]
 LAUNCH_OPT = (r"(?:[ \t]+-[\w-]+"
               r"|(?:[ \t]+(?=[0-9]*[<>])|(?=[<>]))(?:[0-9]*[<>]+(?!\()[&|]?[ \t]*)" + REDIR_WORD
               + r"|[ \t]*&>>?[ \t]*" + REDIR_WORD + r")")
-LAUNCH = re.compile(START + r"(?P<exe>" + P_EXE + r"agent-run)(" + LAUNCH_OPT + r"*)[ \t]+(?:sol|neon|astra|ask|audit|local)\b"
+LAUNCH = (START + r"(?P<exe>" + P_EXE + r"agent-run)(" + LAUNCH_OPT + r"*)[ \t]+(?:sol|neon|astra|ask|audit|local)\b"
                     r"((?:[<>]&|>\||&>>?|[^;&|\n)`$<>]|>(?![&|])|<(?!&)|\$(?!\())*)")
-LOOP_WORD = re.compile(START + r"(for|while|until|select|done)\b")
+LOOP_WORD = (START + r"(for|while|until|select|done)\b")
 HELP = re.compile(r"(?:^|\s)(?:-h|--help)(?=\s|$)")
 DISOWN = re.compile(r"(?:^|[;&|(){}\n!]|\b(?:do|then|else|elif)\s)\s*disown\b")
 # `&` that does not background: &&, >&, &>, |&, <& (fd duplication and redirection).
@@ -215,7 +215,12 @@ def problem(tool_input, *, require_background=True):
     command = tool_input.get("command")
     if not isinstance(command, str):
         return None
-    text = strip_heredocs(command.replace("\\\n", ""))
+    command = command.replace("\\\n", "")
+    # Skip the shell scan and compilation of the two large patterns on
+    # ordinary tool calls. A continued executable can span physical lines.
+    if "agent-run" not in command:
+        return None
+    text = strip_heredocs(command)
     text = unquote_substitutions(text)
     text = QUOTED_OR_COMMENT.sub(unquote, text)
     def asks_for_help(src, m):  # -h/--help anywhere in that launch's own arguments, past any $(...), in O(cmd)
@@ -247,7 +252,7 @@ def problem(tool_input, *, require_background=True):
         slices.append((a, text[a:b]))
     launches, seen_exe = [], set()
     for base, src in slices:
-        for m in LAUNCH.finditer(src):
+        for m in re.finditer(LAUNCH, src):
             exe_pos = base + m.start("exe")
             if exe_pos not in seen_exe and not asks_for_help(src, m):
                 seen_exe.add(exe_pos)
@@ -255,7 +260,7 @@ def problem(tool_input, *, require_background=True):
     if not launches:
         return None
     depth, looped = 0, False
-    events = sorted([(m.start(1), m.group(1)) for m in LOOP_WORD.finditer(text)] + [(exe_pos, "launch") for _, exe_pos in launches])
+    events = sorted([(m.start(1), m.group(1)) for m in re.finditer(LOOP_WORD, text)] + [(exe_pos, "launch") for _, exe_pos in launches])
     for _, word in events:
         if word in {"for", "while", "until", "select"}:
             depth += 1

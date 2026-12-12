@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 
 AGY_BUCKETS = {"gemini-weekly": "seven_day", "gemini-5h": "five_hour"}  # councils seat only Neon (Gemini)
@@ -64,7 +65,75 @@ def claude_snapshot(home, now):
     return out
 
 
-def codex_snapshot(home, now):
+def rollout_reading(src, mtime):
+    best = None
+    for line in src:
+        # Exclude ordinary messages before decoding. JSON can escape letters
+        # of token_count, so still parse records containing Unicode escapes.
+        if b'"token_count"' not in line and b"\\u" not in line:
+            continue
+        try:
+            record = json.loads(line)
+            payload = record.get("payload", {})
+            if record.get("type") != "event_msg" or payload.get("type") != "token_count":
+                continue
+            limits = payload.get("rate_limits") or {}
+            windows = [limits.get("primary"), limits.get("secondary")]
+            weekly = next((w for w in windows if isinstance(w, dict) and w.get("window_minutes") == 10080), None)
+            if weekly is None or used(weekly.get("used_percent")) is None:
+                continue
+            captured = timestamp(record.get("timestamp")) or mtime
+            if best is None or captured > best[0]:
+                best = [captured, weekly["used_percent"], timestamp(weekly.get("resets_at"))]
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            continue
+    return best or []
+
+
+def file_key(st):
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+def read_index(path):
+    try:
+        if path is not None and path.is_file() and path.stat().st_size < 16384:
+            data = json.loads(path.read_bytes())
+            if isinstance(data, dict) and len(data) <= 20:
+                return data
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def write_index(path, data):
+    # Derived timings and percentages only. Concurrent readers see an entire
+    # index, and a failed or lost write just costs another scan next time.
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".codex-")
+        with os.fdopen(fd, "w") as out:
+            json.dump(data, out, allow_nan=False)
+        os.replace(tmp, path)
+        tmp = None
+    except (OSError, ValueError):
+        pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def valid_reading(value):
+    return isinstance(value, list) and (not value or (
+        len(value) == 3 and type(value[0]) in (float, int) and timestamp(value[0]) is not None
+        and used(value[1]) is not None and (value[2] is None or (
+            type(value[2]) in (float, int) and timestamp(value[2]) is not None))))
+
+
+def codex_snapshot(home, now, index=None):
     out = {"seven_day": None, "seven_day_resets_at": None, "stale": False, "captured_at": None}
     sessions = Path(home) / "sessions"
     # Retain at most twenty candidates in memory and read at most twenty files.
@@ -74,34 +143,28 @@ def codex_snapshot(home, now):
                 yield path.stat().st_mtime, str(path)
             except OSError:
                 continue
-    newest = heapq.nlargest(20, candidates())
+    previous, current = read_index(index), {}
     best = None
-    for mtime, name in newest:
+    for mtime, name in heapq.nlargest(20, candidates()):
         try:
-            with Path(name).open() as src:
-                for line in src:
-                    try:
-                        record = json.loads(line)
-                        payload = record.get("payload", {})
-                        if record.get("type") != "event_msg" or payload.get("type") != "token_count":
-                            continue
-                        limits = payload.get("rate_limits") or {}
-                        windows = [limits.get("primary"), limits.get("secondary")]
-                        weekly = next((w for w in windows if isinstance(w, dict) and w.get("window_minutes") == 10080), None)
-                        if weekly is None or used(weekly.get("used_percent")) is None:
-                            continue
-                        captured = timestamp(record.get("timestamp")) or mtime
-                        if best is None or captured > best[0]:
-                            best = captured, weekly
-                    except (ValueError, TypeError, AttributeError):
-                        continue
-        except (OSError, UnicodeError):
+            with Path(name).open("rb") as src:
+                key = file_key(os.fstat(src.fileno()))
+                value = previous.get(key)
+                if not valid_reading(value):
+                    value = rollout_reading(src, mtime)
+                # Never memoize a partial read of an actively growing file.
+                if key == file_key(os.fstat(src.fileno())):
+                    current[key] = value
+                if value and (best is None or value[0] > best[0]):
+                    best = value
+        except OSError:
             continue
+    if index is not None and current != previous:
+        write_index(index, current)
     if best:
-        captured, weekly = best
-        out.update(seven_day=used(weekly["used_percent"]), seven_day_resets_at=iso(weekly.get("resets_at")),
-                   captured_at=captured,
-                   stale=stale(captured, weekly.get("resets_at"), now))
+        captured, percent, reset = best
+        out.update(seven_day=used(percent), seven_day_resets_at=iso(reset), captured_at=captured,
+                   stale=stale(captured, reset, now))
     return out
 
 
@@ -155,12 +218,12 @@ def main(argv=None):
     agy = agy_snapshot() if args.pool in (None, "agy") and not skipped else None
     now = time.time()  # after the slow agy lookup, so a reset passing meanwhile still reads stale
     data = {}
+    quota_home = Path(os.environ.get("AGENT_QUOTA_HOME", "~/.local/state/agent-quota")).expanduser()
     if args.pool in (None, "claude"):
-        quota_home = Path(os.environ.get("AGENT_QUOTA_HOME", "~/.local/state/agent-quota")).expanduser()
         data["claude"] = claude_snapshot(quota_home, now)
     if args.pool in (None, "codex"):
         codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
-        data["codex"] = codex_snapshot(codex_home, now)
+        data["codex"] = codex_snapshot(codex_home, now, quota_home / "codex-readings-v1.json")
     if args.pool in (None, "agy"):
         if not agy:
             data["agy"] = {"buckets": []}

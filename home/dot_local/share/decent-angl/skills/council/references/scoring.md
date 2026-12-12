@@ -6,7 +6,7 @@ requires each to reach its own round-1 score plus D, capped at 10. Track seats
 separately, including numbered seats. Only a reported mixed Local skip is
 excused. Probes, proposals, comparisons and rulings never score.
 
-Use `schema-scored.json` instead of `schema.json` from round 1. Append this
+Use the `scored` schema from round 1. Append this
 to every [review brief](procedure.md). Never reveal a target exists, prior
 scores, prior results or director verdicts.
 
@@ -15,10 +15,6 @@ Score with one decimal. The integer sets the band. Use 10 for nothing to
 fix or cut, 9 for shippable with nits only, 7–8 for open shoulds, 5–6 for
 a blocker and below 5 for a wrong approach. The tenth ranks within the band.
 In raise name the most valuable improvement, or "none".
-```
-
-```json
-{"type":"object","additionalProperties":false,"required":["score","verdict","top_risk","findings","raise"],"properties":{"score":{"type":"number","minimum":0,"maximum":10},"verdict":{"type":"string","enum":["APPROVE","CHANGES"]},"top_risk":{"type":"string","minLength":1},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","status","severity","location","claim","evidence","fix"],"properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["new","resolved","open"]},"severity":{"type":"string","enum":["blocker","should","nit"]},"location":{"type":"string","minLength":1},"claim":{"type":"string","minLength":1},"evidence":{"type":"string"},"fix":{"type":"string"}}}},"raise":{"type":"string","minLength":1}}}
 ```
 
 Check against the seat's own open findings before director dispositions.

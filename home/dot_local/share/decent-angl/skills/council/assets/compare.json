@@ -1,0 +1,1 @@
+{"type":"object","additionalProperties":false,"required":["choice","evidence","risk"],"properties":{"choice":{"type":"string","enum":["first","second","tie","neither"]},"evidence":{"type":"string","minLength":1},"risk":{"type":"string","minLength":1}}}

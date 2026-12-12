@@ -2,21 +2,19 @@
 
 ## Freeze the decision
 
-`<run>` is `<YYYY-MM-DD>-<slug>`, starting the slug with the project name.
-Use absolute paths. Create `<run-path>` under `~/.local/state/council/` with
-`mkdir` without `-p`. Pick a new slug on collision.
+Use absolute paths. Create `<run-path>` = `~/.local/state/council/<run>` with
+`mkdir` without `-p`. Start the slug in `<YYYY-MM-DD>-<slug>` with the
+project name. Pick another slug on collision.
 
-- Put the ask, acceptance criteria, constraints, exclusions, baseline, tree
-  id, checks with raw output and untested paths in `packet.md`. Remove secrets,
-  prior opinions, authorship, reviewer identities, scores and targets. Freeze
-  it for the pass. If round 1 supplies optional pre-audit discovery, include
-  the contract and the exact `Threat-Model:` line from the release procedure.
-  Carry that line unchanged into the separate audit packet.
-- Keep `ledger.md` private. Record the initial choice, questions, seat ids,
-  tree per round, receipt ids and exits (including refusals without receipts).
-  For each root cause track id, reporters, origin, severity, evidence, decision,
-  change, check and independent confirmation if any. Include objections and
-  what changed the outcome. Keep this short.
+- Freeze `packet.md` with the ask, criteria, constraints, exclusions, baseline,
+  tree id, raw checks and untested paths. Strip secrets, opinions, authorship,
+  reviewer identities, scores and targets. For optional round-1 pre-audit
+  discovery include the contract and exact `Threat-Model:` line from the
+  release procedure. Carry it unchanged into the separate audit packet.
+- In private `ledger.md` record initial choice, questions, seats, tree per
+  round, receipt ids and exits (even refusals without receipts). For each
+  root cause track changes, checks, independent confirmation if any,
+  objections and what changed the decision.
 - Use the commit for committed work. For an uncommitted candidate, from the
   repo root build a tree with a fresh private index and explicit paths.
 
@@ -46,18 +44,25 @@ Use absolute paths. Create `<run-path>` under `~/.local/state/council/` with
 
 ## Launch and reconcile
 
-Save the chosen JSON schema under `<run-path>`. Launch independent asks
-together, one unpiped background shell call each (Claude Code Bash with
-`run_in_background` and `timeout` 7200000). Use the base model key and a
-stable seat id throughout, e.g. `--model neon` with `<seat>` = `neon2`.
+Copy the phase schema once per run, outside seat directories. Use `review`
+for ordinary reviews and follow-ups, `scored` only for an explicit target,
+or `design`, `compare` or `ruling`. Reuse that copy for every seat in the phase.
+
+```sh
+cp "$HOME/.local/share/decent-angl/skills/council/assets/<phase>.json" <run-path>/schema-<phase>.json
+```
+
+Launch together, one unpiped background call each (Claude Code Bash with
+`run_in_background` and `timeout` 7200000). Keep seat ids stable and use
+the base model key, e.g. `--model neon` for `neon2`.
 
 ```
 agent-run ask --model <model> --name <run>-<seat>-rN --repo <run-path>/tree-rN \
-  --add-dir <seat-dir> --schema <run-path>/schema.json --brief <seat-dir>/brief.md
+  --add-dir <seat-dir> --schema <run-path>/schema-<phase>.json --brief <seat-dir>/brief.md
 ```
 
-Use the phase-specific names and schemas below. When no tree is needed, use
-an empty `tree-rN` as `--repo` (omission grants the current directory).
+Without a tree, use an empty `tree-rN` as `--repo`. Omitting `--repo`
+grants the current directory.
 Tell Neon to write scratch files only in `$TMPDIR`, never `/tmp`.
 Read results on completion. Leave launcher limits in place (3 Codex, 10 agy,
 2 Claude, 4 Local). Leave space for workers and audits. Before optional
@@ -67,7 +72,7 @@ expansion check `agent-quota --json`. Avoid more than two seats on a pool above
 - On exit 75 retry once with the same name. A second 75, timeout, failed or
   unverified receipt makes the required seat unavailable. On 77 report quota
   refusal and reset time. Never automatically pass `--ignore-quota` or silently
-  substitute another seat. See the Local exception below.
+  substitute another seat. See [Local exceptions](local.md).
 - Check the actual model, effort, state (`ok` or `blockers`), valid result
   and true `model_ok`, `effort_ok`, `sandbox_ok` in the receipt. Record
   `ask_state_isolated: false` as compromised blinding (Claude fell back to
@@ -75,56 +80,22 @@ expansion check `agent-quota --json`. Avoid more than two seats on a pool above
 
 ## Design and research
 
-Use `--name <run>-<seat>-design`, `seats/<seat>-r0/` and `schema-r0.json`.
+Use `--name <run>-<seat>-design`, `seats/<seat>-r0/` and the `design` schema.
 
-```json
-{"type":"object","additionalProperties":false,"required":["approach","objection","cut","experiment"],"properties":{"approach":{"type":"string","minLength":1},"objection":{"type":"string","minLength":1},"cut":{"type":"string","minLength":1},"experiment":{"type":"string","minLength":1}}}
-```
-
-Give each seat a different approach or hypothesis to investigate. Ask for
-its best proposal, strongest objection, simplest cut preserving capabilities
-(or "none") and a discriminating experiment with a predicted outcome and
-rejection criterion. For research require primary links or local citations,
-dates and uncertainty in the approach. Check the sources yourself. Test the
-strongest competing explanations, including credible minority proposals.
-
-## Artifact comparison
-
-Use `--name <run>-<seat>-compare-rN`, `seats/<seat>-compare-rN/` and
-`schema-compare.json` for a pair. Use a fresh directory per pair.
-
-```json
-{"type":"object","additionalProperties":false,"required":["choice","evidence","risk"],"properties":{"choice":{"type":"string","enum":["first","second","tie","neither"]},"evidence":{"type":"string","minLength":1},"risk":{"type":"string","minLength":1}}}
-```
-
-Define observable criteria before comparing. Produce alternatives separately
-using isolated worker worktrees if implementation is authorized. Include
-the baseline. Randomize the first pair's order, then balance (A, B) and
-(B, A) across seats, mixing families when available. Use neutral filenames
-and keep each order key private. Ask which actual output wins on the assigned
-criterion, what observation decides it and what risk remains. Decode choices
-before synthesis. Treat position-dependent preferences as uncertain.
-
-For visuals inspect representative sizes, motion, interaction states and
-accessibility. For performance repeat the same workload with correctness
-and resource limits held fixed. Integrate one winner and recheck on the
-user path. With an explicit score target, score the chosen candidate in a
-separate review run using [scoring](scoring.md).
+Ask for a proposal, strongest objection, simplest cut preserving capabilities
+(or "none") and an experiment with prediction and rejection criterion. For
+research require primary links or local citations, dates and uncertainty.
+Test credible minority proposals too.
 
 ## Review and targeted follow-up
-
-Use `schema.json` for all ordinary reviews, including follow-ups.
-
-```json
-{"type":"object","additionalProperties":false,"required":["verdict","top_risk","findings"],"properties":{"verdict":{"type":"string","enum":["APPROVE","CHANGES"]},"top_risk":{"type":"string","minLength":1},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","status","severity","location","claim","evidence","fix"],"properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["new","resolved","open"]},"severity":{"type":"string","enum":["blocker","should","nit"]},"location":{"type":"string","minLength":1},"claim":{"type":"string","minLength":1},"evidence":{"type":"string"},"fix":{"type":"string"}}}}}}
-```
 
 Adapt this first-pass brief. Include the verification method in `fix`.
 
 ```
 Council round 1, review only. Read <seat-dir>/packet.md and diff-r1.patch.
-Primary question: <specific risk>. Check the shared integration contract and
-user outcome. Name the most likely failure in top_risk, or explain uncertainty.
+Investigate <distinct neutral scenario>. Check the shared contract and user
+outcome. In top_risk cite an observed result or file:line trace for that
+scenario and the remaining risk, or explain what prevented checking it.
 For each finding give a distinct id, status new, exact location, concrete
 failure, evidence (input, trace or observed output), minimal fix and how to
 verify it. A blocker breaks the intended case or contract. A should is a real
@@ -148,50 +119,25 @@ Mark each listed id resolved or open with evidence. Check the delta and its
 interactions for new failures. Elsewhere report only a missed blocker.
 ```
 
-## Local by request
-
-Use `--timeout 900 --wait 0`. In mixed councils a Local 75 or timeout is a
-reported, excused skip without retry. With Local alone, no review means
-incomplete. On code, end the brief with "Read the diff first. Open other
-files only to confirm a specific suspicion. Prefer partial concrete findings
-to no answer." Require the exact command and observed output for every
-blocker or should on code. Unexecuted suspicions are at most nits.
-
-Only launch a requested non-voting probe on runnable Python stdlib/scripts
-or POSIX shell with all dependencies and platform support in the image.
-Use `--name <run>-local-probe-rN`, the ordinary review schema and a separate
-`seats/local-probe-rN/`. Ask it to run the changed code to reproduce or refute
-concrete behavior. Launch alongside reviewers. Its verdict, score and
-availability never count or hold up the round. Report skips and failures.
-
-Inspect every probe command and independently rerun each repro in a fresh
-sandboxed `agent-run ask --model local` with identical limits and inputs,
-a separate seat directory and `--name <run>-local-probe-rN-check-K`. Ask for
-the exact command, exit code and output. Never run it on the host or in a
-worker. Check the rerun's **bash tool result in `events.jsonl`**. Prose or
-the original run alone cannot verify it. Record `probe-verified`,
-`probe-false` or `probe-unverifiable` under Local in the ledger. Adopt only
-verified findings. See [trial measurements](local-seat.md).
-
 ## Yield
 
 ```
 council-yield add <run> <lines> [<seat>=<alone>/<shared>/<declined> ...] [<name> ...]
 ```
 
-Use insertions plus deletions from `git diff --shortstat <base> <tree>` at
-round 1 (zero without a diff). Give counts once per exact seat with a verified
-review, including numbered seats. Count each verified blocker or should once
-per reporter, alone or shared by root cause. Count rejected or downgraded
-findings as declined. Only those explicit counts append to `yield.tsv`.
+Use round-1 insertions plus deletions (`git diff --shortstat <base> <tree>`)
+or zero without a diff. Give counts once per verified review seat, including
+numbered seats. Count each verified blocker or should once per reporter,
+alone or shared by root cause. Count rejections and downgrades as declined.
+Only explicit counts append to `yield.tsv`.
 
-Every ask attempt for the run is discovered under `AGENT_RUN_HOME` and
-recorded in `<run-path>/receipts.jsonl`. Bare names still work. Omit counts
-for design, comparison, probe, ruling and failed-only runs. Reconcile against
-the ledger, including pre-launch exits with no receipt. Use `--dry-run` to
-preview. Rerun without counts to refresh telemetry after a late probe.
+All run attempts in `AGENT_RUN_HOME` go to `<run-path>/receipts.jsonl`.
+Bare names still work. Omit counts for design, comparison, probe, ruling
+and failed-only runs. Check `--dry-run` against the ledger including exits
+without receipts. Refresh after late probes by rerunning without counts.
 The model on a failed attempt records the request and may be unverified.
-Active time sums attempts, wall span runs from first start to last finish
-including gaps, and queue time is recorded separately. Unknown values stay
-unknown. Remove only this run's `tree-rN` exports after accounting and any
-pending reads. Disk hygiene also prunes leftover `tree-r*` after three days.
+Active and queued times sum across attempts. Wall span covers first start
+to last finish, including gaps. Known spend includes retries. Unpriced
+attempts stay unknown. Remove only this run's `tree-rN` exports after
+accounting and pending reads. Disk hygiene also prunes leftover `tree-r*`
+after three days.

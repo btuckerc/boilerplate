@@ -2768,30 +2768,27 @@ def test_nonstrict_schema_rejected_before_run(environment):
 
 
 def council_schemas():
-    refs = ROOT / "home/dot_local/share/decent-angl/skills/council/references"
-    return [json.loads(block) for path in sorted(refs.glob("*.md"))
-            for block in re.findall(r"^```json\s*\n(.*?)^```", path.read_text(), re.MULTILINE | re.DOTALL)]
+    assets = ROOT / "home/dot_local/share/decent-angl/skills/council/assets"
+    return {p.stem: json.loads(p.read_text()) for p in assets.glob("*.json")}
 
 
 def test_council_schemas_are_strict():
     schemas = council_schemas()
-    assert len(schemas) == 5
-    for schema in schemas:
-        runner.strict_schema(schema)
-        runner.validate_local_schema(schema)
-
-    # Match by contract, independently of reference filenames and section order.
     finding = {"id": "s-01", "status": "new", "severity": "should", "location": "a.py:1",
                "claim": "fails on empty input", "evidence": "f('') raises", "fix": "guard empty and test f('')"}
     review = {"verdict": "CHANGES", "top_risk": "empty input", "findings": [finding]}
-    for example in (
-        {"approach": "A", "objection": "cost", "cut": "none", "experiment": "compare latency"},
-        {"choice": "tie", "evidence": "identical renders", "risk": "motion untested"},
-        review,
-        {**review, "score": 7.1, "raise": "handle empty input"},
-        {"ruling": "upheld", "reason": "verified"},
-    ):
-        schema, = [s for s in schemas if set(s["properties"]) == set(example)]
+    examples = {
+        "design": {"approach": "A", "objection": "cost", "cut": "none", "experiment": "compare latency"},
+        "compare": {"choice": "tie", "evidence": "identical renders", "risk": "motion untested"},
+        "review": review,
+        "scored": {**review, "score": 7.1, "raise": "handle empty input"},
+        "ruling": {"ruling": "upheld", "reason": "verified"},
+    }
+    assert schemas.keys() == examples.keys()
+    for phase, example in examples.items():
+        schema = schemas[phase]
+        runner.strict_schema(schema)
+        runner.validate_local_schema(schema)
         runner.validate(example, schema)
         # A seat once exhausted its reasoning budget and returned a blank placeholder.
         for key, value in example.items():
@@ -12009,7 +12006,7 @@ def test_validate_visit_budget_deadline_cancel_and_council_schemas(
     assert "may not use" in err and ("'$defs'" in err or "'$ref'" in err), err
     assert not runs_dir.exists() or not any(runs_dir.glob("*/meta.json"))
 
-    for schema in (*council_schemas(), runner.RESULT_SCHEMA):
+    for schema in (*council_schemas().values(), runner.RESULT_SCHEMA):
         runner.validate_local_schema(schema)
 
 
@@ -13005,7 +13002,7 @@ def test_local_schema_subset_accepts_council_and_refuses_disallowed_keywords_and
     # accepts all council schemas and RESULT_SCHEMA, and leaves cloud lanes unchanged.
     assert not hasattr(runner, "schema_uses_pattern")
 
-    for schema in (*council_schemas(), runner.RESULT_SCHEMA):
+    for schema in (*council_schemas().values(), runner.RESULT_SCHEMA):
         runner.validate_local_schema(schema)
 
     # Full allowed subset passes validate_local_schema and validate.

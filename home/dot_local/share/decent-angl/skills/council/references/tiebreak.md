@@ -11,11 +11,7 @@ the issue open.
 Create `<run-path>/tiebreak-K/`. Copy only the neutral claim, raw evidence
 and both arguments into that directory, omitting identities, scores, prior
 results and ledger rows. Ask for the decisive reason and any better third
-option in `brief.md`. Save `<run-path>/schema-ruling.json`.
-
-```json
-{"type":"object","additionalProperties":false,"required":["ruling","reason"],"properties":{"ruling":{"type":"string","enum":["upheld","rejected"]},"reason":{"type":"string","minLength":1}}}
-```
+option in `brief.md`. Copy the `ruling` schema per [procedure](procedure.md).
 
 ```
 agent-run ask --model <eligible-model> --name <run>-tiebreak-K \

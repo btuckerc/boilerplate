@@ -8,10 +8,10 @@ add RUN LINES [SEAT=ALONE/SHARED/DECLINED ...] [NAME ...] [--dry-run]
     Discover ask attempts in AGENT_RUN_HOME and refresh RUN/receipts.jsonl.
     Bare NAMEs still select uncounted asks. Append yield.tsv rows only for explicit counts.
 summary [--last N]
-    Per base seat on its current model (aggregating numbered duplicate seats such as
-    neon2 under neon): counted councils, verified findings alone in the last N
-    councils, cost per verified finding, declined share and seat rows with
-    unknown cost. Also show active time and wall span for the last N recorded runs.
+    Aggregate numbered seats on each base seat's latest recorded model.
+    Verified credits count reporters, so one shared finding can earn multiple credits.
+    Review costs cover credited rounds. Recent snapshots include all attempts,
+    even failed retries. A known subtotal excludes unpriced rows.
 """
 from __future__ import annotations
 
@@ -76,6 +76,16 @@ def _sum_known(values) -> float | None:
     return None if any(value is None for value in values) else sum(values)
 
 
+def _known_costs(values) -> tuple[float | None, int]:
+    known, missing = [], 0
+    for value in values:
+        if value is None:
+            missing += 1
+        else:
+            known.append(value)
+    return (sum(known) if known else None), missing
+
+
 def _claude_cost(path: Path) -> float | None:
     """Claude JSON output has the whole session's cost; never invent Codex cost."""
     try:
@@ -111,7 +121,12 @@ def _receipt(path: Path, *, persist: bool) -> dict:
             raise ValueError("missing model or effort")
         # Failed attempts contribute usage, never findings, scores or verified rounds.
         result_path = path / "result.json"
-        verified = meta.get("state") in {"ok", "blockers"} and result_path.exists()
+        checks = meta.get("verification")
+        verified = (
+            meta["state"] in {"ok", "blockers"} and result_path.is_file()
+            and isinstance(checks, dict)
+            and all(checks.get(k) is True for k in ("model_ok", "effort_ok", "sandbox_ok"))
+        )
         result = json.loads(result_path.read_text()) if verified else {}
         if verified and not isinstance(result, dict):
             raise ValueError("result must be a JSON object")
@@ -128,7 +143,7 @@ def _receipt(path: Path, *, persist: bool) -> dict:
                 "started_at": meta["started_at"], "ended_at": meta["ended_at"] if ended else None,
                 "active_s": seconds, "queued_seconds": queued,
                 "tokens": meta.get("tokens"), "cost_usd": cost,
-                "score": score, "verdict": verdict, "review": review}
+                "verified": verified, "score": score, "verdict": verdict, "review": review}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ReceiptError(f"{path.name}: invalid agent-run receipt: {exc}") from exc
 
@@ -162,8 +177,11 @@ def discover(home: Path, run: str, bare=(), *, persist=True) -> list[dict]:
     attempts = []
     # A design run and its separate <run>-review council can share a prefix.
     siblings = tuple(p.name + "-" for p in COUNCIL_DIR.glob(f"{run}-*") if p.is_dir())
-    for path in sorted(home.iterdir()) if home.is_dir() else []:
-        match = ASK.fullmatch(path.name)
+    # Filter names before constructing Paths or sorting the entire fleet history.
+    for filename in os.listdir(home) if home.is_dir() else ():
+        if not bare and run not in filename:
+            continue
+        match = ASK.fullmatch(filename)
         if not match:
             continue
         name = match["name"]
@@ -173,6 +191,7 @@ def discover(home: Path, run: str, bare=(), *, persist=True) -> list[dict]:
         # A bare legacy name from outside this prefix must never supply credit.
         suffix = name.removeprefix(run + "-") if belongs else ""
         seat, phase, number = _phase(suffix)
+        path = home / filename
         if not path.is_dir():
             continue
         receipt = _receipt(path, persist=persist)
@@ -181,7 +200,7 @@ def discover(home: Path, run: str, bare=(), *, persist=True) -> list[dict]:
         receipt.update(name=name, seat=seat, phase=phase, round=number,
                        review=bool(counted_name and receipt["review"]))
         attempts.append(receipt)
-    return attempts
+    return sorted(attempts, key=lambda r: r["run"])
 
 
 def read_seat(home: Path, slug: str, seat: str, attempts=None) -> dict:
@@ -268,13 +287,14 @@ def _cell(round_: dict) -> str:
 
 
 def usage_table(councils: dict[str, list[dict]]) -> str:
-    out = ["| council | attempts | active seat-time | wall span | queued |",
-           "|---|---|---|---|---|"]
+    out = ["| council | attempts | active seat-time | wall span | summed queue | known spend | unpriced attempts |",
+           "|---|---|---|---|---|---|---|"]
     for run, attempts in councils.items():
         active = _sum_known(r["active_s"] for r in attempts)
         queued = _sum_known(r["queued_seconds"] for r in attempts)
+        known, missing = _known_costs(r["cost_usd"] for r in attempts)
         out.append(f"| {run} | {len(attempts)} | {_duration(active)} | "
-                   f"{_duration(wall_span(attempts))} | {_duration(queued)} |")
+                   f"{_duration(wall_span(attempts))} | {_duration(queued)} | {_money(known)} | {missing} |")
     return "\n".join(out)
 
 
@@ -295,6 +315,8 @@ def report(run: str, seats: dict[str, dict], attempts: list[dict], existing: set
             out.append(f"{r['run']}: ask_state_isolated=false (blinding compromised)")
         if r["state"] not in {"ok", "blockers"}:
             out.append(f"{r['run']}: {r['state']} · {_duration(r['active_s'])} · {_money(r['cost_usd'])}")
+        elif not r["verified"]:
+            out.append(f"{r['run']}: unverified (missing result or receipt checks)")
         elif not r["review"] or r["seat"] not in seats:
             extras[r["name"]].append(r)
     for name, runs in extras.items():
@@ -391,7 +413,8 @@ def summary(args: argparse.Namespace) -> int:
     for row in sorted(_rows(), key=lambda row: row["date"]):
         seat = row["seat"].lower()
         by_seat[_base_seat(seat) or seat].append(row)
-    print(f"| seat | model | councils | alone, last {args.last} | verified | declined % | cost $ | unknown-cost rows | $ per verified |")
+    print(f"| seat | latest recorded model | councils | alone, last {args.last} | reporter credits | "
+          "declined % | known review $ | unknown-cost rows | $ per credit |")
     print("|---|---|---|---|---|---|---|---|---|")
     for seat, rows in sorted(by_seat.items()):
         # Local follows whatever nous serves: keep its namespace so a different model never
@@ -404,18 +427,27 @@ def summary(args: argparse.Namespace) -> int:
             councils[(row["date"], row["slug"])].append(row)
         verified = sum(int(row["alone"]) + int(row["shared"]) for row in rows)
         declined = sum(int(row["declined"]) for row in rows)
-        known = [float(row["cost_usd"]) for row in rows if row["cost_usd"].strip()]
-        unknown = len(rows) - len(known)
-        cost = sum(known)
+        cost, unknown = _known_costs(float(row["cost_usd"]) if row["cost_usd"].strip() else None for row in rows)
+        subtotal = "?" if cost is None else f"{cost:.2f}"
         recent = sum(int(row["alone"]) for council in list(councils.values())[-args.last:] for row in council)
         share = f"{100 * declined / (verified + declined):.0f}" if verified + declined else "-"
-        per = f"{cost / verified:.2f}" if verified and not unknown else "-"
-        print(f"| {seat} | {model} | {len(councils)} | {recent} | {verified} | {share} | {cost:.2f} | {unknown} | {per} |")
+        per = f"{cost / verified:.2f}" if verified and not unknown and cost is not None else "-"
+        print(f"| {seat} | {model} | {len(councils)} | {recent} | {verified} | {share} | {subtotal} | {unknown} | {per} |")
     snapshots = sorted(p for p in COUNCIL_DIR.glob("*/receipts.jsonl") if RUN.fullmatch(p.parent.name))
     if snapshots:
-        recent_runs = {p.parent.name: [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
-                       for p in snapshots[-args.last:]}
-        print("\n" + usage_table(recent_runs))
+        # Within a date use the first seat start, not slug order or refresh time.
+        # Only read days that could contribute to this window.
+        cutoff = snapshots[-args.last:][0].parent.name[:10]
+        window = []
+        for path in snapshots:
+            run = path.parent.name
+            if run[:10] < cutoff:
+                continue
+            attempts = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+            if attempts:
+                first = min(_time(r["started_at"]) for r in attempts)
+                window.append((run[:10], first, run, attempts))
+        print("\n" + usage_table({run: rows for _, _, run, rows in sorted(window)[-args.last:]}))
     return 0
 
 
@@ -442,7 +474,7 @@ def main(argv: list[str] | None = None) -> int:
     p_add.add_argument("seats", nargs="*", metavar="SEAT=ALONE/SHARED/DECLINED|NAME")
     p_add.add_argument("--dry-run", action="store_true", help="print without appending")
     p_add.set_defaults(func=add)
-    p_sum = sub.add_parser("summary", help="per-seat yield on each seat's current model")
+    p_sum = sub.add_parser("summary", help="per-seat yield on each seat's latest recorded model")
     p_sum.add_argument("--last", type=positive, default=5)
     p_sum.set_defaults(func=summary)
     args = parser.parse_args(argv)

@@ -1,0 +1,1 @@
+{"type":"object","additionalProperties":false,"required":["approach","objection","cut","experiment"],"properties":{"approach":{"type":"string","minLength":1},"objection":{"type":"string","minLength":1},"cut":{"type":"string","minLength":1},"experiment":{"type":"string","minLength":1}}}

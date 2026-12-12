@@ -35,7 +35,8 @@ def receipts(tmp_path, monkeypatch):
         meta = {"run": run, "lane": "ask", "model": model or ("claude-fable-5-5" if harness == "claude" else "gpt-6.1-sol"),
                 "effort": effort or ("high" if harness == "claude" else "xhigh"), "state": state,
                 "started_at": stamp.isoformat(), "ended_at": (stamp + dt.timedelta(seconds=seconds)).isoformat(),
-                "child": {"harness": harness}}
+                "child": {"harness": harness},
+                "verification": {"model_ok": True, "effort_ok": True, "sandbox_ok": True}}
         (path / "meta.json").write_text(json.dumps(meta))
         payload = {}
         if score is not None:
@@ -86,7 +87,7 @@ def test_claude_costs_sum_bounces_codex_cost_stays_unknown(receipts, capsys):
     assert [row["cost_usd"] for row in rows()] == ["", "0.15"]
     assert module.main(["summary"]) == 0
     output = capsys.readouterr().out
-    assert "| sol | gpt-6.1-sol | 1 | 1 | 1 | 0 | 0.00 | 1 | - |" in output
+    assert "| sol | gpt-6.1-sol | 1 | 1 | 1 | 0 | ? | 1 | - |" in output
     assert "| fable | claude-fable-5-5 | 1 | 0 | 1 | 0 | 0.15 | 0 | 0.15 |" in output
 
 
@@ -423,9 +424,10 @@ def test_summary_merges_numbered_seats_under_base_seat(receipts, capsys):
     capsys.readouterr()
     assert module.main(["summary"]) == 0
     out = capsys.readouterr().out
-    assert "| neon | gemini-4-neon-high | 1 | 4 | 7 | 22 | 0.00 | 3 | - |" in out
+    assert "reporter credits" in out and "known review $" in out and "$ per credit" in out
+    assert "| neon | gemini-4-neon-high | 1 | 4 | 7 | 22 | ? | 3 | - |" in out
     assert "| fable | claude-fable-5-5 | 1 | 1 | 2 | 0 | 0.50 | 0 | 0.25 |" in out
-    assert "| local | lab-a/DaisyRose | 1 | 1 | 2 | 0 | 0.00 | 2 | - |" in out
+    assert "| local | lab-a/DaisyRose | 1 | 1 | 2 | 0 | ? | 2 | - |" in out
     for numbered in ("neon2", "neon3", "fable2", "local2"):
         assert f"| {numbered} |" not in out
     assert [row["seat"] for row in rows()] == ["neon", "neon2", "neon3", "fable", "fable2", "local", "local2"]
@@ -442,14 +444,14 @@ def test_summary_last_window_groups_by_council_regardless_of_entry_order(receipt
     assert module.main(["add", "2026-11-22-demo", "20", *specs]) == 0
     capsys.readouterr()
     assert module.main(["summary", "--last", "1"]) == 0
-    assert "| neon | gemini-4-neon-high | 1 | 10 | 10 | 0 | 0.00 | 2 | - |" in capsys.readouterr().out
+    assert "| neon | gemini-4-neon-high | 1 | 10 | 10 | 0 | ? | 2 | - |" in capsys.readouterr().out
     create("2026-11-21-earlier-neon-r1", harness="agy", model="gemini-4-neon-high", effort="high")
     assert module.main(["add", "2026-11-21-earlier", "15", "neon=4/0/0"]) == 0
     capsys.readouterr()
     assert module.main(["summary", "--last", "1"]) == 0
-    assert "| neon | gemini-4-neon-high | 2 | 10 | 14 | 0 | 0.00 | 3 | - |" in capsys.readouterr().out
+    assert "| neon | gemini-4-neon-high | 2 | 10 | 14 | 0 | ? | 3 | - |" in capsys.readouterr().out
     assert module.main(["summary", "--last", "2"]) == 0
-    assert "| neon | gemini-4-neon-high | 2 | 14 | 14 | 0 | 0.00 | 3 | - |" in capsys.readouterr().out
+    assert "| neon | gemini-4-neon-high | 2 | 14 | 14 | 0 | ? | 3 | - |" in capsys.readouterr().out
 
 
 def test_scoreless_review_rounds_count_in_rounds_time_cost_and_yield(receipts, capsys):
@@ -478,7 +480,7 @@ def test_scoreless_review_rounds_count_in_rounds_time_cost_and_yield(receipts, c
     assert module.main(["summary"]) == 0
     summary = capsys.readouterr().out
     assert "| fable | claude-fable-5-5 | 1 | 2 | 3 | 25 | 0.20 | 0 | 0.07 |" in summary
-    assert "| sol | gpt-6.1-sol | 1 | 1 | 2 | 0 | 0.00 | 1 | - |" in summary
+    assert "| sol | gpt-6.1-sol | 1 | 1 | 2 | 0 | ? | 1 | - |" in summary
 
 
 def test_scoreless_review_validates_harness_model_and_rejects_unverified_or_empty(receipts, capsys):
@@ -584,7 +586,7 @@ def test_design_only_parallel_usage_and_unknown_cost(receipts, capsys):
     assert one["active_s"] == 150 and two["active_s"] == 30
     assert one["wall_s"] == two["wall_s"] == 150
     assert one["cost_usd"] is two["cost_usd"] is one["ask_state_isolated"] is None
-    expected = f"| {run} | 2 | 3m00s | 2m30s | 0m15s |"
+    expected = f"| {run} | 2 | 3m00s | 2m30s | 0m15s | $? | 2 |"
     assert expected in capsys.readouterr().out
     with (module.COUNCIL_DIR / run / "receipts.jsonl").open("a") as snapshot:
         snapshot.write("\n  \n")
@@ -679,3 +681,59 @@ def test_invalid_refresh_keeps_previous_snapshot_and_yield(receipts, capsys):
     assert module.main(["add", run, "20", "astra=0/0/0"]) == 1
     assert "queued_seconds" in capsys.readouterr().err
     assert attempts(run) == snapshot and not module.YIELD.exists()
+
+
+@pytest.mark.parametrize("failed_cost, expected", [(0.20, "$0.30 | 0"), (None, "$0.10 | 1")])
+def test_attempt_spend_includes_failed_retry_without_credit_or_double_count(receipts, capsys, failed_cost, expected):
+    _, create = receipts
+    run = "2026-12-12-costs"
+    create(run + "-fable-r1", state="failed", seconds=10, harness="claude", cost=failed_cost)
+    create(run + "-fable-r1", seconds=20, harness="claude", cost=0.10)
+    for args in (["add", run, "15", "fable=1/0/0"], ["add", run, "15"], ["summary"]):
+        assert module.main(args) == 0
+        assert f"| {run} | 2 | 0m30s | 1m20s | ? | {expected} |" in capsys.readouterr().out
+    row, = rows()
+    assert (row["active_s"], row["rounds"], row["cost_usd"]) == ("20", "1", "0.10")
+
+
+def test_known_zero_and_shared_reporter_credits(receipts, capsys):
+    _, create = receipts
+    run = "2026-12-12-shared"
+    for seat in ("fable", "fable2"):
+        create(f"{run}-{seat}-r1", harness="claude", cost=0.0)
+    assert module.main(["add", run, "15", "fable=0/1/0", "fable2=0/1/0"]) == 0
+    assert module.main(["summary"]) == 0
+    out = capsys.readouterr().out
+    assert "reporter credits" in out and "unpriced attempts" in out
+    assert "| fable | claude-fable-5-5 | 1 | 0 | 2 | 0 | 0.00 | 0 | 0.00 |" in out
+    assert "| $0.00 | 0 |" in out
+
+
+@pytest.mark.parametrize("flag", ["model_ok", "effort_ok", "sandbox_ok", None])
+def test_missing_or_failed_verification_never_earns_credit(receipts, capsys, flag):
+    _, create = receipts
+    run = "2026-12-12-incomplete"
+    path = create(run + "-astra-r1", model="gpt-6.3-astra")
+    flags = {"model_ok": True, "effort_ok": True, "sandbox_ok": True}
+    if flag:
+        flags[flag] = False
+    update_meta(path, verification=flags if flag else None)
+    assert module.main(["add", run, "12", "astra=1/0/0"]) == 1
+    assert not module.YIELD.exists()
+    assert module.main(["add", run, "12"]) == 0
+    assert "unverified" in capsys.readouterr().out
+    attempt, = attempts(run)
+    assert attempt["active_s"] == 30 and not attempt["review"] and attempt["score"] is None
+
+
+def test_last_snapshot_uses_first_start_within_day_even_after_refresh(receipts, capsys):
+    _, create = receipts
+    early, late = "2026-12-11-z", "2026-12-11-a"
+    for run in (early, late):
+        create(run + "-astra-design", model="gpt-6.3-astra", score=None)
+        assert module.main(["add", run, "0"]) == 0
+    assert module.main(["add", early, "0"]) == 0
+    capsys.readouterr()
+    assert module.main(["summary", "--last", "1"]) == 0
+    out = capsys.readouterr().out
+    assert late in out and early not in out

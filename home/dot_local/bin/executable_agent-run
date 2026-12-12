@@ -5147,6 +5147,25 @@ def print_result(run, meta, result, as_json=False):
     if meta.get("error"):
         lines.append("error: " + worker(meta["error"]))
     if isinstance(result, dict):  # blockers before the summary, which may be long
+        findings = result.get("findings")
+        if (meta["lane"] == "audit" and meta["state"] == "blockers" and result.get("accepted") is True
+                and result.get("verdict") == "BLOCK" and isinstance(findings, list)):
+            blocking = [item for level in ("blocker", "major") for item in findings
+                        if isinstance(item, dict) and item.get("severity") == level]
+            if blocking:
+                count = len(blocking)
+                lines.append(f"{count} blocking finding{'s' if count != 1 else ''}"
+                             + (" (showing first 3)" if count > 3 else ""))
+                lines.append("For a descendant repair with the same range base, include this packet line:")
+                lines.append(f"Prior-Audit: {meta['run']}")
+                def brief(value, limit):
+                    raw = " ".join(worker(value).split()).encode(errors="replace")
+                    return raw[:limit].decode(errors="ignore") + ("…" if len(raw) > limit else "")
+                for item in blocking[:3]:
+                    location = brief(item.get("location", ""), 200)
+                    lines.append(f"  {item['severity']} {location}: {brief(item.get('claim', ''), 400)}")
+                    if item.get("counterexample"):
+                        lines.append(f"    counterexample: {brief(item['counterexample'], 350)}")
         blockers = result.get("blockers")
         lines.extend("blocker: " + worker(x) for x in (blockers if isinstance(blockers, list) else []))
         if result.get("summary"):
@@ -7468,6 +7487,12 @@ def accept(args, root):
         receipt.update(check=verdict, outcome="accepted" if failure is None else "rejected", reason=failure, at=now())
         atomic_json(run / "meta.json", meta)
         if failure is not None:
+            if verdict == "timeout" and receipt.get("staged_entries") is not None:
+                retry = f"agent-run accept {shell_path(args.run)} --into {shell_path(target)}"
+                if args.keep:
+                    retry += " --keep"
+                print(f"Inspect {shell_path(str(run / 'accept-check.log'))}. To recheck the same staged patch "
+                      f"with more time:\n  {retry} --check-timeout {args.check_timeout * 2:g}", file=sys.stderr)
             print(f"agent-run: {failure}\nPatch is still applied and staged. Either fix it, stage the fix, run "
                   f"`repo-check run` yourself and then `agent-run gc {meta['run']}`; or undo it:\n{recovery(paths)}",
                   file=sys.stderr)

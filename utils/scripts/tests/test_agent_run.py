@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import signal
 import socket
 import subprocess
@@ -17458,3 +17459,43 @@ def test_agent_quota_json_includes_raw_agy_buckets_unrounded(monkeypatch, capsys
     monkeypatch.setattr(quota.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "boom"))
     assert quota.main(["--json"]) == 0
     assert json.loads(capsys.readouterr().out)["agy"] == {"buckets": []}
+
+
+def test_blocked_audit_surfaces_repair_evidence_before_prose(tmp_path, capsys):
+    meta = {"run": "r1", "lane": "audit", "model": "astra", "state": "blockers",
+            "verification": {"issues": []}}
+    findings = [{"severity": level, "location": f"src/app.py:{num}",
+                 "claim": "Incorrect width\n\x1b[2J", "counterexample": "narrow window"}
+                for num, level in enumerate(("minor", "major", "blocker", "major", "major"), 1)]
+    data = {"verdict": "BLOCK", "accepted": True, "findings": findings, "summary": "prose" * 1000}
+    runner.print_result(tmp_path, meta, data)
+    text = capsys.readouterr().out
+    assert text.startswith("r1 blockers audit/astra\n") and len(text.encode()) <= 4001
+    assert "Prior-Audit: r1" in text and "4 blocking findings" in text
+    assert text.index("src/app.py:3") < text.index("src/app.py:2") < text.index("summary:")
+    assert "src/app.py:1" not in text and "src/app.py:5" not in text
+    assert "narrow window" in text and "\x1b" not in text
+    runner.print_result(tmp_path, meta, data, as_json=True)
+    assert json.loads(capsys.readouterr().out) == {"meta": meta, "result": data}
+    for lane, accepted, verdict in [("ask", True, "BLOCK"), ("audit", False, "BLOCK"), ("audit", True, "PASS")]:
+        runner.print_result(tmp_path, dict(meta, lane=lane), dict(data, accepted=accepted, verdict=verdict))
+        assert "Prior-Audit:" not in capsys.readouterr().out
+
+
+def test_accept_timeout_retry_hint_and_resumption(repo, environment, accept_worker):
+    run, meta = accept_worker
+    env, _ = environment
+    env.update(FAKE_CHECK_RESULT="TIMEOUT", FAKE_CHECK_EXIT="124")
+    command = ["accept", meta["run"], "--into", repo, "--keep"]
+    first = invoke(environment, *command)
+    assert first.returncode == 1 and "accept-check.log" in first.stderr
+    assert f"agent-run accept {meta['run']}" in first.stderr and "--keep" in first.stderr
+    assert "same staged patch" in first.stderr and "--no-check" not in first.stderr
+    tree = git(repo, "write-tree")
+    retry = shlex.split(next(line for line in first.stderr.splitlines() if line.startswith("  agent-run accept ")))
+    assert retry[1:] == ["accept", meta["run"], "--into", str(repo), "--keep", "--check-timeout", "1800"]
+    env.update(FAKE_CHECK_RESULT="PASS", FAKE_CHECK_EXIT="0", FAKE_CHECK_TIMEOUT="1800.0")
+    second = invoke(environment, *retry[1:])
+    assert second.returncode == 0 and "check: PASS" in second.stdout
+    assert tree == git(repo, "write-tree") and Path(meta["worktree"]).is_dir()
+    assert json.loads((run / "meta.json").read_text())["accept"]["outcome"] == "accepted"

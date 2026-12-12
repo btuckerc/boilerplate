@@ -1,6 +1,6 @@
 ---
 name: kvm
-description: A machine's BIOS/UEFI, boot menu or text console through a site's GL.iNet KVM (glkvm CLI) - firmware settings, a machine that won't boot or is off the network. Not the KVM's web UI.
+description: GL.iNet KVM (glkvm) for BIOS/UEFI, boot or offline console access. Excludes web UI.
 ---
 
 # KVM console (glkvm)

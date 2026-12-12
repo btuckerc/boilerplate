@@ -1,6 +1,6 @@
 ---
 name: shared-skills
-description: Onboard, update, validate or distribute shared skills across harnesses. Explicit requests only.
+description: Explicit requests to add, update, validate or distribute shared skills.
 ---
 
 # Shared skills

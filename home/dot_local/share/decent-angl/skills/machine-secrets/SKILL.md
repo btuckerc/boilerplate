@@ -1,6 +1,6 @@
 ---
 name: machine-secrets
-description: Add, rotate, read or materialize a machine secret from 1Password (op-secret), or enroll a host. Not Grok Bots items or general secret hygiene.
+description: 1Password machine secrets and host enrollment via op-secret. Excludes Grok Bots and general hygiene.
 ---
 
 # Machine secrets (1Password)

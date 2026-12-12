@@ -1,6 +1,6 @@
 ---
 name: web-data
-description: parallel-cli or firecrawl when native web search or read fall short - deep research, entity lists, monitoring, bot-walled pages, crawls, Alexandria data.
+description: Use parallel-cli or firecrawl when native search or reading falls short. Research, entities, monitoring, blocked pages, crawls or Alexandria.
 ---
 
 # Web data (Parallel, Firecrawl)

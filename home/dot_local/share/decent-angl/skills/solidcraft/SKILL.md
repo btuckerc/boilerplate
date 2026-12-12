@@ -1,6 +1,6 @@
 ---
 name: solidcraft
-description: Parametric 3D CAD with SolidCraft (solidcraft-cli, on nous) - model, change or check a part or assembly, export STEP, STL or 3MF for CAD or printing. Not slicing or driving a printer.
+description: Parametric CAD via SolidCraft on nous. Model or check parts and assemblies, export STEP, STL or 3MF. Excludes slicing and printing.
 ---
 
 # SolidCraft

@@ -346,6 +346,11 @@ plugins."local@test".enabled = false
             self.assertIn("Commit and push verified work without asking.", body)
             self.assertIn(f"You are the director ({role})", body)
             self.assertIn("Hand over a viewable deliverable", body)
+            self.assertIn("`release-gate`", body)
+            self.assertIn("`agent-run accept ID`", body)
+            self.assertIn("Never Sol", body)
+            # Compare rendered bytes on every host without downloading a tokenizer.
+            self.assertLessEqual(len(rendered.encode()), 3600, rel)
             if skill_line:
                 self.assertIn("When Tucker names a skill", body)
             else:

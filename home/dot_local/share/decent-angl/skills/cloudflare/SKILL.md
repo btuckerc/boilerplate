@@ -1,6 +1,6 @@
 ---
 name: cloudflare
-description: Cloudflare zones, DNS, Workers, R2, D1, KV, tunnels or any Cloudflare API task, via the cf CLI unless the project has a Wrangler config.
+description: Manage Cloudflare DNS, zones, Workers, R2, D1, KV, tunnels or API via cf or project Wrangler.
 ---
 
 # Cloudflare

@@ -492,3 +492,17 @@ def test_every_skill_frontmatter_parses_as_yaml():
         assert description[0] not in "-?:,[]{}#&*!|>%@`'\"", skill
         assert description.lower() not in {"true", "false", "yes", "no", "on", "off", "null", "~"}, skill
         assert not re.fullmatch(r"[-+]?[0-9.]+", description), skill
+
+
+def test_shared_prompt_sizes():
+    # These are UTF-8 byte budgets for the common entry points, not model token counts.
+    # Keep platform-specific procedures in linked references. Allow the catalog to grow.
+    home = Path(__file__).resolve().parents[2] / "home"
+    skills = home / "dot_local/share/decent-angl/skills"
+    headers = [p.read_text().split("---", 2)[1] for p in skills.glob("*/SKILL.md*")]
+    descriptions = [re.search(r"^description: (.*)$", h, re.M).group(1).encode() for h in headers
+                    if "disable-model-invocation: true" not in h]
+    assert descriptions and sum(map(len, descriptions)) <= 135 * len(descriptions)
+    for name, limit in (("omp-config", 5000), ("local-workers", 3000), ("decent-angl-config", 3400)):
+        assert (skills / name / "SKILL.md").stat().st_size <= limit, name
+    assert (home / "private_dot_omp/private_agent/RULES.md").stat().st_size <= 3000

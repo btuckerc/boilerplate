@@ -1,6 +1,6 @@
 ---
 name: nano-banana
-description: Generate or edit images - Google's Nano Banana 3 (nano-banana CLI, the default) or Ideogram 4.6 dev on nous (ideogram CLI, local, for precise keep-everything-else edits); text-to-image, reference or edit images, aspect ratio and size. Not for image analysis.
+description: Generate or edit images from text or references. Nano Banana 3 by default, local ideogram for precise edits. Excludes analysis.
 ---
 
 # Nano Banana 3 (`nano-banana`)

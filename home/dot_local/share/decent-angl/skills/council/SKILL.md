@@ -1,6 +1,6 @@
 ---
 name: council
-description: Independent review, design, research or artifact comparison. Only when Tucker explicitly requests or authorizes "council", "full council" or "Sol high council" (verbatim in a handoff counts). Never self-convene.
+description: Independent review, design or research only when Tucker authorizes council, full council or Sol high council directly or by verbatim handoff.
 argument-hint: "[seat names] [to N | +D] [what to review or decide]"
 ---
 

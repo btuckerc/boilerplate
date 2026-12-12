@@ -1,6 +1,6 @@
 ---
 name: post-check
-description: Check short public posts and public website copy for AI-writing tells before Tucker publishes. Not docs, commits, emails or chat replies.
+description: Check short public posts or website copy for AI tells before publication. Excludes docs, commits, emails and chat.
 argument-hint: "[draft text or file, plus the facts it is based on]"
 ---
 

@@ -410,6 +410,9 @@ if pathlib.Path(sys.argv[0]).name == "agy":
     (logs / "transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
     result = {"paths": [], "checks_run": [], "summary": "fake Neon consult", "blockers": []}
     out = {"conversation_id": conversation, "status": "SUCCESS", "structured_output": result, "usage": {"total_tokens": 3}}
+    if mode == "agy-read-denied":
+        out = {"conversation_id": conversation, "status": "SUCCESS", "denied_actions": [
+            {"action": "read_file", "display_name": "private name"}, {"action": "read_file"}]}
     errors = {"agy-error": {"error": "quota exhausted"},
               "agy-auth-error": {"error": "authentication failed or timed out"},
               "agy-invalid-grant": {"error": "oauth2: invalid_grant"},
@@ -5681,7 +5684,7 @@ def test_neon_signed_out_fails_before_quota_and_slot(environment, repo, lane):
     p = invoke(environment, *args, "--brief", brief, cwd=brief.parent)
     assert p.returncode == 1 and "agy is not signed in on" in p.stderr and "`agy login`" in p.stderr
     assert "(Error: not signed in): run `agy login`" in p.stderr and "antigravity login" not in p.stderr
-    assert ("`agent-run sol`" if lane == "neon" else "another --model") in p.stderr
+    assert ("`agent-run astra`" if lane == "neon" else "another --model") in p.stderr
     status = Path(env["FAKE_QUOTA_CALLED"] + ".status").read_text().splitlines()
     assert status == [f"out cwd={Path(env['HOME']).resolve()} child=1"]
     assert not Path(env["FAKE_CALLED"]).exists() and not Path(env["FAKE_QUOTA_CALLED"]).exists()
@@ -17263,6 +17266,7 @@ def test_worker_lane_help_uses_worker_models():
     assert f"{astra_id} ({astra_effort})" in runner.LANE_HELP["astra"]
     assert "strongest Codex implementer" in runner.LANE_HELP["astra"]
     assert "substantial or design-heavy work" in runner.LANE_HELP["astra"]
+    assert "failed Neon check" in runner.LANE_HELP["astra"] and "Neon" not in runner.LANE_HELP["sol"]
     assert f"{neon_id} ({neon_effort})" in runner.LANE_HELP["neon"]
     assert "the default implementer, works in its own worktree in agy's native harness" in runner.LANE_HELP["neon"]
 
@@ -17499,3 +17503,21 @@ def test_accept_timeout_retry_hint_and_resumption(repo, environment, accept_work
     assert second.returncode == 0 and "check: PASS" in second.stdout
     assert tree == git(repo, "write-tree") and Path(meta["worktree"]).is_dir()
     assert json.loads((run / "meta.json").read_text())["accept"]["outcome"] == "accepted"
+
+
+@pytest.mark.parametrize("lane", ["ask", "neon"])
+def test_neon_read_scope_and_private_preview_location(repo, environment, lane):
+    env, brief = environment
+    args = ["--model", "neon"] if lane == "ask" else []
+    env["FAKE_MODE"] = "agy-read-denied"
+    result = invoke(environment, lane, *args, "--repo", repo, "--brief", brief)
+    run, meta = last_run(environment)
+    assert result.returncode == 1 and meta["state"] == "unverified"
+    assert "read_file denied" in result.stdout and "private name" not in result.stdout
+    prompt = (run / "prompt.md").read_text()
+    assert f"$TMPDIR is {run / 'child/tmp'}" in prompt and "SKILL.md" in prompt
+    assert "return a blocker" in prompt and "previews" in prompt
+    assert str(meta["worktree"] or repo.resolve()) in prompt
+    assert "read_file(*)" not in meta["agy_launch"]["settings"]["permissions"]["allow"]
+    assert "read_file(/tmp)" not in meta["agy_launch"]["settings"]["permissions"]["allow"]
+    assert not (run / "result.json").exists()

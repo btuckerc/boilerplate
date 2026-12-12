@@ -3638,7 +3638,7 @@ def refuse_agy_signed_out(lane):
         return
     said = next((line.strip() for line in status.stderr.splitlines() if line.strip()), "")
     said = re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", said.split(";")[0])[:300]  # agy appends its own login command
-    other = "run `agent-run sol` instead" if lane == "neon" else "choose another --model"
+    other = "use `agent-run astra`" if lane == "neon" else "choose another --model"
     if status.returncode == 127 and said.startswith("agy:"):
         raise ValueError(f"{said}, or {other}")
     if status.returncode == 1 and any(marker in said.lower() for marker in AGY_SIGNED_OUT):
@@ -3930,6 +3930,9 @@ def verify_agy(run, meta):
     if any(marker in reported for marker in AGY_AUTH_ERRORS):
         issues.append(f"agy's sign-in on {socket.gethostname()} failed or expired: {AGY_LOGIN}")
     if "structured_output" not in data:
+        denied = data.get("denied_actions")
+        if isinstance(denied, list) and any(isinstance(d, dict) and d.get("action") == "read_file" for d in denied):
+            issues.append("agy read_file denied in headless mode. Check the brief's inputs and preview paths.")
         issues.append("agy structured_output absent")
     else:
         atomic_json(run / "result.json", data["structured_output"])
@@ -5772,6 +5775,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
         elif harness == "agy":
             readable = dict.fromkeys(str(refuse_agy_private(d)) for d in
                                      [*([] if lane == "neon" else [repo]), brief_path.parent, *getattr(args, "add_dir", [])])
+            scratch = child / "tmp"
             bounds = (f"in your worktree {cwd} and in $TMPDIR" if lane == "neon" else
                       f"in $TMPDIR (treat the repository {cwd} as read-only; cd there to run commands)")
             if network:
@@ -5779,7 +5783,14 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             else:
                 tools = (f"run_command runs in agy's sandbox with {AGY_URL_GRANT} granted. Write only {bounds}"
                          ": any other write is denied and voids your answer")
-            tail = ("\n" + tools + ".\nRepository and readable folders (absolute paths): " + ", ".join(readable) + "\n")
+            tail = (
+                "\n" + tools + ".\n"
+                f"$TMPDIR is {scratch}. Put generated previews there and read them by that absolute path. "
+                "A read outside the granted folders can end this headless run. Stay inside the named workspace "
+                "and readable folders, including for SKILL.md and evidence. Skip optional outside files. "
+                "If a required input is outside scope, return a blocker naming it.\n"
+                "Repository and readable folders (absolute paths): " + ", ".join(readable) + "\n"
+            )
             if len((prompt + tail).encode()) > MAX_AGY_PROMPT:
                 # agy takes the prompt only as an argument (Linux caps one at 128 KiB): point at the brief instead.
                 inline = "\nBrief:\n" + brief.decode()
@@ -5789,7 +5800,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
             if len(prompt.encode()) > MAX_AGY_PROMPT:
                 raise ValueError(f"neon prompt is over {MAX_AGY_PROMPT} bytes even without the brief; shorten the schema")
             atomic_bytes(run / "prompt.md", prompt.encode())
-            scratch = child / "tmp"
             scratch.mkdir()
             # Consults start in scratch. With --net, the prompt alone limits shell writes.
             workspace = Path(str(cwd)).resolve() if lane == "neon" else Path(str(scratch)).resolve()
@@ -7694,9 +7704,9 @@ def nonnegative(value):
 
 LANE_HELP = {
     "sol": f"{WORKER_MODELS['sol'][0]} ({WORKER_MODELS['sol'][1]}) implements in its own worktree and returns "
-           "result.patch: when agent-run refuses Neon or Neon failed the check",
+           "result.patch",
     "astra": f"{WORKER_MODELS['astra'][0]} ({WORKER_MODELS['astra'][1]}), the strongest Codex implementer, "
-             "implements in its own worktree and returns result.patch: for substantial or design-heavy work",
+             "implements in its own worktree and returns result.patch: for substantial or design-heavy work, or a failed Neon check",
     "neon": f"{WORKER_MODELS['neon'][0]} ({WORKER_MODELS['neon'][1]}), the default implementer, works in its own "
             "worktree in agy's native harness (sandboxed web access by default, --net for host commands), "
             "runs the acceptance check itself and returns result.patch",

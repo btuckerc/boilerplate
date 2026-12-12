@@ -664,6 +664,9 @@ if path := os.environ.get("FAKE_CHECK_FIXED_FILE"):
     verdict = "PASS" if (target / path).read_bytes() == b"fixed\n" else "FAIL"
 if verdict != "NONE":
     print("check stdout", flush=True)
+    if os.environ.get("FAKE_VERBOSE_CHECK"):
+        print("routine test progress\n" * 700, flush=True)
+        print("suite summary", flush=True)
     print("check stderr", file=sys.stderr, flush=True)
 if marker := os.environ.get("FAKE_CHECK_CHILD"):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -722,6 +725,28 @@ def test_accept_applies_checks_with_director_environment_and_gcs(repo, environme
     assert git(repo, "rev-parse", "HEAD").decode().strip() == meta["base"]
     assert b"untracked.txt" in git(repo, "diff", "--cached", "--name-only")
     assert not git(repo, "diff")
+
+
+@pytest.mark.parametrize("harness,verdict", [("claude", "PASS"), ("claude", "FAIL"), ("plain", "PASS")])
+def test_verbose_accept_shortens_only_director_success(repo, environment, accept_worker, harness, verdict):
+    run, meta = accept_worker
+    env, _ = environment
+    for key in ("CLAUDE_CODE_SESSION_ID", "PI_SESSION_FILE", "CODEX_THREAD_ID",
+                "AGENT_RUN_PARENT", "ANTIGRAVITY_CONVERSATION_ID"):
+        env.pop(key, None)
+    if harness == "claude":
+        env["CLAUDE_CODE_SESSION_ID"] = "session"
+    env.update(FAKE_VERBOSE_CHECK="1", FAKE_CHECK_RESULT=verdict)
+    result = invoke(environment, "accept", meta["run"])
+    log = (run / "accept-check.log").read_text()
+    assert result.returncode == (0 if verdict == "PASS" else 1)
+    assert log.count("routine test progress") == 700
+    assert f"check: {verdict}" in result.stdout and "suite summary" in result.stdout
+    if harness == "claude" and verdict == "PASS":
+        assert str(run / "accept-check.log") in result.stdout
+        assert len(result.stdout) < 4096 and "staged, not committed" in result.stdout
+    else:
+        assert result.stdout.startswith(log)
 
 
 @pytest.mark.parametrize("exit_code", ["1", "7"])

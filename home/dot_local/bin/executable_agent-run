@@ -7239,6 +7239,22 @@ def export_staged_tree(target, tree, destination):
             raise ValueError(f"archive symlink escapes candidate: {path.relative_to(destination)!s}")
 
 
+def finish_check_output(log, path, sent, passed, out):
+    """Bound noisy successful checks in agent context. The saved log is always complete."""
+    size = log.tell()
+    if size == sent:
+        return
+    log.seek(sent)
+    if passed and size > 4096:
+        # Stop at line boundaries. Keep the final status and link the complete run.
+        prefix = log.read(1024 - sent).rpartition(b"\n")[0]
+        log.seek(-2048, os.SEEK_END)
+        log.readline()
+        out.write(prefix + f"\n[check output shortened, full log: {path}]\n".encode(errors="replace"))
+    shutil.copyfileobj(log, out)
+    out.flush()
+
+
 def accept(args, root):
     def repo_check(env):
         sibling = Path(__file__).absolute().with_name("repo-check")
@@ -7288,6 +7304,11 @@ def accept(args, root):
             log_path = run / "accept-check.log"
             atomic_bytes(log_path, b"")
             log = check.enter_context(atomic_stream(log_path))
+            compact = not sys.stdout.isatty() and (parent_identity(os.environ)["harness"] != "none"
+                                                   or os.environ.get("CODEX_THREAD_ID"))
+            sent, passed = 0, False
+            if compact:
+                check.callback(lambda: finish_check_output(log, shell_path(str(log_path)), sent, passed, sys.stdout.buffer))
             ready = check.enter_context(selectors.DefaultSelector())
             with subprocess.Popen(command, cwd=snapshot, stdout=subprocess.PIPE, env=env,
                                   stderr=subprocess.STDOUT, start_new_session=True) as proc:
@@ -7303,8 +7324,12 @@ def accept(args, root):
                             break
                         log.write(chunk)
                         log.flush()
-                        sys.stdout.buffer.write(chunk)
-                        sys.stdout.buffer.flush()
+                        # Stream complete early lines. Once a chunk is deferred,
+                        # replay from the log so no split UTF-8 or omitted bytes leak through.
+                        if not compact or (sent + len(chunk) == log.tell() <= 1024 and chunk.endswith(b"\n")):
+                            sys.stdout.buffer.write(chunk)
+                            sys.stdout.buffer.flush()
+                            sent = log.tell()
                         complete, newline, tail = chunk.rpartition(b"\n")
                         if newline:
                             _, earlier, final = complete.rpartition(b"\n")
@@ -7336,6 +7361,7 @@ def accept(args, root):
                 return "timeout" if code == 124 else "fail"
             if {"pass": 0, "timeout": 124, "none": 0, "error": 2}.get(verdict) != code:
                 raise RuntimeError(f"repo-check returned an invalid result (exit {code})")
+            passed = verdict == "pass"
             return verdict
 
     def shell_path(path):
@@ -7814,7 +7840,9 @@ def main(argv=None):
         else:
             sub.add_argument("run")
     sub = subs.add_parser("accept", help=LANE_HELP["accept"],
-                          description="Stage a reviewed worker patch and run repo-check. Accept never commits.")
+                          description="Stage a reviewed worker patch and run repo-check. Accept never commits. "
+                                      "In a noninteractive director, long passing logs are shortened. "
+                                      "The complete output stays in accept-check.log.")
     sub.add_argument("run", metavar="ID")
     sub.add_argument("--into", metavar="DIR", help="target Git worktree (default: the recorded repository)")
     sub.add_argument("--no-check", action="store_true", help="skip repo-check")

@@ -1,0 +1,177 @@
+"""No SSH or actual service calls. Simulate clock changes, errors, drift and live checks."""
+from datetime import datetime, timezone
+import io
+import json
+from pathlib import Path
+import runpy
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[3]
+health = runpy.run_path(str(ROOT / "home/dot_local/bin/executable_nous-fleet-health"))
+main = health["main"]
+env = main.__globals__
+NOW = 1797000000
+HOSTS = ("macbook", "macmini", "omarchy", "nous")
+
+
+def stamp(age=0):
+    return datetime.fromtimestamp(NOW - age * 3600, timezone.utc).isoformat()
+
+
+def probes():
+    for name in HOSTS:
+        if name == "omarchy":
+            yield {"machine": name, "unavailable": True, "issues": ["unreachable"]}
+            continue
+        pins = {key: dict(ok=True, source="1.2.3", applied="1.2.3", binary="1.2.3", version_ok=True)
+                for key in ("codex", "claude", "omp", "chezmoi", "antigravity")}
+        issues = []
+        if name == "nous":
+            pins["antigravity"].update(ok=False, binary="1.2.4")
+            issues.append(env["AGY"])
+        yield {"machine": name, "issues": issues, "checked_at": stamp(), "pins": pins, "sync": "private details"}
+
+
+def records():
+    data = {}
+    for job in (*env["JOBS"], "nous-fleet-health"):
+        data[job + ".timer"] = dict(LoadState="loaded", ActiveState="active")
+        data[job + ".service"] = dict(LoadState="loaded", ActiveState="inactive", Result="success",
+                                     ExecMainExitTimestamp="Thu 2026-12-10 22:40:00 UTC")
+    return data
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    inv, cache = tmp_path / "fleet.json", tmp_path / "state/health.json"
+    inv.write_text(json.dumps(dict(hosts=[dict(id=h) for h in HOSTS])))
+    collect = Mock(return_value=list(probes()))
+    units = records()
+    for job in env["JOBS"]:
+        units[job + ".service"]["ExecMainExitTimestamp"] = datetime.fromtimestamp(
+            NOW-86400, timezone.utc).strftime("%a %Y-%m-%d %H:%M:%S UTC")
+    for key, value in dict(INVENTORY=inv, CACHE=cache, collect=collect, units=lambda: units,
+                           time=SimpleNamespace(time=lambda: NOW), local_checks=lambda *a: None).items():
+        monkeypatch.setitem(env, key, value)
+    return cache, inv, collect, units
+
+
+def test_hourly_snapshot_is_private_and_live_mode_does_not_replace_it(setup, capsys):
+    cache, inv, collect, units = setup
+    assert main(["--refresh"]) == 0
+    assert cache.stat().st_mode & 0o777 == 0o600
+    assert "private details" not in cache.read_text()
+    before = cache.read_bytes()
+    assert main(["--check"]) == 0
+    assert capsys.readouterr().out == ""
+    collect.assert_called_once()
+    assert main([]) == 0
+    text = capsys.readouterr().out
+    assert "hourly sample" in text and "omarchy" in text and "install pin 1.2.3" in text
+    collect.return_value[0]["issues"].append("missing backup")
+    assert main(["--live", "--check"]) == 1
+    assert "macbook · missing backup" in capsys.readouterr().out
+    assert cache.read_bytes() == before
+    assert collect.call_count == 2
+
+
+@pytest.mark.parametrize("cause", ["age", "future", "bad", "missing", "partial", "mismatch", "stale_remote",
+                                  "missing_pin", "updater_failed", "different_inventory", "bad_version"])
+def test_invalid_cache_or_failed_update_reprobes(setup, cause):
+    cache, inv, collect, units = setup
+    assert main(["--refresh"]) == 0
+    snapshot = json.loads(cache.read_text())
+    if cause == "age":
+        snapshot["start"] = NOW - 7201
+    elif cause == "future":
+        snapshot["start"] = NOW + 1
+    elif cause == "partial":
+        snapshot["rows"].pop()
+    elif cause == "mismatch":
+        snapshot["rows"][0]["machine"] = "macmini"
+    elif cause == "stale_remote":
+        snapshot["rows"][0]["checked_at"] = stamp(3)
+    elif cause == "missing_pin":
+        del snapshot["rows"][0]["pins"]["claude"]
+    elif cause == "updater_failed":
+        units["nous-fleet-health.service"]["Result"] = "timeout"
+    elif cause == "different_inventory":
+        inv.write_text(inv.read_text() + "\n")
+    elif cause == "bad_version":
+        snapshot["rows"][0]["pins"]["omp"]["binary"] = None
+    cache.write_text(json.dumps(snapshot) if cause != "bad" else "{")
+    if cause == "missing":
+        cache.unlink()
+    assert main(["--check"]) == 0
+    assert collect.call_count == 2
+
+
+def test_failed_probe_does_not_renew_evidence_or_hide_faults(setup, capsys):
+    cache, inv, collect, units = setup
+    assert main(["--refresh"]) == 0
+    before = cache.stat().st_ino
+    collect.side_effect = OSError
+    assert main(["--refresh"]) == 2
+    assert cache.stat().st_ino == before
+    units["nous-git-mirror.service"]["Result"] = "exit-code"
+    units["nous-disk-hygiene.timer"]["ActiveState"] = "inactive"
+    units["vision-offsite-backup.service"]["ExecMainExitTimestamp"] = "Mon 2026-01-05 10:00:00 UTC"
+    assert main(["--live", "--check"]) == 1
+    output = capsys.readouterr().out
+    assert all(s in output for s in ["mirror failed", "hygiene.timer inactive", "backup overdue", "UNKNOWN"])
+
+
+def test_required_host_and_malformed_live_records_never_pass(setup):
+    cache, inv, collect, units = setup
+    collect.return_value[0] = dict(machine="macbook", unavailable=True, issues=["unreachable"])
+    assert main(["--check"]) == 2
+    collect.return_value[0] = dict(machine="macbook", issues=[], pins={})
+    assert main(["--refresh"]) == 2
+    assert not cache.exists()
+    inv.write_text('{"hosts":[{"id":"nous"}]}')
+    assert main(["--check"]) == 2
+
+
+@pytest.mark.parametrize("change", [dict(applied="1.2.0"), dict(binary=None), dict(binary="1.2.0"),
+                                    dict(binary="bad"), dict(version_ok=False)])
+def test_only_successful_self_update_can_be_advisory(setup, change):
+    setup[2].return_value[-1]["pins"]["antigravity"].update(change)
+    assert main(["--check"]) == 1
+
+
+def test_local_probes_and_thresholds(tmp_path, monkeypatch):
+    (tmp_path / "latest/vision-db").mkdir(parents=True)
+    (tmp_path / "last-ok").write_text(stamp(26))
+    source = tmp_path / "latest/vision-db/last-ok"
+    source.write_text(stamp(27))
+    monkeypatch.setitem(env, "VISION", tmp_path)
+    monkeypatch.setattr(env["os"].path, "ismount", lambda p: True)
+    monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=135 * 2**30))
+    state = SimpleNamespace(stdout="active\ninactive\ninactive\n")
+    monkeypatch.setattr(env["subprocess"], "run", lambda *a, **kw: state)
+    def fetch(url, timeout):
+        stream = io.BytesIO(b"" if url.endswith("health") else b'{"data":[{"id":"model"}]}')
+        stream.status = 200
+        return stream
+    monkeypatch.setitem(env, "urlopen", fetch)
+    bad, missing = [], []
+    health["local_checks"](NOW, bad, missing)
+    assert not bad and not missing
+    source.write_text(stamp(28))
+    monkeypatch.setattr(env["os"].path, "ismount", lambda p: p != "/srv/workspaces")
+    monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=134 * 2**30))
+    state.stdout = "inactive\nactive\ninactive\n"
+    fetch = Mock(side_effect=OSError)
+    monkeypatch.setitem(env, "urlopen", fetch)
+    health["local_checks"](NOW, bad, missing)
+    assert len(bad) == 3 and not missing
+    assert any("database" in f for f in bad) and any("unmounted" in f for f in bad)
+    fetch.assert_not_called()
+    state.stdout = "active\ninactive\ninactive\n"
+    source.unlink()
+    health["local_checks"](NOW, [], missing)
+    assert len(missing) == 2 and "inference" in missing[-1]

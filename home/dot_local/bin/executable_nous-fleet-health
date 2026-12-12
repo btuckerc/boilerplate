@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Check Nous live. Refresh fleet evidence hourly or probe on a cache miss."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import urlopen
+
+
+INVENTORY = Path.home() / ".config/decent-angl/fleet.json"
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "nous-fleet"
+CACHE = STATE / "health.json"
+JOBS = ("nous-git-mirror", "nous-disk-hygiene", "vision-offsite-backup")
+VISION = Path("/srv/models/backups/vision")
+MAX_AGE = 2 * 3600
+AGY = "antigravity source/applied/binary differ or binary unavailable"
+ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, subprocess.SubprocessError)
+
+
+def collect():
+    return json.loads(subprocess.check_output(
+        [Path.home() / ".local/bin/decent-angl-doctor", "--fleet", "--json"], timeout=110))
+
+
+def store(snapshot):
+    CACHE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=CACHE.parent, delete=False, mode="w") as f:
+        try:
+            json.dump(snapshot, f, allow_nan=False)
+            f.close()
+            os.replace(f.name, CACHE)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def timestamp(value):
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        raise ValueError("Missing timezone")
+    return stamp.timestamp()
+
+
+def validate(snapshot, digest, hosts, now):
+    if (not isinstance(snapshot, dict) or snapshot["inventory"] != digest or type(snapshot["start"]) not in (int, float)
+            or not 0 <= now - snapshot["start"] <= MAX_AGE):
+        raise ValueError("Stale snapshot or new inventory")
+    rows = snapshot["rows"]
+    if not isinstance(rows, list) or [r["machine"] for r in rows] != hosts:
+        raise ValueError("Incomplete host coverage")
+    for row in rows:
+        if not isinstance(row["issues"], list) or not all(isinstance(i, str) and i for i in row["issues"]):
+            raise ValueError("Invalid issues")
+        if "unavailable" in row:
+            if row["unavailable"] is not True or not row["issues"]:
+                raise ValueError("Invalid unavailable host")
+            continue
+        # Bound remote clock skew without allowing the remote clock to extend the cache lifetime.
+        if not snapshot["start"] - 60 <= timestamp(row["checked_at"]) <= min(now, snapshot["start"] + 110) + 60:
+            raise ValueError("Invalid probe time")
+        pins = row["pins"]
+        if not isinstance(pins, dict) or not {"codex", "claude", "omp", "chezmoi", "antigravity"} <= pins.keys():
+            raise ValueError("Incomplete tool inventory")
+        for name, pin in pins.items():
+            if not isinstance(pin, dict) or type(pin.get("ok")) is not bool:
+                raise ValueError("Missing tool status")
+            if pin["ok"] and (not pin.get("binary") or pin.get("source") != pin.get("binary")
+                              or pin.get("applied") != pin.get("binary")):
+                raise ValueError("Inconsistent tool versions")
+            if not pin["ok"] and not any(i.startswith(name + " ") for i in row["issues"]):
+                raise ValueError("Missing tool issue")
+
+
+def fleet(live=False, refresh=False):
+    config = INVENTORY.read_bytes()
+    hosts = [h["id"] for h in json.loads(config)["hosts"]]
+    if not {"nous", "macbook", "macmini"} <= set(hosts) or len(hosts) != len(set(hosts)):
+        raise ValueError("Missing or duplicate fleet members")
+    digest = hashlib.sha256(config).hexdigest()
+    if not live and not refresh:
+        try:
+            snapshot = json.loads(CACHE.read_bytes())
+            validate(snapshot, digest, hosts, time.time())
+            return snapshot, True
+        except ERRORS:
+            pass
+    start = time.time()
+    # Do not retain workstation details, repository state, or raw command output.
+    keys = ("machine", "issues", "checked_at", "pins", "unavailable")
+    rows = [{k: item[k] for k in keys if k in item} for item in collect()]
+    snapshot = {"inventory": digest, "start": start, "rows": rows}
+    validate(snapshot, digest, hosts, time.time())
+    if refresh:
+        store(snapshot)
+    return snapshot, False
+
+
+def self_updated(pin):
+    # The Antigravity pin is a fresh-install version. Only a newer working binary is informational.
+    source, binary = pin.get("source"), pin.get("binary")
+    return (pin.get("version_ok") is True and pin.get("applied") == source
+            and all(isinstance(v, str) and re.fullmatch(r"\d+\.\d+\.\d+", v) for v in (source, binary))
+            and tuple(map(int, binary.split("."))) > tuple(map(int, source.split("."))))
+
+
+def classify(rows):
+    faults, unknown, notes = [], [], []
+    for item in rows:
+        host = item["machine"]
+        if item.get("unavailable"):
+            optional = host == "omarchy" and item["issues"] == ["unreachable"]
+            (notes if optional else unknown).append(f"{host} · {item['issues'][0]}")
+            continue
+        for issue in item["issues"]:
+            pin = item["pins"]["antigravity"]
+            if issue == AGY and self_updated(pin):
+                notes.append(f"{host} · antigravity {pin['binary']} (install pin {pin['source']})")
+            else:
+                faults.append(f"{host} · {issue}")
+    return faults, unknown, notes
+
+
+def units():
+    fields = "Id,LoadState,ActiveState,Result,ExecMainExitTimestamp,ExecMainStartTimestamp"
+    names = [f"{job}.{kind}" for job in JOBS for kind in ("timer", "service")]
+    output = subprocess.check_output(["systemctl", "--user", "show", "-p", fields, *names,
+                                      "nous-fleet-health.timer", "nous-fleet-health.service"],
+                                     env=dict(os.environ, LC_ALL="C", TZ="UTC"), text=True, timeout=5)
+    records = [dict(line.split("=", 1) for line in block.splitlines()) for block in output.strip().split("\n\n")]
+    return {u["Id"]: u for u in records}
+
+
+def job_checks(records, now, faults, unknown):
+    for name in (*JOBS, "nous-fleet-health"):
+        timer = records.get(name + ".timer", {})
+        if timer.get("LoadState") != "loaded" or timer.get("ActiveState") != "active":
+            faults.append(f"{name}.timer inactive")
+        if name == "nous-fleet-health":
+            continue
+        service = records.get(name + ".service", {})
+        if service.get("LoadState") != "loaded":
+            unknown.append(f"{name} unavailable")
+        elif service.get("Result") != "success" or service.get("ActiveState") == "failed":
+            faults.append(f"{name} failed")
+        else:
+            running = service.get("ActiveState") in ("activating", "active")
+            field = "ExecMainStartTimestamp" if running else "ExecMainExitTimestamp"
+            try:
+                stamp = datetime.strptime(service[field], "%a %Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+                if not 0 <= now - stamp.timestamp() <= (4 if running else 27) * 3600:
+                    faults.append(f"{name} running too long" if running else f"{name} overdue")
+            except ERRORS:
+                unknown.append(f"{name} timestamp unavailable")
+
+
+def local_checks(now, faults, unknown):
+    for mount, limit in (("/", 15), ("/srv/models", 135), ("/srv/workspaces", 60)):
+        try:
+            if not os.path.ismount(mount):
+                faults.append(f"{mount} unmounted")
+            elif shutil.disk_usage(mount).free < limit * 2**30:
+                faults.append(f"{mount} below {limit} GiB free")
+        except OSError:
+            unknown.append(f"{mount} capacity unavailable")
+    for name, relative, hours in (("copy", "last-ok", 26), ("database", "latest/vision-db/last-ok", 27)):
+        try:
+            if not 0 <= now - timestamp((VISION / relative).read_text().strip()) <= hours * 3600:
+                faults.append(f"Vision {name} timestamp out of range")
+        except ERRORS:
+            unknown.append(f"Vision {name} timestamp unavailable")
+    try:
+        active = subprocess.run(["systemctl", "is-active", "llama.service", "llama-yield-gpu.service",
+                                 "llama-placeholder.service"], text=True, capture_output=True, timeout=5)
+        server, lease, placeholder = active.stdout.splitlines()
+        if "active" in (lease, placeholder):
+            return
+        if server != "active":
+            faults.append("llama.service inactive")
+            return
+        with urlopen("http://127.0.0.1:8080/health", timeout=3) as response:
+            body = response.read()
+            if response.status != 200 or (body and json.loads(body).get("status") != "ok"):
+                faults.append("inference unhealthy")
+        with urlopen("http://127.0.0.1:8080/v1/models", timeout=3) as response:
+            models = json.load(response)["data"]
+            if not (response.status == 200 and isinstance(models, list) and models
+                    and all(isinstance(m.get("id"), str) and m["id"].strip() for m in models)):
+                faults.append("no usable inference model")
+    except ERRORS:
+        unknown.append("inference service or model inventory unavailable")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--refresh", action="store_true", help="probe all hosts and atomically refresh stored evidence")
+    mode.add_argument("--live", action="store_true", help="probe all hosts now without changing the hourly snapshot")
+    parser.add_argument("--check", action="store_true", help="only print faults (exit 1) and missing coverage (exit 2)")
+    args = parser.parse_args(argv)
+    quiet = args.check or args.refresh
+    faults, unknown, notes = [], [], []
+    live = args.live
+    try:
+        records = units()
+        job_checks(records, time.time(), faults, unknown)
+        service = records.get("nous-fleet-health.service", {})
+        if service.get("Result") != "success" or records.get("nous-fleet-health.timer", {}).get("ActiveState") != "active":
+            live = True
+    except ERRORS:
+        unknown.append("user service status unavailable")
+        live = True
+    try:
+        snapshot, cached = fleet(live, args.refresh)
+        bad, missing, notes = classify(snapshot["rows"])
+        faults.extend(bad)
+        unknown.extend(missing)
+        if not quiet:
+            age = int((time.time() - snapshot["start"]) / 60)
+            source = f"hourly sample · {age} min old" if cached else "live probes"
+            print(f"{len(snapshot['rows'])} hosts · {source} · local jobs, storage and inference live")
+    except ERRORS:
+        unknown.append("fleet probe unavailable or invalid")
+    local_checks(time.time(), faults, unknown)
+    for group, title in ((faults, "FAULT"), (unknown, "UNKNOWN"), ([] if quiet else notes, "INFO")):
+        for entry in group:
+            print(title, "".join(c if c.isprintable() else " " for c in entry)[:500])
+    return 1 if faults else 2 if unknown else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

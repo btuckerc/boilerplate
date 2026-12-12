@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Nous jobs and inference and refresh the fleet snapshot
+
+[Service]
+Type=oneshot
+TimeoutStartSec=150
+ExecStart=%h/.local/bin/nous-fleet-health --refresh
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+Nice=15
+IOSchedulingClass=idle

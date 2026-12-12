@@ -48,7 +48,7 @@ def timestamp(value):
     return stamp.timestamp()
 
 
-def validate(snapshot, digest, hosts, now):
+def validate(snapshot, digest, hosts, now, appliances):
     if (not isinstance(snapshot, dict) or snapshot["inventory"] != digest or type(snapshot["start"]) not in (int, float)
             or not 0 <= now - snapshot["start"] <= MAX_AGE):
         raise ValueError("Stale snapshot or new inventory")
@@ -58,6 +58,13 @@ def validate(snapshot, digest, hosts, now):
     for row in rows:
         if not isinstance(row["issues"], list) or not all(isinstance(i, str) and i for i in row["issues"]):
             raise ValueError("Invalid issues")
+        if row["machine"] in appliances:
+            if row.get("role") != "inference" or type(row.get("ssh_ok")) is not bool or "unavailable" in row:
+                raise ValueError("Incomplete inference probe")
+            if not row["issues"] and (not row["ssh_ok"] or row.get("ready") is not True):
+                raise ValueError("Missing inference evidence")
+        elif "role" in row:
+            raise ValueError("Unexpected device role")
         if "unavailable" in row:
             if row["unavailable"] is not True or not row["issues"]:
                 raise ValueError("Invalid unavailable host")
@@ -65,6 +72,8 @@ def validate(snapshot, digest, hosts, now):
         # Bound remote clock skew without allowing the remote clock to extend the cache lifetime.
         if not snapshot["start"] - 60 <= timestamp(row["checked_at"]) <= min(now, snapshot["start"] + 110) + 60:
             raise ValueError("Invalid probe time")
+        if row["machine"] in appliances:
+            continue
         pins = row["pins"]
         if not isinstance(pins, dict) or not {"codex", "claude", "omp", "chezmoi", "antigravity"} <= pins.keys():
             raise ValueError("Incomplete tool inventory")
@@ -80,23 +89,34 @@ def validate(snapshot, digest, hosts, now):
 
 def fleet(live=False, refresh=False):
     config = INVENTORY.read_bytes()
-    hosts = [h["id"] for h in json.loads(config)["hosts"]]
+    inventory = json.loads(config)["hosts"]
+    hosts = [h["id"] for h in inventory]
+    # The doctor checks Nous locally, even though it serves inference. Only
+    # remote appliances use the service/model probe instead of tool pins.
+    appliances = {h["id"] for h in inventory if h.get("role") == "inference" and h["id"] != "nous"}
     if not {"nous", "macbook", "macmini"} <= set(hosts) or len(hosts) != len(set(hosts)):
         raise ValueError("Missing or duplicate fleet members")
     digest = hashlib.sha256(config).hexdigest()
     if not live and not refresh:
         try:
             snapshot = json.loads(CACHE.read_bytes())
-            validate(snapshot, digest, hosts, time.time())
+            validate(snapshot, digest, hosts, time.time(), appliances)
             return snapshot, True
         except ERRORS:
             pass
     start = time.time()
     # Do not retain workstation details, repository state, or raw command output.
     keys = ("machine", "issues", "checked_at", "pins", "unavailable")
-    rows = [{k: item[k] for k in keys if k in item} for item in collect()]
+    rows = []
+    for item in collect():
+        row = {k: item[k] for k in keys if k in item}
+        if item.get("role") == "inference":
+            row.update(role="inference", ssh_ok=item.get("ssh_ok"),
+                       ready=(list(item.get("services", {}).values()).count("active") == 1
+                              and isinstance(item.get("models"), list) and bool(item["models"])))
+        rows.append(row)
     snapshot = {"inventory": digest, "start": start, "rows": rows}
-    validate(snapshot, digest, hosts, time.time())
+    validate(snapshot, digest, hosts, time.time(), appliances)
     if refresh:
         store(snapshot)
     return snapshot, False
@@ -114,6 +134,10 @@ def classify(rows):
     faults, unknown, notes = [], [], []
     for item in rows:
         host = item["machine"]
+        if item.get("role") == "inference":
+            group = faults if item["ssh_ok"] else unknown
+            group.extend(f"{host} · {issue}" for issue in item["issues"])
+            continue
         if item.get("unavailable"):
             optional = host == "omarchy" and item["issues"] == ["unreachable"]
             (notes if optional else unknown).append(f"{host} · {item['issues'][0]}")

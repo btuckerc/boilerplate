@@ -175,3 +175,37 @@ def test_local_probes_and_thresholds(tmp_path, monkeypatch):
     source.unlink()
     health["local_checks"](NOW, [], missing)
     assert len(missing) == 2 and "inference" in missing[-1]
+
+@pytest.mark.parametrize("outcome", ["healthy", "http", "ssh", "both"])
+def test_remote_inference_preserves_coverage_and_uses_cache(setup, outcome, capsys):
+    cache, inv, collect, units = setup
+    hosts = json.loads(inv.read_text())["hosts"]
+    hosts[-1]["role"] = "inference"  # Nous remains the local workstation probe.
+    hosts.append({"id": "compute", "role": "inference"})
+    inv.write_text(json.dumps({"hosts": hosts}))
+    probe = {"machine": "compute", "role": "inference", "checked_at": stamp(), "ssh_ok": True,
+             "services": {"inference": "active"}, "models": [{"id": "private-model"}],
+             "inference_url": "private-host", "issues": []}
+    if outcome in ("ssh", "both"):
+        probe = dict(machine="compute", role="inference", checked_at=stamp(),
+                     ssh_ok=False, issues=["SSH or inference host inspection failed"])
+    if outcome == "http":
+        probe.pop("models")
+        probe["issues"].append("inference HTTP health or model inventory unavailable")
+    if outcome == "both":
+        collect.return_value[0]["issues"].append("unrelated fault")
+    collect.return_value.append(probe)
+    code = {"healthy": 0, "http": 1, "ssh": 2, "both": 1}[outcome]
+    assert main(["--refresh"]) == code
+    assert "private-" not in cache.read_text()
+    assert main(["--check"]) == code
+    text = capsys.readouterr().out
+    assert ("FAULT compute" in text) == (outcome == "http")
+    assert ("UNKNOWN compute" in text) == (outcome in ("ssh", "both"))
+    assert ("FAULT macbook" in text) == (outcome == "both")
+    collect.assert_called_once()
+    state = json.loads(cache.read_text())
+    state["rows"][0] = dict(state["rows"][-1], machine="macbook")
+    cache.write_text(json.dumps(state))
+    assert main(["--check"]) == code
+    assert collect.call_count == 2

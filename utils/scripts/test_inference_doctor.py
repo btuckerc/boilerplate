@@ -127,3 +127,16 @@ class InferenceDoctorTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_retired_global_rules_flag_only_managed_templates(tmp_path):
+    check = report.__globals__["retired_instructions"]
+    for rel in (".codex", ".omp/agent"):
+        (tmp_path / rel).mkdir(parents=True)
+        (tmp_path / rel / "AGENTS.md").write_text("# Personal notes\n")
+    (tmp_path / "AGENTS.md").write_text("# Global Agent Instructions\n\nShared agent state is managed with chezmoi.\n")
+    assert not check(tmp_path)
+    for rel in (".codex", ".omp/agent"):
+        (tmp_path / rel / "AGENTS.md").write_text((tmp_path / "AGENTS.md").read_text() + "private text\n")
+    issues = check(tmp_path)
+    assert len(issues) == 2 and all("private text" not in message for message in issues)
+    assert all(any(rel in message for message in issues) for rel in (".codex", ".omp/agent"))

@@ -135,6 +135,23 @@ def tool_pins(repo, user, agent_host):
         return dict(pool.map(version_for, selected))
 
 
+def retired_instructions(home):
+    # The old global templates left management in September. A clean chezmoi
+    # diff cannot detect copies still visible to an agent on an older host.
+    marker = b"# Global Agent Instructions\n\nShared agent state is managed with chezmoi.\n"
+    issues = []
+    for name in (".codex/AGENTS.md", ".omp/agent/AGENTS.md"):
+        path = home / name
+        try:
+            if path.is_file():
+                with path.open("rb") as src:
+                    if src.read(len(marker)) == marker:
+                        issues.append(f"retired shared instructions still present in ~/{name}")
+        except OSError:
+            issues.append(f"could not inspect ~/{name}")
+    return issues
+
+
 def local_report():
     user = Path.home()
     repo = Path(os.environ.get("DECENT_ANGL_REPO_ROOT", user / "src/boilerplate"))
@@ -208,6 +225,7 @@ def local_report():
             services[unit] = {"active": code == 0}
     backups = backup_jobs(state)
     issues = backup_issues(backups, datetime.now(timezone.utc), freshness=not agent_host)
+    issues.extend(retired_instructions(user))
     if not sync["status_ok"]:
         issues.append("sync status unavailable")
     for key in ("dirty", "live_drift", "pending"):

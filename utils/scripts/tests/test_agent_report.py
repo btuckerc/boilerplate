@@ -268,3 +268,52 @@ def test_checkout_lookup_reused_only_within_one_report(report_env, monkeypatch):
     (repo.parent / ".git").mkdir(parents=True)
     assert module["report"](*args)["projects"]["app"]["runs_by_lane"]["ask"] == 15
     assert calls == [repo, repo]
+
+
+def test_historical_index_invalidates_on_meta_result_and_window_changes(report_env, monkeypatch):
+    import runpy
+    home, root = report_env
+    receipt(root, "old", home / "src/product-name", "ask", 1, age=10)
+    receipt(root, "review", home / "src/product-name", "audit", 1, age=9,
+            result={"verdict": "PASS", "accepted": True})
+    receipt(root, "active", home / "src/live", "neon", 1, state="running", ended_at=None)
+    module = runpy.run_path(str(SCRIPT))
+    reads = []
+    def count(run):
+        reads.append(run.name)
+        return module["read_receipt"](run)
+    report = module["report"]
+    monkeypatch.setitem(report.__globals__, "read_receipt", count)
+    now = datetime.now(timezone.utc)
+    def weekly():
+        return report(root, home, 7, now, set())
+    baseline = weekly()
+    cache = root / ".report-history-v1.json"
+    assert cache.stat().st_mode & 0o777 == 0o600
+    assert not any(s in cache.read_text() for s in ("review", "product-name", "PASS"))
+    reads.clear()
+    assert weekly() == baseline and reads == ["active"]
+    assert report(root, home, 12, now, set())["totals"]["wall_hours"] == 2
+    reads.clear()
+    assert weekly() == baseline and reads == ["active"]
+    (root / "review/result.json").write_text("{")
+    assert weekly()["skipped_receipts"] == 1
+    path = root / "old/meta.json"
+    data = json.loads(path.read_bytes())
+    data.update(started_at=now.isoformat(), ended_at=now.isoformat())
+    path.write_text(json.dumps(data))
+    assert weekly()["totals"]["runs_by_lane"]["ask"] == 1
+    cache.write_text("{")
+    assert weekly()["skipped_receipts"] == 1
+    cache.unlink()
+    cache.mkdir()
+    assert weekly()["totals"]["runs_by_lane"]["ask"] == 1
+
+
+def test_project_lookup_stops_at_source_root(report_env):
+    home, root = report_env
+    # The enclosing directory can be a separate dotfiles checkout.
+    (home / ".git").mkdir(parents=True)
+    receipt(root, "product", home / "src/fact-check", "ask", 1)
+    data = json.loads(invoke("--json"))
+    assert set(data["projects"]) == {"fact-check"}

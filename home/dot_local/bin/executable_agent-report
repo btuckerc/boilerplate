@@ -14,6 +14,7 @@ import math
 import os
 import re
 import statistics
+import tempfile
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,20 +36,23 @@ def project_name(repo, home):
         return max(names, key=len) if names else "council"
     if repo == home / "hearth" or home / "hearth" in repo.parents:
         return "hearth"
-    if not any(root in repo.parents for root in (home / "src", Path("/srv/workspaces/repos"))):
+    roots = (home / "src", Path("/srv/workspaces/repos"))
+    if not any(root in repo.parents for root in roots):
         return f"other:{repo.name}"  # scratch exports elsewhere never count as a product, whatever their name
     if match := WORKTREE.search(str(repo)):
         return match[1]
-    repo = checkout(repo)
+    repo = checkout(repo, roots)
     for part in repo.parts[:-1]:
         if part.endswith("-wt") and len(part) > 3:  # <name>-wt/<task> worktrees
             return part[:-3]
     return repo.name
 
 
-def checkout(path):
+def checkout(path, roots):
     """The checkout holding path (a consult started in a subdirectory belongs to its repository)."""
     for candidate in (path, *path.parents):
+        if candidate in roots:
+            break
         if (candidate / ".git").exists():
             return candidate
     return path
@@ -107,13 +111,14 @@ def read_receipt(run):
     if not repo.is_absolute() or ended < started:
         raise ValueError("invalid repo or timestamps")
 
-    verdict = None
+    verdict = result_key = None
     if lane == "audit":
+        result_key = signature(run / "result.json")
         result = json.loads((run / "result.json").read_text(encoding="utf-8"))
         if result["verdict"] not in VERDICTS or not isinstance(result["accepted"], bool):
             raise ValueError("invalid audit result")
         verdict = result["verdict"] if result["accepted"] else "UNVERIFIED"
-    extra = {"pool": meta.get("pool"), "queued": meta.get("queued_seconds"),
+    extra = {"result_key": result_key, "pool": meta.get("pool"), "queued": meta.get("queued_seconds"),
              "state": meta["state"], "accept": meta.get("accept")}
     return repo, lane, ended, (ended - started).total_seconds() / 3600, verdict, extra
 
@@ -134,6 +139,42 @@ def worker_outcome(accept):
 
 def empty_row():
     return {"runs_by_lane": dict.fromkeys(LANES, 0), "wall_hours": 0.0, "audits": dict.fromkeys(VERDICTS, 0)}
+
+
+def signature(path):
+    st = os.stat(path)
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+def load_history(path):
+    # Only an accelerator for out-of-window receipts. No prompts, repository
+    # names, run IDs, results or current run states are stored here.
+    try:
+        if path.is_file() and path.stat().st_size <= 16 * 1024 * 1024:
+            entries = json.loads(path.read_bytes())
+            if isinstance(entries, dict):
+                return entries
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def save_history(path, entries):
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".report-")
+        with os.fdopen(fd, "w") as out:
+            json.dump(entries, out, separators=(",", ":"))
+        os.replace(tmp, path)
+        tmp = None
+    except OSError:
+        pass  # reporting also works with a read-only receipt directory
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def receipts(root):
@@ -163,9 +204,21 @@ def report(root, home, days, now, tooling, exclude_evals=False):
     # Resolve each checkout once per invocation. Run locks, verdicts and accept records are always live.
     by_repo = {}
     eval_root = home / ".local/state/model-eval"
+    history_path = root / ".report-history-v1.json"
+    history, retained = load_history(history_path), {}
+    now_seconds = now.timestamp()
     for entry in receipts(root):
         try:
             if not entry.is_dir():
+                continue
+            meta_path = os.path.join(entry.path, "meta.json")
+            key = signature(meta_path)
+            previous = history.get(key)
+            if (isinstance(previous, list) and len(previous) == 2 and type(previous[0]) in (int, float)
+                    and 0 <= previous[0] <= now_seconds
+                    and now_seconds - previous[0] > days * 86400
+                    and (previous[1] is None or previous[1] == signature(os.path.join(entry.path, "result.json")))):
+                retained[key] = previous
                 continue
             repo, lane, ended, hours, verdict, extra = read_receipt(Path(entry.path))
         except ActiveRun as state:
@@ -174,7 +227,20 @@ def report(root, home, days, now, tooling, exclude_evals=False):
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             skipped += 1
             continue
-        if not 0 <= (now - ended).total_seconds() <= days * 86400:
+        if (now - ended).total_seconds() > days * 86400:
+            # Recheck the files after parsing. Audit results can change without
+            # touching meta.json, so keep a separate signature for those.
+            try:
+                if key == signature(meta_path):
+                    result_key = extra["result_key"]
+                    if result_key is None or result_key == signature(os.path.join(entry.path, "result.json")):
+                        retained[key] = [ended.timestamp(), result_key]
+            except (OSError, ValueError, OverflowError):
+                pass
+            continue
+        if previous is not None and previous == [ended.timestamp(), extra["result_key"]]:
+            retained[key] = previous
+        if ended > now:
             continue
         if repo not in by_repo:
             is_eval = eval_root in repo.parents
@@ -216,6 +282,10 @@ def report(root, home, days, now, tooling, exclude_evals=False):
         bucket["runs"] += 1
         bucket["wall_hours"] += hours
 
+    # Avoid new disk writes while reading a wider time range. Keep only
+    # entries that still exist and never cache a running or unreadable run.
+    if retained != history and len(retained) <= 100_000:
+        save_history(history_path, retained)
     total_hours = totals["wall_hours"]
     split["product_share_percent"] = (
         100 * split["product"]["wall_hours"] / total_hours if total_hours else 0.0

@@ -260,9 +260,10 @@ def inference_report(host):
     report["inference_url"] = base
     try:
         with urllib.request.urlopen(base + "/health", timeout=8) as response:
-            health = json.load(response)
-        if health.get("status") != "ok":
-            report["issues"].append("inference health is not ok")
+            # vLLM returns an empty 200. Older servers also supply a JSON status.
+            body = response.read()
+            if response.status != 200 or (body and json.loads(body).get("status") != "ok"):
+                report["issues"].append("inference health is not ok")
         with urllib.request.urlopen(base + "/v1/models", timeout=8) as response:
             models = json.load(response)["data"]
         report["models"] = [{"id": model["id"],

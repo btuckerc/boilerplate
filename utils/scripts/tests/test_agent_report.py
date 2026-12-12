@@ -245,3 +245,26 @@ def test_queue_tail_is_windowed_and_separate_from_execution(report_env):
     assert data["queue_delays"]["agy"] == {"waited": 2, "p95": 60, "total": 660}
     assert data["totals"]["wall_hours"] == 25
     assert "2/20 waited" in invoke("--brief")
+
+
+def test_checkout_lookup_reused_only_within_one_report(report_env, monkeypatch):
+    import runpy
+    home, root = report_env
+    repo = home / "src/app/backend"
+    for i in range(15):
+        receipt(root, f"r{i}", str(repo), "ask", 0.5)
+    (root / "unrelated-file").write_text("irrelevant")
+    (root / ".slots").mkdir()
+    module = runpy.run_path(str(SCRIPT))
+    calls = []
+    def lookup(path, user):
+        calls.append(path)
+        return module["project_name"](path, user)
+    monkeypatch.setitem(module["report"].__globals__, "project_name", lookup)
+    args = root, home, 7, datetime.now(timezone.utc), set()
+    before = module["report"](*args)
+    assert before["projects"]["backend"]["runs_by_lane"]["ask"] == 15
+    assert before["skipped_receipts"] == 0 and calls == [repo]
+    (repo.parent / ".git").mkdir(parents=True)
+    assert module["report"](*args)["projects"]["app"]["runs_by_lane"]["ask"] == 15
+    assert calls == [repo, repo]

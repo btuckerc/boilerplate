@@ -138,9 +138,13 @@ def empty_row():
 
 def receipts(root):
     try:
-        return list(root.iterdir())
+        entries = os.scandir(root)
     except FileNotFoundError:
-        return []
+        return
+    with entries:
+        for item in entries:
+            if not item.name.startswith("."):  # .slots and other runner bookkeeping
+                yield item
 
 
 def report(root, home, days, now, tooling, exclude_evals=False):
@@ -156,11 +160,14 @@ def report(root, home, days, now, tooling, exclude_evals=False):
     checks = dict.fromkeys(CHECKS, 0)
     queues, accepts = {}, {**checks, "rejected": 0}
     eval_runs = 0
-    for run in receipts(root):
+    # Resolve each checkout once per invocation. Run locks, verdicts and accept records are always live.
+    by_repo = {}
+    eval_root = home / ".local/state/model-eval"
+    for entry in receipts(root):
         try:
-            if not run.is_dir() or run.name.startswith("."):  # .slots and other runner bookkeeping
+            if not entry.is_dir():
                 continue
-            repo, lane, ended, hours, verdict, extra = read_receipt(run)
+            repo, lane, ended, hours, verdict, extra = read_receipt(Path(entry.path))
         except ActiveRun as state:
             unfinished[str(state)] += 1
             continue
@@ -169,12 +176,15 @@ def report(root, home, days, now, tooling, exclude_evals=False):
             continue
         if not 0 <= (now - ended).total_seconds() <= days * 86400:
             continue
-        if home / ".local/state/model-eval" in repo.parents:
+        if repo not in by_repo:
+            is_eval = eval_root in repo.parents
+            by_repo[repo] = (is_eval, None if is_eval and exclude_evals else project_name(repo, home))
+        is_eval, project = by_repo[repo]
+        if is_eval:
             eval_runs += 1
             if exclude_evals:
                 continue
 
-        project = project_name(repo, home)
         for row in (projects[project], totals):
             row["runs_by_lane"][lane] += 1
             row["wall_hours"] += hours

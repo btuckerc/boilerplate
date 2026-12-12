@@ -71,6 +71,36 @@ class DecentAnglSkillsTest(unittest.TestCase):
     def test_validate_control(self):
         self.sync_and_validate()
 
+    def test_sync_leaves_identical_projections_in_place_and_repairs_drift(self):
+        skill = self.canonical / "demo" / "SKILL.md"
+        target = self.render / "codex/demo/SKILL.md"
+        state = self.state / "decent-angl/shared-skills.tsv"
+        self.sync_and_validate()
+        def identity(path):
+            stat = path.stat()
+            return stat.st_ino, stat.st_mtime_ns
+        unchanged = [identity(p) for p in (target.parent, target, state)]
+        (self.codex / "demo").unlink()
+        self.sync_and_validate()
+        self.assertTrue((self.codex / "demo").is_symlink())
+        self.assertEqual(unchanged, [identity(p) for p in (target.parent, target, state)])
+        target.chmod(0o700)
+        self.sync_and_validate()
+        self.assertFalse(os.access(target, os.X_OK))
+        target.unlink()
+        target.symlink_to(skill)
+        self.sync_and_validate()
+        self.assertFalse(target.is_symlink())
+        target.write_text("stale\n")
+        extra = target.with_name("obsolete")
+        extra.write_text("obsolete")
+        self.sync_and_validate()
+        self.assertEqual(target.read_text(), skill.read_text())
+        self.assertFalse(extra.exists())
+        skill.write_text(skill.read_text() + "changed\n")
+        self.sync_and_validate()
+        self.assertEqual(target.read_text(), skill.read_text())
+
     def test_no_claude_marker_withdraws_only_the_claude_link(self):
         self.sync_and_validate()
         claude_link = self.home / ".claude/skills/demo"

@@ -480,8 +480,37 @@ validate_no_stale_managed_links() {
   done
 }
 
+# Compare the whole batch with one interpreter. A byte-identical symlink, hard
+# link or file with different permissions still needs a new generated copy.
+unchanged_projections() {
+  python3 -I -S - "$1" "$2" <<'PY'
+import os, stat, sys
+
+def identical(expected, current):
+    a, b = os.lstat(expected), os.lstat(current)
+    if a.st_mode != b.st_mode or a.st_uid != b.st_uid or a.st_gid != b.st_gid:
+        return False
+    if stat.S_ISDIR(a.st_mode):
+        names = set(os.listdir(expected))
+        return names == set(os.listdir(current)) and all(
+            identical(os.path.join(expected, name), os.path.join(current, name)) for name in names)
+    if not stat.S_ISREG(a.st_mode) or b.st_nlink != 1 or a.st_size != b.st_size:
+        return False
+    with open(expected, "rb") as left, open(current, "rb") as right:
+        return left.read() == right.read()
+
+staged, live = sys.argv[1:]
+for name in os.listdir(staged):
+    try:
+        if identical(os.path.join(staged, name), os.path.join(live, name)):
+            print(name)
+    except FileNotFoundError:
+        pass
+PY
+}
+
 sync_skills() {
-  local name source target tmp backup names next_state claude_names file
+  local name source target tmp backup names next_state claude_names staged unchanged
   require_safe_roots
   audit_source
   migrate_legacy_adapters
@@ -499,11 +528,17 @@ EOF
   names="$(mktemp "${TMPDIR:-/tmp}/decent-angl-skill-names.XXXXXX")"
   next_state="$(mktemp "${TMPDIR:-/tmp}/decent-angl-skill-state.XXXXXX")"
   claude_names="$(mktemp "${TMPDIR:-/tmp}/decent-angl-skill-claude-names.XXXXXX")"
-  trap 'rm -f "$names" "$next_state" "$claude_names"' RETURN
+  staged="$(mktemp -d "$RENDER_ROOT/codex/.sync.XXXXXX")"
+  trap 'rm -f "$names" "$next_state" "$claude_names"; rm -rf "$staged"' RETURN
   discover_host >"$names" || { printf 'SKILL  probe failed (skill inventory)\n' >&2; return 1; }
   while IFS= read -r name; do
     if [ -n "$name" ] && claude_enabled "$name"; then printf '%s\n' "$name"; fi
   done <"$names" >"$claude_names"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    render_codex "$CANONICAL_ROOT/$name" "$staged/$name" || return 1
+  done <"$names"
+  unchanged="$(unchanged_projections "$staged" "$RENDER_ROOT/codex")" || return 1
   remove_owned_stale "$names"
   remove_untracked_managed_links "$OMP_ROOT" "$names"
   remove_untracked_managed_links "$CODEX_ROOT" "$names"
@@ -512,17 +547,17 @@ EOF
     [ -n "$name" ] || continue
     source="$CANONICAL_ROOT/$name"
     target="$RENDER_ROOT/codex/$name"
-    tmp="$RENDER_ROOT/codex/.${name}.tmp.$$"
-    backup="$RENDER_ROOT/codex/.${name}.old.$$"
-    rm -rf "$tmp"
-    render_codex "$source" "$tmp"
-    rm -rf "$backup"
-    [ ! -e "$target" ] || mv "$target" "$backup"
-    if ! mv "$tmp" "$target"; then
-      [ ! -e "$backup" ] || mv "$backup" "$target"
-      return 1
+    if [[ $'\n'$unchanged$'\n' != *$'\n'"$name"$'\n'* ]]; then
+      tmp="$staged/$name"
+      backup="$RENDER_ROOT/codex/.${name}.old.$$"
+      rm -rf "$backup"
+      if [ -e "$target" ] || [ -L "$target" ]; then mv "$target" "$backup"; fi
+      if ! mv "$tmp" "$target"; then
+        if [ -e "$backup" ] || [ -L "$backup" ]; then mv "$backup" "$target"; fi
+        return 1
+      fi
+      rm -rf "$backup"
     fi
-    rm -rf "$backup"
     safe_link "$OMP_ROOT/$name" "$source"
     safe_link "$CODEX_ROOT/$name" "$target" "$source"
     printf '%s\tomp\n%s\tcodex\n' "$name" "$name" >>"$next_state"
@@ -534,8 +569,10 @@ EOF
       rm "$CLAUDE_ROOT/$name"
     fi
   done <"$names"
-  sort "$next_state" >"$STATE_FILE"
+  sort -o "$next_state" "$next_state"
+  if ! cmp -s "$next_state" "$STATE_FILE"; then cat "$next_state" >"$STATE_FILE"; fi
   trap - RETURN
+  rm -rf "$staged"
   rm -f "$names" "$next_state" "$claude_names"
   validate_live
 }

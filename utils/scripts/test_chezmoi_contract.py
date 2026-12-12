@@ -162,6 +162,10 @@ web_search = "cached"
 model_context_window = 400000
 model_auto_compact_token_limit = 360000
 
+[agents]
+default_subagent_model = "gpt-6-luna"
+default_subagent_reasoning_effort = "low"
+
 [notice]
 hide_rate_limit_model_nudge = true
 
@@ -185,9 +189,9 @@ enabled = true
 trust_level = "trusted"
 """
         targets = (
-            ("private_dot_codex/modify_private_config.toml", "gpt-6.3-astra", "medium", "dracula"),
+            ("private_dot_codex/modify_private_config.toml", "gpt-6.3-astra", "high", "dracula"),
             ("private_dot_codex-gui/private_second/modify_private_config.toml", "gpt-6-luna", "xhigh", "nord"),
-            ("private_dot_codex-gui/private_last/modify_private_config.toml", "gpt-6.3-astra", "medium", "nord"),
+            ("private_dot_codex-gui/private_last/modify_private_config.toml", "gpt-6.3-astra", "high", "nord"),
         )
         for rel, expected_model, expected_effort, expected_theme in targets:
             once = render(rel, seeded)
@@ -212,6 +216,11 @@ trust_level = "trusted"
             self.assertNotIn("model_auto_compact_token_limit", parsed, rel)
 
             fresh = tomllib.loads(render(rel, ""))
+            for config in (parsed, fresh):
+                self.assertEqual(config["agents"]["default_subagent_model"], "gpt-6.3-astra", rel)
+                self.assertEqual(config["agents"]["default_subagent_reasoning_effort"], "medium", rel)
+                self.assertEqual(config["agents"]["max_concurrent_threads_per_session"], 4, rel)
+                self.assertEqual(config["service_tier"], "default", rel)
             self.assertEqual(fresh["approval_policy"], "never", rel)
             self.assertEqual(fresh["sandbox_mode"], "danger-full-access", rel)
             self.assertEqual(fresh["web_search"], "live", rel)

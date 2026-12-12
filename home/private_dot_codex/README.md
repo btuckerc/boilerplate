@@ -15,7 +15,7 @@ workflow).
 ## Astra policy across accounts
 
 The shared model policy is `home/.chezmoitemplates/codex/model-policy.toml.tmpl`.
-It selects `gpt-6.3-astra` at high reasoning for the parent and native subagents with
+It selects `gpt-6.3-astra` at high for the parent and medium for native subagents with
 four concurrent spawned threads, pins `service_tier = "default"` (Fast off),
 uses stable context management, and leaves context and compaction limits
 to the model. Interactive homes run allow-all with live web search
@@ -90,11 +90,10 @@ service_tier = "default"
 [agents]
 max_concurrent_threads_per_session = 4
 default_subagent_model = "gpt-6.3-astra"
-default_subagent_reasoning_effort = "high"
+default_subagent_reasoning_effort = "medium"
 ```
 
-High is the quality-oriented default. For a quick bounded task, request medium
-effort. Keep Standard speed across concurrent project panes. Fast consumes
+Use high for difficult investigations and independent reviews. Keep Standard speed across concurrent project panes. Fast consumes
 more plan allowance. Explicit overrides and full-history forks can differ.
 
 The cap is spawned threads per session, excluding the primary. Use

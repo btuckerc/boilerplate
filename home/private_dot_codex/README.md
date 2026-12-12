@@ -93,8 +93,9 @@ default_subagent_model = "gpt-6.3-astra"
 default_subagent_reasoning_effort = "medium"
 ```
 
-Use high for difficult investigations and independent reviews. Keep Standard speed across concurrent project panes. Fast consumes
-more plan allowance. Explicit overrides and full-history forks can differ.
+Use high for difficult investigations and independent reviews. Keep Standard
+speed across concurrent project panes. Fast can consume more plan allowance.
+Explicit overrides and full-history forks can differ.
 
 The cap is spawned threads per session, excluding the primary. Use
 `max_concurrent_threads_per_session`, not legacy `max_threads`. No named custom
@@ -241,7 +242,7 @@ from another account's shell:
 
 The desktop has independent config, login, databases, plugins and browser state.
 Only `skills` and `rules` link to the primary shared guidance.
-The initial config uses Astra, medium reasoning, default service tier and file
+The initial config uses Astra, high reasoning, default service tier and file
 credential storage. Later policy applies preserve other local settings.
 
 Initialize a new Mac before the first desktop launch:

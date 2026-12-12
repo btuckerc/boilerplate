@@ -10,6 +10,7 @@ Live runs (their runner holds the lock) and abandoned ones are counted apart fro
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import statistics
@@ -21,6 +22,7 @@ from pathlib import Path
 LANES = ("ask", "audit", "sol", "astra", "neon", "local")
 VERDICTS = ("PASS", "BLOCK", "UNVERIFIED")
 COMPLETED_STATES = ("ok", "blockers", "unverified", "failed", "cancelled", "timeout")
+CHECKS = ("pass", "none", "skipped", "fail", "timeout", "interrupted", "error")
 WORKTREE = re.compile(r"/worktrees/agent/([^/]+?)-\d{8}T\d{6}-[^/]+")
 
 
@@ -112,9 +114,22 @@ def read_receipt(run):
             raise ValueError("invalid audit result")
         verdict = result["verdict"] if result["accepted"] else "UNVERIFIED"
     extra = {"pool": meta.get("pool"), "queued": meta.get("queued_seconds"),
-             "check": ("rejected" if meta["accept"].get("outcome") == "rejected" else meta["accept"].get("check"))
-             if isinstance(meta.get("accept"), dict) and meta["accept"].get("applied") else None}
+             "state": meta["state"], "accept": meta.get("accept")}
     return repo, lane, ended, (ended - started).total_seconds() / 3600, verdict, extra
+
+
+def worker_outcome(accept):
+    if accept is None:
+        return "unrecorded"
+    if isinstance(accept, dict):
+        if accept.get("applied") is True:
+            if accept.get("outcome") == "accepted":
+                return "accepted"
+            if accept.get("outcome") == "rejected":
+                return "rejected_after_apply"
+        elif accept.get("applied") is False and accept.get("outcome") == "rejected":
+            return "rejected_before_apply"
+    return "incomplete"
 
 
 def empty_row():
@@ -128,14 +143,19 @@ def receipts(root):
         return []
 
 
-def report(root, home, days, now, tooling):
+def report(root, home, days, now, tooling, exclude_evals=False):
     projects = defaultdict(empty_row)
     totals = empty_row()
     split = {name: {"runs": 0, "wall_hours": 0.0} for name in ("tooling", "product", "unattributed")}
     skipped = 0
     unfinished = {"running": 0, "abandoned": 0}
     work = {"workers": 0.0, "review": 0.0}
-    queues, accepts = {}, {"pass": 0, "none": 0, "skipped": 0, "rejected": 0, "fail": 0, "timeout": 0, "interrupted": 0, "error": 0}
+    states = {lane: dict.fromkeys(COMPLETED_STATES, 0) for lane in LANES}
+    lane_hours = dict.fromkeys(LANES, 0.0)
+    outcomes = dict.fromkeys(("accepted", "rejected_before_apply", "rejected_after_apply", "incomplete", "unrecorded"), 0)
+    checks = dict.fromkeys(CHECKS, 0)
+    queues, accepts = {}, {**checks, "rejected": 0}
+    eval_runs = 0
     for run in receipts(root):
         try:
             if not run.is_dir() or run.name.startswith("."):  # .slots and other runner bookkeeping
@@ -149,6 +169,10 @@ def report(root, home, days, now, tooling):
             continue
         if not 0 <= (now - ended).total_seconds() <= days * 86400:
             continue
+        if home / ".local/state/model-eval" in repo.parents:
+            eval_runs += 1
+            if exclude_evals:
+                continue
 
         project = project_name(repo, home)
         for row in (projects[project], totals):
@@ -156,11 +180,27 @@ def report(root, home, days, now, tooling):
             row["wall_hours"] += hours
             if verdict:
                 row["audits"][verdict] += 1
-        work["workers" if lane in {"sol", "astra", "neon", "local"} else "review"] += hours
-        if isinstance(extra["queued"], (int, float)) and extra["pool"]:
-            queues.setdefault(extra["pool"], []).append(float(extra["queued"]))
-        if extra["check"] in accepts:
-            accepts[extra["check"]] += 1
+        states[lane][extra["state"]] += 1
+        lane_hours[lane] += hours
+        pool, wait = extra["pool"], extra["queued"]
+        if (isinstance(pool, str) and re.fullmatch(r"[a-zA-Z0-9_-]+", pool)
+                and type(wait) in (int, float) and 0 <= wait < 2**53):
+            queues.setdefault(pool, []).append(float(wait))
+        if lane in {"ask", "audit"}:
+            work["review"] += hours
+        else:
+            work["workers"] += hours
+            accept = extra["accept"]
+            outcomes[worker_outcome(accept)] += 1
+            if isinstance(accept, dict) and accept.get("applied") is True:
+                check = accept.get("check")
+                if check in CHECKS:
+                    checks[check] += 1
+                # Keep the historical JSON field for consumers that count each applied patch once.
+                if accept.get("outcome") == "rejected":
+                    accepts["rejected"] += 1
+                elif check in CHECKS:
+                    accepts[check] += 1
         bucket = split["tooling" if project.removeprefix("other:") in tooling
                        else "unattributed" if project.startswith("other:") else "product"]
         bucket["runs"] += 1
@@ -170,15 +210,23 @@ def report(root, home, days, now, tooling):
     split["product_share_percent"] = (
         100 * split["product"]["wall_hours"] / total_hours if total_hours else 0.0
     )
+    for waits in queues.values():
+        waits.sort()
     return {"days": days, "projects": dict(sorted(projects.items())), "totals": totals,
             "skipped_receipts": skipped, "running": unfinished["running"],
             "abandoned": unfinished["abandoned"], "hours_by_kind": work,
+            "states_by_lane": states, "hours_by_lane": lane_hours, "model_eval_runs": eval_runs,
+            "exclude_evals": exclude_evals,
+            "worker_outcomes": outcomes, "check_results": checks,
+            "queue_delays": {pool: {"waited": sum(x > 0 for x in v), "total": sum(v),
+                                    "p95": v[math.ceil(0.95 * len(v)) - 1]}
+                             for pool, v in sorted(queues.items())},
             "queue_seconds": {pool: {"runs": len(v), "median": statistics.median(v), "max": max(v)}
                               for pool, v in sorted(queues.items())},
             "accept_checks": accepts, "tooling_vs_product": split}
 
 
-def print_markdown(data):
+def print_projects(data):
     print("| Project | Runs (ask/audit/sol/astra/neon/local) | Wall hours | Audits (PASS/BLOCK/UNVERIFIED) |")
     print("| --- | ---: | ---: | ---: |")
     for name, row in [*data["projects"].items(), ("**Total**", data["totals"])]:
@@ -187,19 +235,39 @@ def print_markdown(data):
         runs = "/".join(str(row["runs_by_lane"][lane]) for lane in LANES)
         audits = "/".join(str(row["audits"][verdict]) for verdict in VERDICTS)
         print(f"| {name} | {runs} | {row['wall_hours']:.2f} | {audits} |")
+    print()
+
+
+def print_markdown(data, brief=False):
+    if not brief:
+        print_projects(data)
     split = data["tooling_vs_product"]
     tooling, product = split["tooling"], split["product"]
     other = split["unattributed"]
-    print(f"\nLast {data['days']} days. Running now: {data['running']}; abandoned: "
-          f"{data['abandoned']}; unreadable receipts: {data['skipped_receipts']}.")
-    work = data["hours_by_kind"]
-    print(f"\nBuilding (sol, astra, neon, local workers): {work['workers']:.2f} h; reviewing (asks, audits): "
-          f"{work['review']:.2f} h.")
-    checks = data["accept_checks"]
-    print("\nAccepted worker patches: check " + ", ".join(f"{k} {v}" for k, v in checks.items()) + ".")
+    runs = sum(data["totals"]["runs_by_lane"].values())
+    inclusion = "excluding" if data["exclude_evals"] else "including"
+    print(f"Last {data['days']} days · {runs} completed runs {inclusion} {data['model_eval_runs']} model-eval runs")
+    print(f"All dates · {data['running']} running, {data['abandoned']} abandoned, "
+          f"{data['skipped_receipts']} unreadable receipts")
+    hours = data["hours_by_lane"]
+    print(f"Summed runtime · workers {data['hours_by_kind']['workers']:.2f} h, "
+          f"consults {hours['ask']:.2f} h, audits {hours['audit']:.2f} h")
+    states = data["states_by_lane"].values()
+    print("Run states · " + ", ".join(f"{sum(row[key] for row in states)} {key}" for key in COMPLETED_STATES))
+    if brief:
+        print("Audit verdicts · " + ", ".join(f"{v} {k}" for k, v in data["totals"]["audits"].items()))
+    outcomes = data["worker_outcomes"]
+    print(f"{sum(outcomes.values())} workers · {outcomes['accepted']} accepted, "
+          f"{outcomes['rejected_before_apply']} rejected before apply, "
+          f"{outcomes['rejected_after_apply']} rejected after apply, "
+          f"{outcomes['incomplete']} incomplete, {outcomes['unrecorded']} unrecorded")
+    print("Applied patches · check " + ", ".join(f"{k} {v}" for k, v in data["check_results"].items()))
     if data["queue_seconds"]:
-        print("Slot wait by pool (median/max s): " + "; ".join(
-            f"{pool} {q['median']:.0f}/{q['max']:.0f} ({q['runs']} runs)" for pool, q in data["queue_seconds"].items()))
+        print("Slot wait by pool (median / p95 / max, in seconds)")
+        for pool, q in data["queue_seconds"].items():
+            delay = data["queue_delays"][pool]
+            print(f"  {pool} · {delay['waited']}/{q['runs']} waited · "
+                  f"{q['median']:.0f} / {delay['p95']:.0f} / {q['max']:.0f} · {delay['total'] / 60:.1f} min total")
     print(f"\nProduct: {product['wall_hours']:.2f} h ({product['runs']} runs); "
           f"tooling: {tooling['wall_hours']:.2f} h ({tooling['runs']} runs); "
           f"unattributed: {other['wall_hours']:.2f} h ({other['runs']} runs). "
@@ -210,6 +278,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=7, help="days since run completion (default: 7)")
     parser.add_argument("--json", action="store_true", help="print a JSON report")
+    parser.add_argument("--brief", action="store_true", help="omit the per-project Markdown table")
+    parser.add_argument("--exclude-evals", action="store_true",
+                        help="exclude completed runs with repos under ~/.local/state/model-eval")
     args = parser.parse_args()
     if args.days < 0:
         parser.error("--days must be non-negative")
@@ -218,13 +289,13 @@ def main():
     tooling = {"boilerplate", "hearth", "council"}
     tooling.update(name.strip() for name in os.environ.get("AGENT_REPORT_TOOLING", "").split(",") if name.strip())
     try:
-        data = report(root, home, args.days, datetime.now(timezone.utc), tooling)
+        data = report(root, home, args.days, datetime.now(timezone.utc), tooling, args.exclude_evals)
     except OSError as exc:
         parser.exit(1, f"agent-report: {exc}\n")
     if args.json:
         print(json.dumps(data, indent=2))
     else:
-        print_markdown(data)
+        print_markdown(data, args.brief)
 
 
 if __name__ == "__main__":

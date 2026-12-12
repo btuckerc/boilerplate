@@ -67,8 +67,8 @@ def test_grouping_verdicts_and_tooling_split(report_env, monkeypatch):
     assert "| council | 0/2/0/0/0/0 | 3.00 | 0/0/2 |" in formatted
     assert "| flight-plan | 0/0/0/0/0/1 | 6.00 | 0/0/0 |" in formatted
     assert "| **Total** | 2/4/2/0/0/1 | 16.00 | 1/1/2 |" in formatted
-    assert "Last 7 days. Running now: 0; abandoned: 0; unreadable receipts: 0." in formatted
-    assert "Building (sol, astra, neon, local workers): 8.50 h; reviewing (asks, audits): 7.50 h." in formatted
+    assert "All dates · 0 running, 0 abandoned, 0 unreadable receipts" in formatted
+    assert "Summed runtime · workers 8.50 h, consults 3.50 h, audits 4.00 h" in formatted
     assert ("Product: 6.00 h (1 runs); tooling: 8.00 h (7 runs); unattributed: 2.00 h (1 runs). "
             "Product share: 37.5% of wall hours.") in formatted
 
@@ -185,8 +185,63 @@ def test_astra_lane_counts_as_worker(report_env):
             "astra", 2.5, pool="codex")
     formatted = invoke()
     assert "| flight-plan | 0/0/0/1/0/0 | 2.50 | 0/0/0 |" in formatted
-    assert "Building (sol, astra, neon, local workers): 2.50 h; reviewing (asks, audits): 0.00 h." in formatted
+    assert "Summed runtime · workers 2.50 h, consults 0.00 h, audits 0.00 h" in formatted
     data = json.loads(invoke("--json"))
     assert data["totals"]["runs_by_lane"]["astra"] == 1
     assert data["hours_by_kind"] == {"workers": 2.5, "review": 0.0}
     assert data["tooling_vs_product"]["product"] == {"runs": 1, "wall_hours": 2.5}
+
+
+def test_worker_outcomes_and_checks_are_independent(report_env):
+    home, root = report_env
+    repo = home / "src/example"
+    for run, applied, outcome, check in [
+        ("clean", True, "accepted", "pass"), ("late", True, "rejected", "timeout"),
+        ("bad", True, "rejected", "fail"), ("conflict", False, "rejected", None),
+        ("pending", True, None, None), ("changed", True, "rejected", "pass"),
+    ]:
+        receipt(root, run, repo, "neon", 1,
+                accept=dict(applied=applied, check=check, outcome=outcome))
+    receipt(root, "lost", repo, "astra", 2, state="timeout")
+    receipt(root, "manual", repo, "sol", 1)
+    receipt(root, "old", repo, "local", 1, age=10)
+    receipt(root, "consult", repo, "ask", 1)
+    receipt(root, "audit", home / ".local/state/model-eval/project", "audit", 2,
+            state="cancelled", result={"verdict": "PASS", "accepted": False})
+    data = json.loads(invoke("--json"))
+    assert data["worker_outcomes"] == {
+        "accepted": 1, "rejected_before_apply": 1, "rejected_after_apply": 3,
+        "incomplete": 1, "unrecorded": 2,
+    }
+    assert data["check_results"]["pass"] == 2
+    assert data["check_results"]["fail"] == data["check_results"]["timeout"] == 1
+    assert sum(data["check_results"].values()) == 4
+    assert data["accept_checks"]["rejected"] == 3  # compatibility, applied only
+    assert data["states_by_lane"]["astra"]["timeout"] == 1
+    assert data["states_by_lane"]["audit"]["cancelled"] == 1
+    assert data["hours_by_lane"]["ask"] == 1 and data["hours_by_lane"]["audit"] == 2
+    assert data["model_eval_runs"] == 1
+    assert sum(sum(row.values()) for row in data["states_by_lane"].values()) == 10
+    brief = invoke("--brief")
+    assert "| Project |" not in brief and "8 workers" in brief and "2 unrecorded" in brief
+    assert "fail 1" in brief and "timeout 1" in brief and "1 model-eval" in brief
+    filtered = json.loads(invoke("--json", "--exclude-evals"))
+    assert filtered["model_eval_runs"] == 1 and filtered["exclude_evals"]
+    assert filtered["totals"]["runs_by_lane"]["audit"] == 0
+    assert filtered["totals"]["wall_hours"] == 10
+    assert filtered["worker_outcomes"] == data["worker_outcomes"]
+    assert "9 completed runs excluding 1 model-eval" in invoke("--brief", "--exclude-evals")
+
+
+def test_queue_tail_is_windowed_and_separate_from_execution(report_env):
+    home, root = report_env
+    for n, wait in enumerate([0] * 18 + [60, 600]):
+        receipt(root, str(n), home / "src/a", "ask", 1, pool="agy", queued_seconds=wait)
+    receipt(root, "old", home / "src/a", "ask", 1, age=9, pool="agy", queued_seconds=999)
+    for n, wait in enumerate([-1, True, float("inf"), None, "x"]):
+        receipt(root, "bad" + str(n), home / "src/a", "ask", 1, pool="agy", queued_seconds=wait)
+    data = json.loads(invoke("--json"))
+    assert data["queue_seconds"]["agy"] == {"runs": 20, "median": 0, "max": 600}
+    assert data["queue_delays"]["agy"] == {"waited": 2, "p95": 60, "total": 660}
+    assert data["totals"]["wall_hours"] == 25
+    assert "2/20 waited" in invoke("--brief")

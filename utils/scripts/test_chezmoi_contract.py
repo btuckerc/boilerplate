@@ -173,6 +173,10 @@ enabled = true
 
 [tui]
 theme = "nord"
+screen_reader_detection_done = true
+
+[tui.model_availability_nux]
+"example" = 1
 
 [plugins."github@openai-curated"]
 enabled = true
@@ -202,6 +206,8 @@ trust_level = "trusted"
             self.assertIs(parsed["hooks"]["enabled"], True, rel)
             self.assertIs(parsed["plugins"]["github@openai-curated"]["enabled"], True, rel)
             self.assertEqual(parsed["tui"]["theme"], expected_theme, rel)
+            self.assertIs(parsed["tui"]["screen_reader_detection_done"], True, rel)
+            self.assertEqual(parsed["tui"]["model_availability_nux"], {"example": 1}, rel)
             self.assertNotIn("model_context_window", parsed, rel)
             self.assertNotIn("model_auto_compact_token_limit", parsed, rel)
 

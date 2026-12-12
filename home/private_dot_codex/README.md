@@ -31,7 +31,8 @@ other settings. TOML comments and formatting are normalized on apply.
 
 - Primary CLI and desktop: `~/.codex/config.toml`. On agent hosts such as
   `nous`, this is the only file chezmoi manages under `~/.codex`. The primary
-  template replaces the `[tui]` table with the shared baseline. Interactive
+  template manages the theme, status line, notifications and notification
+  condition in `[tui]`. Other local TUI settings and onboarding state survive sync. Interactive
   Codex reads the policy, while `agent-run` passes `--ignore-user-config`.
 - T3 second account: `~/.codex-t3/second/config.toml` links to the primary config.
 - T3 last account: `~/.codex-t3/last/config.toml` links to the primary config.

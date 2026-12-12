@@ -1,3 +1,22 @@
 [tasks.check]
-description = "Acceptance check: the boilerplate test suite"
-run = "python3 -m pytest -q utils/scripts"
+description = "Acceptance check: the complete boilerplate test suite"
+run = '''
+set -eu
+plugins="${XDG_DATA_HOME:-$HOME/.local/share}/decent-angl/check-plugins/xdist-3.9.0"
+# Preserve the pinned Python path used by sandbox fixtures. Keep plugin discovery local to this check.
+if [ -f "$plugins/xdist/plugin.py" ] && [ -f "$plugins/execnet/__init__.py" ] &&
+   [ -z "${PYTEST_DISABLE_PLUGIN_AUTOLOAD:-}" ] && [ "${BOILERPLATE_SERIAL:-0}" != 1 ]; then
+    export PYTHONPATH="$plugins${PYTHONPATH:+:$PYTHONPATH}"
+    exec python3 -m pytest -q -n 4 --max-worker-restart=0 utils/scripts
+fi
+exec python3 -m pytest -q utils/scripts
+'''
+
+[tasks.prepare-checks]
+description = "Install optional parallel test plugins for this user without changing the shared Python environment"
+run = '''
+set -eu
+plugins="${XDG_DATA_HOME:-$HOME/.local/share}/decent-angl/check-plugins/xdist-3.9.0"
+uv --no-config pip install --python "$(python3 -c 'import sys; print(sys.executable)')" \
+    --target "$plugins" --only-binary :all: --no-deps pytest-xdist==3.9.0 execnet==2.1.2
+'''

@@ -21,7 +21,7 @@ def run(args, timeout=30):
         p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            text=True, timeout=timeout)
         return p.returncode, p.stdout
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return 124, ""
 
 
@@ -105,17 +105,49 @@ def backup_issues(backups, now, freshness=True):
     return issues
 
 
+def machine_id():
+    config = read_toml(Path.home() / ".config/chezmoi/chezmoi.toml")
+    return config.get("data", {}).get("decentangl", {}).get("machine_id", platform.node())
+
+
+def tool_pins(repo, user, agent_host):
+    source_tools = read_toml(repo / "home/dot_config/mise/config.toml").get("tools", {})
+    live_tools = read_toml(user / ".config/mise/config.toml").get("tools", {})
+    mise = shutil.which("mise")
+    tools = (("codex", "codex"), ("claude", "npm:@anthropic-ai/claude-code"),
+             ("antigravity", "http:antigravity"), ("omp", "github:can1357/oh-my-pi"),
+             ("chezmoi", "chezmoi"), ("restic", "restic"))
+
+    def version_for(tool):
+        name, key = tool
+        source_entry, live_entry = source_tools.get(key), live_tools.get(key)
+        source = source_entry.get("version") if isinstance(source_entry, dict) else source_entry
+        live = live_entry.get("version") if isinstance(live_entry, dict) else live_entry
+        version_arg = "version" if name == "restic" else "--version"
+        code, output = run([mise, "-C", str(user), "exec", "--", name, version_arg]) if mise else (127, "")
+        match = re.search(r"(?<!\d)\d+\.\d+\.\d+(?!\d)", output)
+        version = match.group(0) if match else None
+        return name, {"source": source, "applied": live, "binary": version, "version_ok": code == 0,
+                      "ok": code == 0 and version is not None and source == live == version}
+
+    selected = [tool for tool in tools if not agent_host or tool[0] != "restic"]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return dict(pool.map(version_for, selected))
+
+
 def local_report():
     user = Path.home()
     repo = Path(os.environ.get("DECENT_ANGL_REPO_ROOT", user / "src/boilerplate"))
     state = Path(os.environ.get("XDG_STATE_HOME", user / ".local/state")) / "decent-angl"
-    config = read_toml(user / ".config/chezmoi/chezmoi.toml")
-    machine = config.get("data", {}).get("decentangl", {}).get("machine_id", platform.node())
+    machine = machine_id()
     # agent-host (nous) deploys only the agent toolchain: no restic or backup timers.
     _, role = run(["chezmoi", "execute-template",
                    '{{ get (get .decentangl.machines .decentangl.machine_id | default dict) "role" | default "" }}'])
     agent_host = role.strip() == "agent-host"
-    status_code, status = run([str(user / ".local/bin/decent-angl-sync"), "status"])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sync_job = pool.submit(run, [str(user / ".local/bin/decent-angl-sync"), "status"])
+        pins = tool_pins(repo, user, agent_host)
+        status_code, status = sync_job.result()
     allowed = {"branch", "dirty", "source", "live_drift", "ahead", "behind", "marker", "skills", "pending"}
     sync = {k: v for line in status.splitlines() if "=" in line
             for k, v in [line.split("=", 1)] if k in allowed}
@@ -129,24 +161,6 @@ def local_report():
             sync[key] = value if re.fullmatch(r"[0-9a-f]{40,64}", value) else None
         except OSError:
             sync[key] = None
-    source_tools = read_toml(repo / "home/dot_config/mise/config.toml").get("tools", {})
-    live_tools = read_toml(user / ".config/mise/config.toml").get("tools", {})
-    pins = {}
-    mise = shutil.which("mise")
-    for name, key in (("codex", "codex"), ("claude", "npm:@anthropic-ai/claude-code"),
-                      ("antigravity", "http:antigravity"), ("omp", "github:can1357/oh-my-pi"),
-                      ("chezmoi", "chezmoi"), ("restic", "restic")):
-        if agent_host and name == "restic":
-            continue
-        source_entry, live_entry = source_tools.get(key), live_tools.get(key)
-        source = source_entry.get("version") if isinstance(source_entry, dict) else source_entry
-        live = live_entry.get("version") if isinstance(live_entry, dict) else live_entry
-        version_arg = "version" if name == "restic" else "--version"
-        code, output = run([mise, "-C", str(user), "exec", "--", name, version_arg]) if mise else (127, "")
-        match = re.search(r"(?<!\d)\d+\.\d+\.\d+(?!\d)", output)
-        version = match.group(0) if match else None
-        pins[name] = {"source": source, "applied": live, "binary": version,
-                      "ok": code == 0 and source == live == version}
     codex = []
     homes = [user / ".codex", *sorted((user / ".codex-gui").glob("*/config.toml"))]
     for item in homes:
@@ -221,13 +235,13 @@ def local_report():
             issues.append(f"service domain check needs passwordless sudo: {name}")
     # zsh reads only $ZDOTDIR's startup files. Installers that append to the
     # $HOME copies (e.g. grok's PATH and completions) are silently ignored.
-    if shutil.which("zsh"):
+    startup = [name for name in (".zshrc", ".zprofile", ".zlogin") if (user / name).exists()]
+    if startup and shutil.which("zsh"):
         code, zdotdir = run(["zsh", "-c", 'print -r -- "${ZDOTDIR:-$HOME}"'])
         zdotdir = zdotdir.strip()
         if code == 0 and zdotdir and Path(zdotdir) != user:
-            for name in (".zshrc", ".zprofile", ".zlogin"):
-                if (user / name).exists():
-                    issues.append(f"zsh ignores ~/{name} (ZDOTDIR={zdotdir}); move what it adds into managed config")
+            for name in startup:
+                issues.append(f"zsh ignores ~/{name} (ZDOTDIR={zdotdir}); move what it adds into managed config")
     return {"machine": machine, "os": platform.system(), "checked_at": datetime.now(timezone.utc).isoformat(),
             "sync": sync, "pins": pins, "codex": codex, "services": services,
             "backup_jobs": backups, "issues": issues}
@@ -276,35 +290,52 @@ def inference_report(host):
     return report
 
 
+def fleet_reports(hosts):
+    local = machine_id()
+    ids = [host["id"] for host in hosts]
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("Expected a nonempty fleet with unique machine IDs")
+
+    def probe(host):
+        if host["id"] == local:
+            return local_report()
+        if not re.fullmatch(r"(?:[a-z_][a-z0-9_-]*@)?[a-z0-9][a-z0-9.-]*", host["ssh"]):
+            raise ValueError("Invalid SSH target")
+        if host.get("role") == "inference":
+            return inference_report(host)
+        code, output = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ForwardAgent=no",
+                            host["ssh"], "~/.local/bin/decent-angl-doctor --json"], timeout=45)
+        if code == 0:
+            try:
+                item = json.loads(output)
+                if (isinstance(item, dict) and item.get("machine") == host["id"]
+                        and isinstance(item.get("issues"), list) and all(isinstance(i, str) for i in item["issues"])
+                        and isinstance(item.get("pins"), dict) and item["pins"]
+                        and all(isinstance(p, dict) and isinstance(p.get("binary"), (str, type(None)))
+                                for p in item["pins"].values())):
+                    return item
+            except (ValueError, RecursionError):
+                pass
+        problem = ("invalid or mismatched doctor response" if code == 0 else
+                   "unreachable" if code in (124, 255) else "remote doctor failed or not installed")
+        return {"machine": host["id"], "issues": [problem], "unavailable": True}
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(probe, hosts))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fleet", action="store_true", help="Read each configured host, with bounded SSH waits")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--strict", action="store_true", help="Exit nonzero on issues or unreachable hosts")
     args = parser.parse_args()
-    report = local_report()
-    reports = [report]
     if args.fleet:
         fleet = Path.home() / ".config/decent-angl/fleet.json"
-        hosts = json.loads(fleet.read_text())["hosts"]
-        def probe(host):
-            if host["id"] == report["machine"]:
-                return report
-            if not re.fullmatch(r"(?:[a-z_][a-z0-9_-]*@)?[a-z0-9.-]+", host["ssh"]):
-                raise ValueError("Invalid SSH target")
-            if host.get("role") == "inference":
-                return inference_report(host)
-            code, output = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host["ssh"],
-                                "~/.local/bin/decent-angl-doctor --json"], timeout=45)
-            if code == 0:
-                try:
-                    return json.loads(output)
-                except ValueError:
-                    pass
-            return {"machine": host["id"], "issues": ["unreachable or doctor not installed"], "unavailable": True}
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            reports = list(pool.map(probe, hosts))
-    result = reports if args.fleet else report
+        reports = fleet_reports(json.loads(fleet.read_text())["hosts"])
+    else:
+        reports = [local_report()]
+    result = reports if args.fleet else reports[0]
     if args.json:
         print(json.dumps(result, indent=2))
     else:

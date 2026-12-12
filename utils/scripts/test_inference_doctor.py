@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import runpy
+import threading
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -12,6 +13,58 @@ SCRIPT = Path(__file__).resolve().parents[2] / "home/dot_local/bin/executable_de
 report = runpy.run_path(str(SCRIPT))["inference_report"]
 HOST = {"id": "nous", "ssh": "tux@nous", "inference_endpoints": {
     "llama.service": "http://nous:8080", "bonsai.service": "http://nous:8081"}}
+
+
+class FleetDoctorTest(unittest.TestCase):
+    def test_probes_overlap_and_keep_inventory_order(self):
+        barrier = threading.Barrier(3, timeout=5)
+
+        def local():
+            barrier.wait()
+            return {"machine": "nous", "issues": []}
+
+        def remote(command, timeout):
+            self.assertEqual(command[0], "ssh")
+            self.assertIn("ForwardAgent=no", command)
+            barrier.wait()
+            if command[-2] == "t14":
+                return 124, ""
+            self.assertEqual(command[-2], "mac")
+            return 0, json.dumps({"machine": "mac", "issues": [], "pins": {"a": {"binary": "1.0.0"}}})
+
+        hosts = [{"id": "mac", "ssh": "mac"}, HOST, {"id": "omarchy", "ssh": "t14"}]
+        with patch.dict(report.__globals__, machine_id=lambda: "nous", local_report=local, run=remote):
+            items = report.__globals__["fleet_reports"](hosts)
+        self.assertEqual([i["machine"] for i in items], ["mac", "nous", "omarchy"])
+        self.assertEqual([bool(i["issues"]) for i in items], [False, False, True])
+        self.assertTrue(items[-1]["unavailable"])
+
+    def test_invalid_reply_cannot_pass_or_abort_other_probes(self):
+        host = {"id": "mac", "ssh": "mac"}
+        probe = report.__globals__["fleet_reports"]
+        for reply in ["", "null", '["ok"]', '{"machine":"mac","issues":[]}',
+                      '{"machine":"mac","issues":[],"pins":{"a":null}}',
+                      '{"machine":"wrong","issues":[],"pins":{"a":{"binary":"1.0.0"}}}']:
+            with patch.dict(report.__globals__, machine_id=lambda: "nous", run=lambda *a, **k: (0, reply)):
+                item, = probe([host])
+                self.assertEqual(item["machine"], "mac")
+                self.assertTrue(item["issues"] and item["unavailable"])
+        for bad in [[], [host, host], [dict(host, ssh="-V")]]:
+            with self.assertRaises(ValueError):
+                probe(bad)
+
+    def test_tool_versions_overlap_and_missing_version_fails(self):
+        barrier = threading.Barrier(3, timeout=5)
+        def run(command):
+            if command[-2] in ("codex", "claude", "antigravity"):
+                barrier.wait()
+            return 0, "1.2.3" if command[-2] != "omp" else ""
+        with patch.dict(report.__globals__, run=run, read_toml=lambda path: {"tools": {"codex": "1.2.3"}}):
+            with patch("shutil.which", return_value="/bin/mise"):
+                pins = report.__globals__["tool_pins"](Path("."), Path("."), True)
+        self.assertEqual(list(pins), ["codex", "claude", "antigravity", "omp", "chezmoi"])
+        self.assertTrue(pins["codex"]["ok"])
+        self.assertFalse(pins["omp"]["ok"])
 
 
 class InferenceDoctorTest(unittest.TestCase):

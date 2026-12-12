@@ -6,6 +6,6 @@ Type=oneshot
 TimeoutStartSec=150
 ExecStart=%h/.local/bin/nous-fleet-health --refresh
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
-UMask=0077
+# Inherit the sync service's umask for chezmoi comparisons. The snapshot uses a private tempfile.
 Nice=15
 IOSchedulingClass=idle

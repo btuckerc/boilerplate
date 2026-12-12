@@ -76,46 +76,48 @@ is_explicit() {
   if [ "$value" = true ]; then printf 'true\n'; else printf 'false\n'; fi
 }
 
+# The canonical header has only single-line fields. Read it once using Bash
+# builtins, even on macOS Bash 3.2. Stop at the closing fence before the body.
+validate_header() {
+  local expected="$1" line key value name="" description="" closed=false
+  local names=0 descriptions=0 flags=0
+  IFS= read -r line || return 1
+  [ "$line" = --- ] || fail "$expected: frontmatter must start on line 1"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$line" = --- ]; then closed=true; break; fi
+    [[ "$line" =~ ^[A-Za-z0-9-]+: ]] || continue
+    key="${line%%:*}"
+    value="${line#*:}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    case "$key" in
+      name) names=$((names + 1)); name="$value" ;;
+      description) descriptions=$((descriptions + 1)); description="$value" ;;
+      argument-hint) ;;
+      disable-model-invocation)
+        flags=$((flags + 1))
+        [ "$value" = true ] || fail "$expected: disable-model-invocation only supports true" ;;
+      *) fail "$expected: unsupported canonical frontmatter key '$key'" ;;
+    esac
+  done
+  [ "$closed" = true ] || fail "$expected: frontmatter is not closed"
+  [ "$names" -eq 1 ] || fail "$expected: name must appear once"
+  [ "$descriptions" -eq 1 ] || fail "$expected: description must appear once"
+  [ "$flags" -le 1 ] || fail "$expected: disable-model-invocation appears more than once"
+  [ "$name" = "$expected" ] || fail "$expected: folder and frontmatter name differ"
+  [[ "$name" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || fail "$expected: name must be lowercase hyphen-case"
+  [ "${#name}" -le 64 ] || fail "$expected: name exceeds 64 characters"
+  [ -n "$description" ] || fail "$expected: description must be one non-empty line"
+  [ "${#description}" -le 1024 ] || fail "$expected: description exceeds 1024 characters"
+}
+
 validate_skill() {
-  local directory="$1" expected_name file name description closed keys key count reference relative references explicit grep_status
+  local directory="$1" expected_name file reference relative references grep_status
   expected_name="${directory##*/}"
   if ! file="$(skill_file "$directory")"; then
     fail "$expected_name: require exactly one SKILL.md or SKILL.md.tmpl"
     return
   fi
-  local first_line
-  first_line="$(sed -n '1p' "$file")" || { fail "$expected_name: frontmatter unreadable"; return; }
-  [ "$first_line" = --- ] || fail "$expected_name: frontmatter must start on line 1"
-  closed="$(awk 'NR > 1 && $0 == "---" { print NR; exit }' "$file")" || { fail "$expected_name: frontmatter unreadable"; return; }
-  [ -n "$closed" ] || { fail "$expected_name: frontmatter is not closed"; return; }
-
-  name="$(frontmatter_value "$file" name)" || { fail "$expected_name: name unreadable"; return; }
-  description="$(frontmatter_value "$file" description)" || { fail "$expected_name: description unreadable"; return; }
-  [ "$name" = "$expected_name" ] || fail "$expected_name: folder and frontmatter name differ"
-  printf '%s' "$name" | grep -Eq '^[a-z0-9]+(-[a-z0-9]+)*$' || fail "$expected_name: name must be lowercase hyphen-case"
-  [ "${#name}" -le 64 ] || fail "$expected_name: name exceeds 64 characters"
-  [ -n "$description" ] || fail "$expected_name: description must be one non-empty line"
-  [ "${#description}" -le 1024 ] || fail "$expected_name: description exceeds 1024 characters"
-
-  keys="$(awk 'NR == 1 { next } $0 == "---" { exit } /^[A-Za-z0-9-]+:/ { sub(/:.*/, ""); print }' "$file")" || { fail "$expected_name: frontmatter unreadable"; return; }
-  while IFS= read -r key; do
-    case "$key" in
-      name|description|argument-hint|disable-model-invocation|'') ;;
-      *) fail "$expected_name: unsupported canonical frontmatter key '$key'" ;;
-    esac
-  done <<EOF
-$keys
-EOF
-  for key in name description; do
-    count="$(printf '%s\n' "$keys" | awk -v key="$key" '$0 == key { n++ } END { print n+0 }')" || { fail "$expected_name: frontmatter unreadable"; return; }
-    [ "$count" -eq 1 ] || fail "$expected_name: $key must appear once"
-  done
-  count="$(printf '%s\n' "$keys" | awk '$0 == "disable-model-invocation" { n++ } END { print n+0 }')" || { fail "$expected_name: frontmatter unreadable"; return; }
-  if [ "$count" -gt 0 ]; then
-    explicit="$(frontmatter_value "$file" disable-model-invocation)" || { fail "$expected_name: disable-model-invocation unreadable"; return; }
-    [ "$explicit" = true ] || fail "$expected_name: disable-model-invocation only supports true"
-  fi
-  [ "$count" -le 1 ] || fail "$expected_name: disable-model-invocation appears more than once"
+  validate_header "$expected_name" <"$file" || { fail "$expected_name: frontmatter unreadable"; return; }
 
   if [ -d "$directory/agents" ]; then
     fail "$expected_name: canonical source contains harness-specific agents/ metadata"
@@ -643,7 +645,7 @@ EOF
   fi
   diff -q "$expected_names" "$state_names" >/dev/null 2>&1 || { printf 'SKILL  ownership state drift\n' >&2; failures_live=1; }
   trap - RETURN
-  rm -f "$expected_names" "$state_names" "$canonical_file"
+  rm -f "$expected_names" "$expected_claude_names" "$state_names" "$canonical_file"
   [ "$failures_live" -eq 0 ] || return 1
   printf 'SKILL  live ok %s skill(s), OMP and Claude native, Codex projected\n' "$count"
   source_names="$(discover "$SOURCE_ROOT")" || { printf 'SKILL  probe failed (skill inventory)\n' >&2; return 1; }

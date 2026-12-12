@@ -496,27 +496,47 @@ gitattributes_check() {
 # read exactly the pushed blobs. Unsafe names, Git symlinks and submodules refuse (the source uses
 # chezmoi symlink_ files, and nothing below DIR may resolve outside it).
 export_tree() {
-  local rev="$1" dir="$2" list record meta path mode oid
-  list="$(mktemp "$VALIDATION_ROOT/tree.XXXXXX")" || return 1
-  git -C "$REPO_ROOT" ls-tree -r -z "$rev" >"$list" || { rm -f "$list"; return 1; }
-  while IFS= read -r -d '' record; do
-    meta="${record%%$'\t'*}"
-    path="${record#*$'\t'}"
-    mode="${meta%% *}"
-    oid="${meta##* }"
-    if [[ "$path" == /* || "/$path/" == *//* || "/$path/" == */./* || "/$path/" == */../* ||
-      "/$path/" == */.[Gg][Ii][Tt]/* ]]; then
-      printf 'Refusing unsafe path in %s: %q\n' "$rev" "$path" >&2; rm -f "$list"; return 1
-    fi
-    case "$mode" in
-      100644|100755) ;;
-      *) printf 'Refusing mode %s entry (symlink or submodule) in %s: %q\n' "$mode" "$rev" "$path" >&2; rm -f "$list"; return 1 ;;
-    esac
-    mkdir -p "$dir/$(dirname -- "$path")" &&
-      git -C "$REPO_ROOT" cat-file blob "$oid" >"$dir/$path" || { rm -f "$list"; return 1; }
-    [[ "$mode" == 100644 ]] || chmod 755 "$dir/$path" || { rm -f "$list"; return 1; }
-  done <"$list"
-  rm -f "$list"
+  # A single object reader serves the entire tree. Stream one request at a
+  # time so even snapshots larger than the pipe buffers use bounded memory.
+  python3 -I -S - "$REPO_ROOT" "$1" "$2" <<'PY'
+import os, subprocess, sys
+
+repo, rev, dest = sys.argv[1:]
+git = ["git", "-C", repo]
+tree = subprocess.check_output([*git, "ls-tree", "-rz", rev])
+if tree and not tree.endswith(b"\0"):
+    sys.exit("Incomplete Git tree listing")
+with subprocess.Popen([*git, "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as reader:
+    for record in tree.split(b"\0")[:-1]:
+        meta, path = record.split(b"\t", 1)
+        mode, kind, oid = meta.split()
+        if any(part.lower() in (b"", b".", b"..", b".git") for part in path.split(b"/")):
+            sys.exit(f"Refusing unsafe path in {rev}: {path!r}")
+        if mode not in (b"100644", b"100755") or kind != b"blob":
+            sys.exit(f"Refusing mode {mode.decode()} entry (symlink or submodule) in {rev}: {path!r}")
+        reader.stdin.write(oid + b"\n")
+        reader.stdin.flush()
+        header = reader.stdout.readline().split()
+        if len(header) != 3 or header[:2] != [oid, b"blob"] or not header[2].isdigit():
+            sys.exit(f"Invalid Git blob header for {path!r}")
+        target = os.path.join(os.fsencode(dest), path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "xb") as output:
+            remaining = int(header[2])
+            while remaining:
+                chunk = reader.stdout.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    sys.exit(f"Incomplete Git blob for {path!r}")
+                output.write(chunk)
+                remaining -= len(chunk)
+            if reader.stdout.read(1) != b"\n":
+                sys.exit(f"Invalid Git blob terminator for {path!r}")
+            if mode == b"100755":
+                os.fchmod(output.fileno(), 0o755)
+    reader.stdin.close()
+    if reader.stdout.read(1) or reader.wait():
+        sys.exit("Git snapshot export failed")
+PY
 }
 
 secret_boundary() {
@@ -578,7 +598,7 @@ status() {
   require_repo
   branch="$(git -C "$REPO_ROOT" branch --show-current)"
   if git_dirty; then dirty=yes; else dirty=no; fi
-  if source_is_canonical; then source_state=canonical; else source_state=split; fi
+  if source_is_canonical; then source_state=canonical; else source_state="split"; fi
   if live_drift; then drift=yes; else drift=no; fi
   if git -C "$REPO_ROOT" rev-parse --verify "$TRACKING" >/dev/null 2>&1; then
     counts="$(ahead_behind)"

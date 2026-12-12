@@ -68,6 +68,31 @@ class DecentAnglSkillsTest(unittest.TestCase):
         shim.write_text("#!/bin/sh\n" + body + "\n")
         shim.chmod(0o755)
 
+    def test_header_checks_stop_at_fence_and_reject_invalid_fields(self):
+        valid = "name: demo\ndescription:   multi word detail\nargument-hint: text\n"
+        self.skill_file.write_text("---\n" + valid + "---\nname: body\nunknown: body\n")
+        self.assertEqual(0, self.run_script("audit-source").returncode)
+        for header in (valid + "description: other\n", valid + "name: demo\n",
+                       valid + "disable-model-invocation: false\n",
+                       valid + 2 * "disable-model-invocation: true\n", valid + "extra: value\n",
+                       "name: demo\ndescription:  \n", "name: other\ndescription: d\n",
+                       "name: demo\ndescription: " + "x" * 1025 + "\n"):
+            with self.subTest(header=header[:60]):
+                self.skill_file.write_text("---\n" + header + "---\n")
+                self.assertNotEqual(0, self.run_script("audit-source").returncode)
+        self.skill_file.write_text("---\n" + valid)
+        self.assertNotEqual(0, self.run_script("audit-source").returncode)
+
+    def test_validation_removes_temporary_inventories(self):
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        self.env["TMPDIR"] = str(scratch)
+        self.sync_and_validate()
+        self.assertEqual([], list(scratch.iterdir()))
+        (self.codex / "demo").unlink()
+        self.assertNotEqual(0, self.run_script("validate").returncode)
+        self.assertEqual([], list(scratch.iterdir()))
+
     def test_validate_control(self):
         self.sync_and_validate()
 

@@ -277,6 +277,42 @@ echo apply >>"$HOME/live-apply.log"
         self.assertIn(f"Refusing credential signature in commit {unsafe}", result.stderr)
         self.assertEqual(self.remote_head(), self.initial)
 
+    def test_export_preserves_binary_files_and_modes_in_one_batch(self):
+        payload = bytes(range(256)) * 5000
+        (self.repo / "sample binary").write_bytes(payload)
+        self.executable(self.repo / "executable", "#!/bin/sh\nexit 0\n")
+        self.write("empty", "")
+        self.commit("snapshot fixture")
+        self.write("utils/scripts/check_baseline.py", """import os, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+assert (root / 'sample binary').read_bytes() == bytes(range(256)) * 5000
+assert not (root / 'empty').read_bytes()
+assert not os.access(root / 'sample binary', os.X_OK)
+assert os.access(root / 'executable', os.X_OK)
+""")
+        self.commit("check exported files")
+        self.run_sync("publish")
+
+    def test_guard_refuses_incomplete_batch_and_recovers(self):
+        real_git = shutil.which("git")
+        wrapper = self.bin / "git"
+        self.executable(wrapper, f'''#!/bin/sh
+if [ "$3" = cat-file ] && [ "$4" = --batch ]; then
+    read -r oid
+    echo "$oid blob 20"
+    printf short
+    exit 0
+fi
+exec "{real_git}" "$@"
+''')
+        result = self.run_sync("guard", success=False)
+        self.assertIn("Incomplete Git blob", result.stdout)
+        self.assertFalse((self.user / "apply.log").exists())
+        wrapper.unlink()
+        self.run_sync("guard")
+        self.assertTrue((self.user / "apply.log").exists())
+
     def test_publish_snapshot_is_the_pushed_blobs(self):
         # git archive would drop an export-ignore'd file before check-source; the snapshot is written from the blobs.
         self.write(".gitattributes", "home/policy export-ignore\nhome/example export-subst\n")

@@ -13,4 +13,4 @@ The launcher returns a summary, session ID and evidence directory. Full events s
 
 The launcher holds four slots per workstation and returns 75 when full. Other clients share the endpoint. File tools run on the workstation. Workers can search and fetch public sources with `websearch` and `webfetch`. Shell commands and delegation stay disabled. OpenCode permissions are not an OS sandbox. Use a scoped directory or approved checkout with one writer. The parent handles builds.
 
-If the launcher or host is unavailable, work directly or choose Luna yourself. Do not bootstrap a machine, switch services or interrupt inference just to delegate. For intentional backend switching or maintenance, use `platform-ops`.
+If the launcher or host is unavailable, work directly or use the parent harness’s configured workers. Do not bootstrap a machine, switch services or interrupt inference just to delegate. For intentional backend switching or maintenance, use `platform-ops`.

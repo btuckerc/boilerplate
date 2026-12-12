@@ -15,7 +15,7 @@ workflow).
 ## Astra policy across accounts
 
 The shared model policy is `home/.chezmoitemplates/codex/model-policy.toml.tmpl`.
-It selects `gpt-6.3-astra` at medium reasoning, Luna subagents at low effort with
+It selects `gpt-6.3-astra` at high reasoning for the parent and native subagents with
 four concurrent spawned threads, pins `service_tier = "default"` (Fast off),
 uses stable context management, and leaves context and compaction limits
 to the model. Interactive homes run allow-all with live web search
@@ -24,7 +24,7 @@ to the model. Interactive homes run allow-all with live web search
 `apps._default.default_tools_approval_mode = "approve"`). Per-folder trust
 (`[projects."..."]`), hook trust hashes, and per-server MCP approval settings
 have no global config bypass in Codex 0.177.1 and remain local. Local workers
-handle bounded tasks through the `local-workers` skill; independent Luna
+handle bounded tasks through the `local-workers` skill; independent Astra
 subagents receive a focused brief rather than the whole parent conversation.
 Chezmoi applies that policy to each runtime's own parsed TOML, preserving its
 other settings. TOML comments and formatting are normalized on apply.
@@ -84,14 +84,18 @@ measurements, sources, rejected tuning ideas, and verification.
 
 ```toml
 model = "gpt-6.3-astra"
-model_reasoning_effort = "medium"
+model_reasoning_effort = "high"
 service_tier = "default"
 
 [agents]
 max_concurrent_threads_per_session = 4
-default_subagent_model = "gpt-6-luna"
-default_subagent_reasoning_effort = "low"
+default_subagent_model = "gpt-6.3-astra"
+default_subagent_reasoning_effort = "high"
 ```
+
+High is the quality-oriented default. For a quick bounded task, request medium
+effort. Keep Standard speed across concurrent project panes. Fast consumes
+more plan allowance. Explicit overrides and full-history forks can differ.
 
 The cap is spawned threads per session, excluding the primary. Use
 `max_concurrent_threads_per_session`, not legacy `max_threads`. No named custom

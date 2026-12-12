@@ -55,6 +55,8 @@ according to the work. Do not add workers to a trivial task. When delegation is
 requested or appropriate under the receiving harness's rules, put the delegation
 instruction and explicit worker model and effort inside the copyable prompt.
 
+- For native Codex handoffs default to `gpt-6.3-astra` at `high` for the lead
+  and subagents unless the user specifies otherwise.
 - Default Luna implementation workers to `medium` (the OMP `task` agent
   default). Use `high` for subtle logic, substantial
   synthesis, correctness or visual review, or after one failed check, and `max`

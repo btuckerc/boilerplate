@@ -1,15 +1,15 @@
 ---
 name: local-workers
-description: Delegate checkable code, research or logs to Luna or nous from native Codex or default OMP only.
+description: Delegate checkable code, research or logs from native Codex or default OMP to their workers or nous.
 ---
 
 # Local workers
 
 Use this skill only in the default OMP profile or as a native Codex director. The zero-cloud `omp-local` profile follows its own `RULES.md`.
 
-Choose routing without asking the user to pick a model. Run `agent-triage` only on a request the user explicitly supplies; never classify automatically. The director owns requirements, integration and acceptance and does trivial work directly. Use Luna (OMP's `task` agent) for bounded implementation, research, extraction, context >128K and images. Use `nous` for small mechanical edits and supplied-log summaries with clear contracts and runnable checks. `scout` and `sonic` also run on nous. Run at most 4 local children at once across clients, per `utils/nous/serve/production.toml`. Escalation, council and release audits follow `RULES.md`. Keep the parent model unless the session explicitly configures a different one.
+Choose routing without asking the user to pick a model. Run `agent-triage` only on a request the user explicitly supplies; never classify automatically. The director owns requirements, integration and acceptance and does trivial work directly. In default OMP use Luna (the `task` agent) for bounded implementation, research, extraction, context >128K and images. Use `nous` for small mechanical edits and supplied-log summaries with clear contracts and runnable checks. `scout` and `sonic` also run on nous. Run at most 4 local children at once across clients, per `utils/nous/serve/production.toml`. Escalation, council and release audits follow `RULES.md`. Keep the parent model unless the session explicitly configures a different one.
 
-For native Codex Luna workers, use a fresh brief (`fork_turns="none"`, `model="gpt-6-luna"`). Full-history forks inherit the parent model. Use medium for ordinary implementation and tests unless the user specifies model or effort.
+For native Codex subagents use the configured GPT-6.3 Astra high defaults with a focused brief (`fork_turns="none"`) unless the user requests otherwise. Full-history forks inherit the parent model.
 Before native OMP dispatch read [OMP supervision and effort](references/omp.md).
 For the separate `nous-worker` OpenCode CLI first read [OpenCode](references/opencode.md).
 Never switch host services or install software just to delegate.

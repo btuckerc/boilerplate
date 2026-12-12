@@ -1,6 +1,6 @@
 {{- /* Shared model policy. Input is this runtime's parsed local config. */ -}}
 {{- $config := . | setValueAtPath "model" "gpt-6.3-astra" -}}
-{{- $config = setValueAtPath "model_reasoning_effort" "medium" $config -}}
+{{- $config = setValueAtPath "model_reasoning_effort" "high" $config -}}
 {{- $config = setValueAtPath "service_tier" "default" $config -}}
 {{- /* Run interactive Codex homes without approval prompts or sandboxing, with live web search. */ -}}
 {{- $config = setValueAtPath "approval_policy" "never" $config -}}
@@ -13,8 +13,8 @@
 {{- $config = setValueAtPath "features.memories" false $config -}}
 {{- $config = setValueAtPath "desktop.ambient-suggestions-enabled" false $config -}}
 {{- $config = setValueAtPath "agents.max_concurrent_threads_per_session" 4 $config -}}
-{{- $config = setValueAtPath "agents.default_subagent_model" "gpt-6-luna" $config -}}
-{{- $config = setValueAtPath "agents.default_subagent_reasoning_effort" "low" $config -}}
+{{- $config = setValueAtPath "agents.default_subagent_model" $config.model $config -}}
+{{- $config = setValueAtPath "agents.default_subagent_reasoning_effort" "high" $config -}}
 {{- /* Let the selected model supply its context and compaction defaults. */ -}}
 {{- $_ := unset $config "model_context_window" -}}
 {{- $_ := unset $config "model_auto_compact_token_limit" -}}

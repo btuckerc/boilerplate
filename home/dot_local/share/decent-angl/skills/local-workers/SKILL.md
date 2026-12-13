@@ -1,6 +1,6 @@
 ---
 name: local-workers
-description: Delegate checkable code, research or logs from native Codex or default OMP to their workers or nous.
+description: Delegating implementation, research or review to native Codex subagents or default OMP workers, including nous.
 ---
 
 # Local workers
@@ -16,8 +16,12 @@ Never switch host services or install software just to delegate.
 
 ## Bounded local-worker protocol
 
-Before delegation, agree on a runnable acceptance check. Give the worker owned files, the contract, risky invariants, observable edge cases, the acceptance command, non-goals and the expected handoff. Prefer roughly 100–150 words when sufficient. Group compatible edits and resolve design uncertainty without pre-solving routine implementation or launching an extra planner per slice.
+Give each independent change one owner. Ask them to implement it and return the patch or edits with test results. Keep coupled edits together.
 
-Run the targeted check in the parent. On failure, send a short correction (normally no more than 150 words) with the counterexample, expected and observed behavior, and the violated invariant. Rerun the full targeted check. Repair failed checks while each attempt makes progress; when a failure stops moving, cancel a stalled worker and reassess or escalate per `RULES.md`. Handle scope, context and budget blockers in the parent without model shopping.
+For research or review, request evidence for a specific decision. Reuse the investigator for an authorized fix when practical. Respect read-only scope.
+
+Keep briefs focused (100–150 words when sufficient). For edits, name files, expected behavior, invariants, edge cases, non-goals and a runnable check. Avoid a planner per edit.
+
+The parent reruns the full targeted check after integration and each repair. On failure, send the counterexample, expected and observed behavior and violated invariant (usually ≤150 words). Continue while making progress. Cancel stalled work and reassess or escalate per `RULES.md`. The parent handles scope, context and budget blockers without model shopping.
 
 Keep work direct if local queuing or delegation overhead outweighs the savings. Keep the default profile's `vision` role on Luna. Server image support does not establish OMP vision-worker acceptance. Never enable automatic cloud fallback.

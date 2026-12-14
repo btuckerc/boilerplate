@@ -15,6 +15,7 @@ convention for hosts.
 | gs305e | NETGEAR GS305E switch (5x 1G) | `10.77.77.112` | `28:94:01:8d:30:48` | - | - | - |
 | nous | AI host | `10.77.77.157` | `58:11:22:b6:4e:90` | local | - | - |
 | wincube | Apollo host, Wi-Fi only | `10.77.77.100` | `a4:b1:c1:05:85:11` (real Wi-Fi MAC) | `ssh` (see `platform-ops`) | - | - |
+| ps5 | PlayStation 5 `PS5-831` (host-id `B40AD831FD77`), Remote Play via chiaki-ng over the `clt` Tailscale route | `10.77.77.191` `ps5.home.arpa` | `e8:6e:3a:5a:ec:d9` | discovery UDP `9302`, Remote Play TCP/UDP `9295` | - | - |
 
 ## Access
 
@@ -31,7 +32,7 @@ convention for hosts.
 ## Router
 
 - dnsmasq DHCP range `.100-.199`, domain `home.arpa`; host entries be9700 .111, gs305e .112,
-  nous .157, wincube .100. Unbound forwards `home.arpa` and `77.77.10.in-addr.arpa` to
+  nous .157, wincube .100, ps5 .191. Unbound forwards `home.arpa` and `77.77.10.in-addr.arpa` to
   dnsmasq on 53053 (design in `SKILL.md`).
 - DHCP Option 121 (RFC 3442 classless static route, UUID `08f67009-5d72-4df1-a48c-83e87b88c8ab` on `lan`):
   `0.0.0.0/0,10.77.77.1,10.77.78.120/32,10.77.77.1,10.77.78.122/32,10.77.77.1,10.77.78.124/32,10.77.77.1`. Pushes `/32` host routes for `winbox` (.120), `vision` (.122), and `vision-ingress` (.124) via `10.77.77.1`
@@ -78,6 +79,7 @@ GS305E, unmanaged in practice (no agent access recorded).
 
 ## Change log
 
+- 2026-12-14 Added dnsmasq static host `ps5` `10.77.77.191` / `e8:6e:3a:5a:ec:d9` (`e67fadc7-43dd-4b18-8f4b-88a563c1dcb4`) for chiaki-ng Remote Play. Before: dynamic lease `.191`, no name. Verified `dig +short @10.77.77.1 ps5.home.arpa` `(none) -> 10.77.77.191`; PS5 discovery on UDP 9302 answers `200 Ok`.
 - 2026-12-11 Added Unbound Split-DNS override `surf.angl.gg -> 10.77.78.124` (`e2dbc44e-bf20-4aac-bc6f-523a6f6effaf`, CS2 surf page and game on Vision). Verified `dig +short @10.77.77.1 surf.angl.gg` `(none) -> 10.77.78.124`.
 - 2026-11-30 Added Unbound Split-DNS override `read.weavedweb.com -> 10.77.78.124` (`f6439bf4-177e-4743-8f22-0807248565d6`, Storyteller via Vision Caddy). Verified `dig +short @10.77.77.1 read.weavedweb.com` `(none) -> 10.77.78.124` and `https://read.weavedweb.com/api/health` HTTP 200 over `wg0`.
 

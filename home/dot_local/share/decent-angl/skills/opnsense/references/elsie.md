@@ -11,7 +11,7 @@ the user's go-ahead first. Router hardware matches clt (GMKtec NucBox M8, Ryzen 
 
 | Device | Role | IP | MAC | Where | Switch port | Access from nous | Secret | Writes |
 |---|---|---|---|---|---|---|---|---|
-| Orbi CBR750 | Cox cable modem, bridge mode | admin `192.168.100.1` | - | - | (M8 WAN) | browser on the LAN | user only | user only; every Apply drops the site 2-5 min |
+| Orbi CBR750 | Cox cable gateway, router mode after reset | gateway `192.168.1.1` | - | - | (M8 WAN) | browser on the LAN | user only | user only; every Apply drops the site 2-5 min |
 | elsie (M8) | OPNsense 26.7.9_1 router | `10.77.78.1` `elsie.home.arpa` | re0 `70:70:fc:09:0d:2d` | - | 1 (2.5G) | `opnsense-api`, tunnel below | `opnsense-api-elsie` (user `agent-api`) | API |
 | xmg1915 | Zyxel XMG1915-10EP switch | `10.77.78.112` | `70:49:a2:21:1e:f5` | - | - | SSH CLI (read), HTTPS forms (write) via mini | `zyxel-elsie` (`admin`) | `zyxel-xmg1915.md` |
 | be9700 | house AP, TP-Link (reports Archer BE600 v1.0) | `10.77.78.111` | `68:7f:f0:75:f4:5b` | house | 7 (2.5G) | `tplinkrouterc6u` via mini tunnel | `be9700-elsie` | verified `write_spf`, `tplink-archer.md` |
@@ -43,7 +43,7 @@ the user's go-ahead first. Router hardware matches clt (GMKtec NucBox M8, Ryzen 
 ## Topology
 
 ```
-Cox coax -> Orbi CBR750 (bridge) -> M8 re1 WAN (right port, power side), public DHCP + DHCPv6 /128
+Cox coax -> Orbi CBR750 (router, 192.168.1.1) -> M8 re1 WAN (right port, power side), DHCP 192.168.1.2 at last check
 M8 re0 LAN (left port, HDMI side) -> xmg1915 port 1
   port 2 -> vision (2.5G)
   port 6 -> glkvm (KVM; HDMI-in + USB-C to vision)
@@ -59,7 +59,15 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
 
 - LAN `10.77.78.1/24`, dnsmasq DHCP pool `.41-.245`, domain `home.arpa`. Host entries:
   barn-ap .110, be9700 .111, xmg1915 .112, glkvm .114, winbox .120, macmini .121, vision .122, vision-ingress .124, samsung-tv .173.
-- DNS as clt: dnsmasq on 53053, Unbound forwards `home.arpa` and `78.77.10.in-addr.arpa`
+- After the Orbi factory reset, the M8 has a private WAN. Its inbound forwards
+  (including Plex and WireGuard) need bridge mode or matching upstream forwards.
+  Outbound WireGuard to clt and OCI recovered. Verify bridge mode with the owner
+  before assuming a public lease. Do not factory reset for a DNS fault.
+- Public DNS uses verified TLS to Cloudflare (`1.1.1.1`, `cloudflare-dns.com`) and
+  Quad9 (`9.9.9.10`, `dns10.quad9.net`), DNSSEC on. On nous, `site-dns@elsie.timer`
+  checks each minute. See `~/src/homenet/recovery` and its parent README for checks,
+  limits and disable steps. It only restarts Unbound after LAN confirmation.
+- Local DNS: dnsmasq on 53053, Unbound forwards `home.arpa` and `78.77.10.in-addr.arpa`
   to it, `private-domain home.arpa,plex.direct,local.hexos.com` (exempts `*.plex.direct` and
   `*.local.hexos.com` from DNS rebind protection so LAN Plex and HexOS Local TLS resolve),
   Unbound overrides `photos.weavedweb.com`, `drive.weavedweb.com` and `read.weavedweb.com` (`ceb12d7b`) and `surf.angl.gg` (`3896d3ae`) -> `10.77.78.124` (Split-DNS
@@ -172,6 +180,11 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
   Disabled, Wake from LAN Enabled. Wake-on-LAN from off still works as a manual fallback.
 
 ## Change log
+
+- 2026-12-15 Orbi factory reset changed the M8 WAN from public to 192.168.1.2.
+  Public recursion failed on 3/3 names even after Unbound restart. Added two TLS
+  upstreams and bounded DNS recovery on nous. All three resolved, split DNS intact,
+  Apple HTTPS success on mini and barn-ap. No radio changes.
 
 - 2026-12-11 CS2 surf server (`surf.angl.gg`, repo `src/cs2-surf`): added `wireguard` pass UDP `10.77.254.5/32 -> 10.77.78.124/32:27015` max 256 states (`b7a17888`), Unbound override `surf.angl.gg -> 10.77.78.124` (`3896d3ae`); relay gained UDP 27015 DNAT ahead of per-source (1000 pkt/s) and total (3000 pkt/s, 4 MB/s) caps, an OCI ingress rule, and Cloudflare DNS-only `A surf.angl.gg -> 193.122.213.33` (after release audit `20261211T195602-audit-5aff` PASS). Verified `dig +short @10.77.78.1 surf.angl.gg` `(none) -> 10.77.78.124`, A2S via `193.122.213.33:27015` from nous (p50 105 ms), and a winbox CS2 client joined through the relay (`active`, 46 ms); photos/drive still 200.
 - 2026-12-04 vision BIOS `Fast` > `Restore AC Power Loss By IO`: Power Off -> Power On, through glkvm (reboot via TrueNAS API, Delete during POST, F4). vision down 21:22-21:28:40 UTC; apps RUNNING and photos/drive/HexOS HTTP 200 after. Not tested by pulling power.

@@ -1,27 +1,14 @@
 ---
 name: local-workers
-description: Delegating implementation, research or review to native Codex subagents or default OMP workers, including nous.
+description: Delegating to native Codex subagents or default OMP workers, including nous.
 ---
 
-# Local workers
+Only for native Codex directors and default OMP. Zero-cloud `omp-local` follows its own `RULES.md`. The director owns routing, requirements, integration and acceptance. Handle trivial work directly or when delegation costs outweigh savings. Run `agent-triage` only on explicitly supplied requests, never automatically.
 
-Use this skill only in the default OMP profile or as a native Codex director. The zero-cloud `omp-local` profile follows its own `RULES.md`.
+- Native Codex defaults to GPT-6.3 Astra medium with focused briefs (`fork_turns="none"`). Use high for difficult investigations and substantive reviews. Full-history forks inherit the parent model. Honor explicit choices.
+- Before default OMP dispatch read [routing and supervision](references/omp.md). Keep the parent model unless explicitly configured otherwise. For the separate `nous-worker` CLI read [OpenCode](references/opencode.md) first.
+- Limit local children to four across clients per `utils/nous/serve/production.toml`. Follow `RULES.md` for escalation, council and release audits. Never enable automatic cloud fallback. Don’t switch services or install software just to delegate.
 
-Choose routing without asking the user to pick a model. Run `agent-triage` only on a request the user explicitly supplies; never classify automatically. The director owns requirements, integration and acceptance and does trivial work directly. In default OMP use Luna (the `task` agent) for bounded implementation, research, extraction, context >128K and images. Use `nous` for small mechanical edits and supplied-log summaries with clear contracts and runnable checks. `scout` and `sonic` also run on nous. Run at most 4 local children at once across clients, per `utils/nous/serve/production.toml`. Escalation, council and release audits follow `RULES.md`. Keep the parent model unless the session explicitly configures a different one.
+Give each independent change one owner. Keep coupled edits together. In 100–150 words when sufficient, specify files, behavior, invariants, edge cases, exclusions and a runnable check. Request tested edits or a patch with results. Avoid per-edit planners. For research or review request decision-specific evidence. Respect read-only scope. Reuse investigators for authorized fixes when practical.
 
-For native Codex subagents use the configured GPT-6.3 Astra medium defaults with a focused brief (`fork_turns="none"`). Use high for difficult investigations and substantive reviews. Honor explicit user choices. Full-history forks inherit the parent model.
-Before native OMP dispatch read [OMP supervision and effort](references/omp.md).
-For the separate `nous-worker` OpenCode CLI first read [OpenCode](references/opencode.md).
-Never switch host services or install software just to delegate.
-
-## Bounded local-worker protocol
-
-Give each independent change one owner. Ask them to implement it and return the patch or edits with test results. Keep coupled edits together.
-
-For research or review, request evidence for a specific decision. Reuse the investigator for an authorized fix when practical. Respect read-only scope.
-
-Keep briefs focused (100–150 words when sufficient). For edits, name files, expected behavior, invariants, edge cases, non-goals and a runnable check. Avoid a planner per edit.
-
-The parent reruns the full targeted check after integration and each repair. On failure, send the counterexample, expected and observed behavior and violated invariant (usually ≤150 words). Continue while making progress. Cancel stalled work and reassess or escalate per `RULES.md`. The parent handles scope, context and budget blockers without model shopping.
-
-Keep work direct if local queuing or delegation overhead outweighs the savings. Keep the default profile's `vision` role on Luna. Server image support does not establish OMP vision-worker acceptance. Never enable automatic cloud fallback.
+The parent reruns the full targeted check after integration and every repair. On failure send the counterexample, expected and actual behavior and broken invariant (usually ≤150 words). Continue while progressing. Cancel stalled work and reassess or escalate per `RULES.md`. Resolve scope, context and budget blockers without model shopping.

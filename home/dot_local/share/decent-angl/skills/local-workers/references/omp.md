@@ -1,6 +1,6 @@
 # Default OMP dispatch
 
-In default OMP use Luna (the `task` agent) for bounded implementation, research, extraction, context >128K and images. Use `nous` for small mechanical edits and supplied-log summaries with clear contracts and runnable checks. `scout` and `sonic` also run on nous. Keep the default profile's `vision` role on Luna. Server image support does not establish OMP vision-worker acceptance.
+In default OMP use Luna (the `task` agent) for bounded implementation, research, extraction, context >128K and images. Use `nous` for small mechanical edits and supplied-log summaries with clear contracts and runnable checks. `scout` and `sonic` also run on nous.
 
 For a native OMP `nous` child, leave the task-item `tools` field unset unless naming `@tool` functions. It does not sandbox built-in file tools, and OMP may add messaging tools to a non-read-only child. Give exact paths and ask for results via `write` or `yield`. The parent inspects the artifact and runs acceptance checks the worker may not be able to run.
 

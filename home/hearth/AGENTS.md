@@ -18,3 +18,6 @@ Tucker's starting point on nous for ideas, new projects and stack questions.
   Tucker.
 - Zero-cloud work starts in `omp-local`. Mac GUI work from nous: the `mac`
   MCP (Peekaboo). New models: invoke the `model-eval` skill.
+- For Raspberry Pi projects, leave onboard power, activity and Ethernet LEDs
+  off after setup by default. Verify the model's settings and persistence
+  across a restart. Keep any dedicated setup indicator on only during setup.

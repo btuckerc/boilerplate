@@ -767,12 +767,11 @@ receipt_refusal() {
 }
 
 # With DECENT_ANGL_PUBLISH_RECEIPT set (even empty), publication requires the
-# `agent-run audit` result.json to be an
-# accepted release PASS whose candidate is the exact outgoing commit (its id
-# binds the whole history; a tree would not), and
-# DECENT_ANGL_PUBLISH_PACKET to be its audited packet (packet_sha256) whose one
-# `Audited-Range: BASE..COMMIT` line starts at or before the remote base, so the
-# audit covered every outgoing commit.
+# `agent-run audit` result.json to be an accepted release PASS whose candidate
+# is the exact outgoing commit (its id binds the whole history; a tree would
+# not), and DECENT_ANGL_PUBLISH_PACKET to be its audited packet (packet_sha256)
+# whose one `Audited-Range: BASE..COMMIT` line starts at or before the remote
+# base, so the audit covered every outgoing commit.
 check_publish_receipt() {
   local revision="$1" base="$2" receipt packet candidate expected digest ranges first meta
   [[ ${DECENT_ANGL_PUBLISH_RECEIPT+x} ]] || return 0
@@ -784,8 +783,10 @@ check_publish_receipt() {
       and (.candidate | type == "string" and test("^[0-9a-f]{40}$"))
       and (.packet_sha256 | type == "string" and test("^[0-9a-f]{64}$"))' "$receipt" >/dev/null 2>&1 ||
     receipt_refusal "receipt is not an accepted release PASS with candidate and packet_sha256" || return 1
-  # Only an Astra `agent-run audit` clears the gate, and the receipt itself must name the model.
-  jq -e '.model | type == "string" and test("\\Agpt-[0-9.]+-astra\\z")' "$receipt" >/dev/null ||
+  # Only an Astra `agent-run audit` clears the gate, and the receipt itself must name the model. agent-run
+  # never writes .identity; a receipt that has one came from another tool.
+  jq -e '(has("identity") | not) and (.model | type == "string"
+      and test("\\Agpt-[0-9]+(\\.[0-9]+)*-astra\\z"))' "$receipt" >/dev/null ||
     receipt_refusal "receipt does not name an Astra auditor from agent-run audit" || return 1
   # An agent-run receipt sits beside its run's meta.json: it must be that finished audit run, not a consult's output.
   meta="$(dirname "$(realpath "$receipt")")/meta.json"
@@ -804,7 +805,11 @@ check_publish_receipt() {
     digest="$("${SHA256[@]}" <"$packet")" || return 1
   fi
   [[ "${digest%% *}" == "$expected" ]] || receipt_refusal "packet digest differs from packet_sha256" || return 1
-  ranges="$(grep -E '^Audited-Range: ' "$packet" | tr -d '\r' || true)"
+  # Split lines exactly as agent-run audit does, so both see the same ranges.
+  ranges="$(python3 -I -c 'import sys
+for line in sys.stdin.buffer.read().decode().splitlines():
+    if line.startswith("Audited-Range: "): print(line)' <"$packet" 2>/dev/null)" ||
+    receipt_refusal "packet is not valid UTF-8" || return 1
   [[ "$ranges" =~ ^Audited-Range:\ ([0-9a-f]{40})\.\.([0-9a-f]{40})$ ]] ||
     receipt_refusal "packet needs exactly one 'Audited-Range: BASE..COMMIT' line of full ids" || return 1
   first="${BASH_REMATCH[1]}"

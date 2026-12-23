@@ -539,6 +539,15 @@ exec "{real_git}" "$@"
             "sol model": lambda: self.receipt(revision, model="gpt-6.2-sol"),
             "omp-audit receipt": lambda: self.receipt(
                 revision, model=None, identity={"serving_models": ["openai-codex/gpt-6-astra"]}),
+            "conflicting identity": lambda: self.receipt(revision, identity={"serving_models": ["vllm/DaisyRose"]}),
+            "conflicting Sol identity": lambda: self.receipt(
+                revision, identity={"serving_models": ["openai-codex/gpt-6.2-sol"]}),
+            "version without digits": lambda: self.receipt(revision, model="gpt-.-astra"),
+            "version with an empty part": lambda: self.receipt(revision, model="gpt-6..3-astra"),
+            "second range after a bare CR": lambda: self.receipt(
+                revision, extra=f"# scope\rAudited-Range: {first}..{revision}\n"),
+            "second range after a line separator": lambda: self.receipt(
+                revision, extra=f"# scope\u2028Audited-Range: {first}..{revision}\n"),
             "meta.json without run ids": lambda: (self.receipt(revision), (self.root / "meta.json").write_text(
                 '{"lane": "audit", "state": "ok"}')),
             "model with a newline": lambda: self.receipt(revision, model="gpt-6.3-astra\nDaisyRose"),

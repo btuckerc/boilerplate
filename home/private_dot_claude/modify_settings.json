@@ -51,12 +51,6 @@
 {{- $_ := set $hooks "PreToolUse" (append $pre (dict "matcher" "Bash" "hooks" (list (dict "type" "command" "command" $guard "timeout" 5)))) -}}
 {{- $config = setValueAtPath "hooks" $hooks $config -}}
 {{- end -}}
-{{- $settle := joinPath .chezmoi.homeDir ".local/bin/agent-settle-guard" -}}
-{{- $stop := list -}}{{- if and (kindIs "map" $hooks) (hasKey $hooks "Stop") -}}{{- $stop = get $hooks "Stop" -}}{{- end -}}
-{{- if and (kindIs "map" $hooks) (kindIs "slice" $stop) (not (contains $settle ($stop | toJson))) -}}
-{{- $_ := set $hooks "Stop" (append $stop (dict "hooks" (list (dict "type" "command" "command" $settle "timeout" 5)))) -}}
-{{- $config = setValueAtPath "hooks" $hooks $config -}}
-{{- end -}}
 {{- if and .chezmoi.stdin (eq $before ($config | toJson)) -}}
 {{ .chezmoi.stdin }}
 {{- else -}}

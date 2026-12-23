@@ -58,3 +58,5 @@
 .local/bin/agent-run-local-rootfs
 # Retired 2026-12-23: its exhaustive finding rounds fed the audit loop.
 .local/bin/agent-discover
+# Retired 2026-12-23: about half of its firings would have been wasted turns.
+.local/bin/agent-settle-guard

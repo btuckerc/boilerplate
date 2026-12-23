@@ -761,64 +761,81 @@ fetch_branch() {
   git -C "$REPO_ROOT" fetch "$REMOTE" "refs/heads/$BRANCH:$TRACKING" || return 1
 }
 
-receipt_refusal() {
-  echo "Receipt gate: $1; not publishing." >&2
-  return 1
-}
-
-# With DECENT_ANGL_PUBLISH_RECEIPT set (even empty), publication requires the
-# `agent-run audit` result.json to be an accepted release PASS whose candidate
-# is the exact outgoing commit (its id binds the whole history; a tree would
-# not), and DECENT_ANGL_PUBLISH_PACKET to be its audited packet (packet_sha256)
-# whose one `Audited-Range: BASE..COMMIT` line starts at or before the remote
-# base, so the audit covered every outgoing commit.
+# With DECENT_ANGL_PUBLISH_RECEIPT set (even empty), publication requires an `agent-run audit` run's
+# result.json, beside its meta.json: an accepted Astra release PASS whose candidate is the exact outgoing
+# commit (its id binds the whole history; a tree would not). DECENT_ANGL_PUBLISH_PACKET must be its audited
+# packet, whose one `Audited-Range: BASE..COMMIT` line starts at or before the remote base, so the audit
+# covered every outgoing commit. Each file is read once.
 check_publish_receipt() {
-  local revision="$1" base="$2" receipt packet candidate expected digest ranges first meta
   [[ ${DECENT_ANGL_PUBLISH_RECEIPT+x} ]] || return 0
-  receipt="$DECENT_ANGL_PUBLISH_RECEIPT"
-  packet="${DECENT_ANGL_PUBLISH_PACKET-}"
-  [[ -n "$receipt" && -f "$receipt" && -r "$receipt" ]] || receipt_refusal "receipt '$receipt' is empty or unreadable" || return 1
-  [[ -n "$packet" && -f "$packet" && -r "$packet" ]] || receipt_refusal "packet '$packet' is empty or unreadable" || return 1
-  jq -e 'type == "object" and .accepted == true and .verdict == "PASS" and .release == true
-      and (.candidate | type == "string" and test("^[0-9a-f]{40}$"))
-      and (.packet_sha256 | type == "string" and test("^[0-9a-f]{64}$"))' "$receipt" >/dev/null 2>&1 ||
-    receipt_refusal "receipt is not an accepted release PASS with candidate and packet_sha256" || return 1
-  # Only an Astra `agent-run audit` clears the gate, and the receipt itself must name the model. agent-run
-  # never writes .identity; a receipt that has one came from another tool.
-  jq -e '(has("identity") | not) and (.model | type == "string"
-      and test("\\Agpt-[0-9]+(\\.[0-9]+)*-astra\\z"))' "$receipt" >/dev/null ||
-    receipt_refusal "receipt does not name an Astra auditor from agent-run audit" || return 1
-  # An agent-run receipt sits beside its run's meta.json: it must be that finished audit run, not a consult's output.
-  meta="$(dirname "$(realpath "$receipt")")/meta.json"
-  if [[ -e "$meta" ]]; then
-    jq -e --slurpfile receipt "$receipt" '.lane == "audit" and .state == "ok" and (.run | type == "string")
-        and .run == $receipt[0].run' \
-      "$meta" >/dev/null 2>&1 || receipt_refusal "$meta is not this receipt's finished audit run" || return 1
-  fi
-  candidate="$(jq -r .candidate "$receipt")" || return 1
-  expected="$(jq -r .packet_sha256 "$receipt")" || return 1
-  [[ "$candidate" == "$revision" ]] ||
-    receipt_refusal "candidate $candidate is not the outgoing commit $revision" || return 1
-  if command -v sha256sum >/dev/null; then
-    digest="$(sha256sum <"$packet")" || return 1
-  else
-    digest="$("${SHA256[@]}" <"$packet")" || return 1
-  fi
-  [[ "${digest%% *}" == "$expected" ]] || receipt_refusal "packet digest differs from packet_sha256" || return 1
-  # Split lines exactly as agent-run audit does, so both see the same ranges.
-  ranges="$(python3 -I -c 'import sys
-for line in sys.stdin.buffer.read().decode().splitlines():
-    if line.startswith("Audited-Range: "): print(line)' <"$packet" 2>/dev/null)" ||
-    receipt_refusal "packet is not valid UTF-8" || return 1
-  [[ "$ranges" =~ ^Audited-Range:\ ([0-9a-f]{40})\.\.([0-9a-f]{40})$ ]] ||
-    receipt_refusal "packet needs exactly one 'Audited-Range: BASE..COMMIT' line of full ids" || return 1
-  first="${BASH_REMATCH[1]}"
-  [[ "${BASH_REMATCH[2]}" == "$candidate" ]] || receipt_refusal "audited range ends at ${BASH_REMATCH[2]}, not the candidate" || return 1
-  git -C "$REPO_ROOT" cat-file -e "$first^{commit}" 2>/dev/null &&
-    git -C "$REPO_ROOT" merge-base --is-ancestor "$first" "$base" &&
-    git -C "$REPO_ROOT" merge-base --is-ancestor "$first" "$revision" ||
-    receipt_refusal "audited range $first..$candidate does not cover $base..$revision" || return 1
-  printf 'RECEIPT PASS %s covers %s..%s\n' "$candidate" "$base" "$revision"
+  python3 -I -S - "$REPO_ROOT" "$1" "$2" "$DECENT_ANGL_PUBLISH_RECEIPT" "${DECENT_ANGL_PUBLISH_PACKET-}" <<'PY'
+import hashlib, json, os, re, subprocess, sys
+
+repo, revision, base, receipt_path, packet_path = sys.argv[1:]
+KEYS = {"accepted", "candidate", "findings", "missing_evidence", "model", "packet_sha256", "release", "run",
+        "summary", "verdict"}
+
+
+def need(ok, message):
+    if not ok:
+        sys.exit(f"Receipt gate: {message}; not publishing.")
+
+
+def read(path, name):
+    try:
+        with open(path, "rb") as file:
+            return file.read()
+    except OSError:
+        need(False, f"{name} '{path}' is empty or unreadable")
+
+
+def unique(pairs):
+    need(len(dict(pairs)) == len(pairs), "duplicate JSON key")
+    return dict(pairs)
+
+
+def load(path, name):
+    try:
+        data = json.loads(read(path, name).decode(), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        need(False, f"{name} is not valid JSON")
+    need(isinstance(data, dict), f"{name} is not a JSON object")
+    return data
+
+
+def ancestor(older, newer):
+    return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", older, newer],
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+receipt, packet = load(receipt_path, "receipt"), read(packet_path, "packet")
+model = receipt.get("model")
+need(isinstance(model, str) and re.fullmatch(r"gpt-[0-9]+(\.[0-9]+)*-astra", model),
+     "receipt does not name an Astra auditor")
+need(set(receipt) == KEYS, "receipt keys are not those of agent-run audit")
+need(receipt["accepted"] is True and receipt["release"] is True and receipt["verdict"] == "PASS",
+     "receipt is not an accepted release PASS")
+need(receipt["missing_evidence"] == [] and isinstance(receipt["findings"], list)
+     and all(isinstance(f, dict) and f.get("severity") == "minor" for f in receipt["findings"]),
+     "receipt PASS contradicts its findings or missing evidence")
+need(receipt["candidate"] == revision, f"candidate {receipt['candidate']!r} is not the outgoing commit {revision}")
+digest = hashlib.sha256(packet).hexdigest()
+need(receipt["packet_sha256"] == digest, "packet digest differs from packet_sha256")
+meta = load(os.path.join(os.path.dirname(os.path.realpath(receipt_path)), "meta.json"), "the run's meta.json")
+need(isinstance(receipt["run"], str) and [meta.get(k) for k in ("lane", "state", "run", "model", "base", "packet_sha256")]
+     == ["audit", "ok", receipt["run"], model, revision, digest], "meta.json is not this receipt's finished audit run")
+try:
+    ranges = [line for line in packet.decode().splitlines() if line.startswith("Audited-Range: ")]
+except UnicodeDecodeError:
+    need(False, "packet is not valid UTF-8")
+match = len(ranges) == 1 and re.fullmatch(r"Audited-Range: ([0-9a-f]{40})\.\.([0-9a-f]{40})", ranges[0])
+need(match, "packet needs exactly one 'Audited-Range: BASE..COMMIT' line of full ids")
+first, last = match.groups()
+need(last == revision, f"audited range ends at {last}, not the candidate")
+need(ancestor(first, base) and ancestor(first, revision),
+     f"audited range {first}..{last} does not cover {base}..{revision}")
+print(f"RECEIPT PASS {revision} covers {base}..{revision}")
+PY
 }
 
 publish_fetched() {

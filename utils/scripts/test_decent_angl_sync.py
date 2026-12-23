@@ -411,18 +411,31 @@ exec "{real_git}" "$@"
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.remote_head())
         self.assertEqual(len(self.check_source_runs()), 1)
 
-    def receipt(self, candidate, start=None, end=None, extra="", **fields):
+    def receipt(self, candidate, start=None, end=None, extra="", meta=None, **fields):
         import hashlib
         import json
         packet = self.root / "packet.md"
         packet.write_text(f"# packet\nAudited-Range: {start or self.initial}..{end or candidate}\n{extra}")
         data = {"accepted": True, "verdict": "PASS", "release": True, "candidate": candidate,
-                "packet_sha256": hashlib.sha256(packet.read_bytes()).hexdigest(), "model": "gpt-6.3-astra"}
+                "packet_sha256": hashlib.sha256(packet.read_bytes()).hexdigest(), "model": "gpt-6.3-astra",
+                "run": "r1", "findings": [], "missing_evidence": [], "summary": "reviewed"}
         data.update(fields)
+        run = {"lane": "audit", "state": "ok", "run": "r1", "model": data["model"], "base": candidate,
+               "packet_sha256": data["packet_sha256"], **(meta or {})}
+        (self.root / "meta.json").write_text(json.dumps(run))
         result = self.root / "result.json"
         result.write_text(json.dumps(data))
         self.env.update(DECENT_ANGL_PUBLISH_RECEIPT=str(result), DECENT_ANGL_PUBLISH_PACKET=str(packet))
         return result, packet
+
+    def duplicate(self, revision, earlier):
+        result, _ = self.receipt(revision)
+        result.write_text("{" + earlier + ", " + result.read_text()[1:])
+
+    def with_newline(self, revision, key):
+        result, _ = self.receipt(revision)
+        data = json.loads(result.read_text())
+        result.write_text(json.dumps({**data, key: data[key] + "\n"}))
 
     def test_receipt_gate_accepts_the_audited_commit(self):
         self.write("home/example", "reviewed\n")
@@ -432,12 +445,11 @@ exec "{real_git}" "$@"
         self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
         self.assertEqual(self.remote_head(), revision)
 
-    def test_receipt_gate_accepts_a_receipt_beside_its_run(self):
+    def test_receipt_gate_accepts_a_pass_with_minor_findings(self):
         self.write("home/example", "reviewed\n")
         self.commit("reviewed")
         revision = self.git("rev-parse", "HEAD").stdout.strip()
-        (self.root / "meta.json").write_text('{"model": "gpt-6.3-astra", "state": "ok", "lane": "audit", "run": "r1"}')
-        result, _ = self.receipt(revision, model="gpt-6.3-astra", run="r1")
+        result, _ = self.receipt(revision, findings=[{"severity": "minor", "claim": "x"}])
         self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
         self.assertEqual(self.remote_head(), revision)
 
@@ -451,19 +463,20 @@ exec "{real_git}" "$@"
         data = json.loads(result.read_text())
         data["packet_sha256"] = hashlib.sha256(packet.read_bytes()).hexdigest()
         result.write_text(json.dumps(data))
+        meta = json.loads((self.root / "meta.json").read_text())
+        (self.root / "meta.json").write_text(json.dumps({**meta, "packet_sha256": data["packet_sha256"]}))
         self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
 
     def test_receipt_gate_reads_meta_json_beside_a_symlinked_receipt_target(self):
         self.write("home/example", "reviewed\n")
         self.commit("reviewed")
         revision = self.git("rev-parse", "HEAD").stdout.strip()
-        result, _ = self.receipt(revision, model=None)
-        (self.root / "meta.json").write_text('{"model": "DaisyRose-27B-Quark-MXFP4", "state": "ok", "lane": "audit"}')
+        result, _ = self.receipt(revision, meta={"model": "DaisyRose-27B-Quark-MXFP4"})
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
         (elsewhere / "result.json").symlink_to(result)
         self.env["DECENT_ANGL_PUBLISH_RECEIPT"] = str(elsewhere / "result.json")
-        self.assertIn("Astra auditor", self.run_sync("publish", success=False).stderr)
+        self.assertIn("finished audit run", self.run_sync("publish", success=False).stderr)
         self.assertEqual(self.remote_head(), self.initial)
 
     def test_receipt_gate_accepts_an_astra_audit_receipt(self):
@@ -485,12 +498,11 @@ exec "{real_git}" "$@"
         self.write("home/example", "reviewed\n")
         self.commit("reviewed")
         revision = self.git("rev-parse", "HEAD").stdout.strip()
-        self.receipt(revision, model=None)
-        (self.root / "meta.json").write_text('{"model": "DaisyRose-27B-Quark-MXFP4", "state": "ok", "lane": "audit"}')
+        self.receipt(revision, meta={"model": "DaisyRose-27B-Quark-MXFP4"})
         self.env["DECENT_ANGL_PUBLISH_RECEIPT"] = "result.json"
         result = self.command("bash", str(SCRIPT), "publish", check=False, cwd=self.root)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Astra auditor", result.stderr)
+        self.assertIn("finished audit run", result.stderr)
         self.assertEqual(self.remote_head(), self.initial)
 
     def test_receipt_gate_binds_the_outgoing_history(self):
@@ -548,24 +560,28 @@ exec "{real_git}" "$@"
                 revision, extra=f"# scope\rAudited-Range: {first}..{revision}\n"),
             "second range after a line separator": lambda: self.receipt(
                 revision, extra=f"# scope\u2028Audited-Range: {first}..{revision}\n"),
-            "meta.json without run ids": lambda: (self.receipt(revision), (self.root / "meta.json").write_text(
-                '{"lane": "audit", "state": "ok"}')),
+            "NUL inside the range": lambda: self.receipt(revision, end=f"{revision[:-3]}\0{revision[-3:]}"),
+            "duplicate model": lambda: self.duplicate(revision, '"model": "gpt-6.2-sol"'),
+            "duplicate verdict": lambda: self.duplicate(revision, '"verdict": "BLOCK"'),
+            "candidate with a newline": lambda: self.with_newline(revision, "candidate"),
+            "digest with a newline": lambda: self.with_newline(revision, "packet_sha256"),
+            "blocker finding": lambda: self.receipt(revision, findings=[{"severity": "blocker"}]),
+            "missing evidence": lambda: self.receipt(revision, missing_evidence=["tests failed"]),
             "model with a newline": lambda: self.receipt(revision, model="gpt-6.3-astra\nDaisyRose"),
-            "local model in meta.json": lambda: (self.receipt(revision, model=None), (self.root / "meta.json").write_text(
-                '{"model": "DaisyRose-27B-Quark-MXFP4", "state": "ok", "lane": "audit"}')),
-            "consult output beside an ask run": lambda: (self.receipt(revision, run="r1"), (self.root / "meta.json").write_text(
-                '{"lane": "ask", "state": "ok", "run": "r1"}')),
-            "cancelled audit run": lambda: (self.receipt(revision, run="r1"), (self.root / "meta.json").write_text(
-                '{"lane": "audit", "state": "cancelled", "run": "r1"}')),
-            "another run's meta.json": lambda: (self.receipt(revision, run="r1"), (self.root / "meta.json").write_text(
-                '{"model": "gpt-6.3-astra", "state": "ok", "lane": "audit", "run": "r2"}')),
+            "no meta.json": lambda: (self.receipt(revision), (self.root / "meta.json").unlink()),
+            "consult output beside an ask run": lambda: self.receipt(revision, meta={"lane": "ask"}),
+            "cancelled audit run": lambda: self.receipt(revision, meta={"state": "cancelled"}),
+            "another run's meta.json": lambda: self.receipt(revision, meta={"run": "r2"}),
+            "no run ids": lambda: self.receipt(revision, run=None, meta={"run": None}),
+            "Sol in meta.json": lambda: self.receipt(revision, meta={"model": "gpt-6.2-sol"}),
+            "other commit in meta.json": lambda: self.receipt(revision, meta={"base": first}),
+            "other packet in meta.json": lambda: self.receipt(revision, meta={"packet_sha256": "0" * 64}),
         }
         for name, make in cases.items():
             with self.subTest(name):
                 make()
                 self.assertIn("Receipt gate:", self.run_sync("publish", success=False).stderr)
                 self.assertEqual(self.remote_head(), self.initial)
-        (self.root / "meta.json").unlink(missing_ok=True)
         _, packet = self.receipt(revision)
         packet.write_text(packet.read_text() + "edited after the audit\n")
         self.assertIn("digest", self.run_sync("publish", success=False).stderr)

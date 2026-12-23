@@ -129,6 +129,7 @@ QUOTA_LIMIT = 90
 TRANSCRIPT_DAYS = 7
 ANSWERED = ("ok", "blockers")
 RUN_ID = re.compile(r"[A-Za-z0-9_-]+")
+RUN_TAG = os.urandom(16).hex()  # in the environment of everything this process supervises on macOS
 UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 CLAUDE_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
@@ -342,23 +343,26 @@ def ignored_files(worktree):
 # Processes
 
 def descendants(group=None):
-    """Pids below this process. macOS cannot adopt orphans, so there the harness's process group counts too."""
-    table = {}
+    """Pids below this process. macOS cannot adopt orphans, so there the harness's process group and the run's tag count
+    too. Apple's own programs hide their environment, so one of those that fully detaches is missed."""
+    table, below = {}, set()
     if LINUX:
         for name in filter(str.isdigit, os.listdir("/proc")):
             with contextlib.suppress(OSError):
                 state, parent = Path("/proc", name, "stat").read_bytes().rpartition(b")")[2].split()[:2]
                 if state != b"Z":
-                    table[int(name)] = (int(parent), None)
+                    table[int(name)] = int(parent)
     else:
-        ps = subprocess.Popen(["ps", "-axo", "pid=,ppid=,pgid=,stat="], stdout=subprocess.PIPE, text=True)
-        for pid, parent, pgid, state in (line.split()[:4] for line in ps.communicate()[0].splitlines()):
-            if int(pid) != ps.pid and not state.startswith("Z"):
-                table[int(pid)] = (int(parent), int(pgid))
-    below = {pid for pid, (_, pgid) in table.items() if group and pgid == group}
+        ps = subprocess.Popen(["ps", "-axEww", "-o", "pid=,ppid=,pgid=,stat=,command="], stdout=subprocess.PIPE)
+        for line in ps.communicate()[0].splitlines():
+            pid, parent, pgid, state, *command = line.split(None, 4)
+            if int(pid) != ps.pid and not state.startswith(b"Z"):
+                table[int(pid)] = int(parent)
+                if int(pgid) == group or RUN_TAG.encode() in b"".join(command):
+                    below.add(int(pid))
     frontier = {os.getpid()} | below
     while frontier:
-        frontier = {pid for pid, (parent, _) in table.items() if parent in frontier} - below
+        frontier = {pid for pid, parent in table.items() if parent in frontier} - below
         below |= frontier
     return below - {os.getpid()}
 
@@ -393,7 +397,6 @@ def adopt_orphans():
 
 def guard(alive, command, relay_to, **options):
     """Run command until it ends or the runner closes the pipe (it asks for a stop, or died). Returns the exit code."""
-    import select
     os.setsid()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: None)  # a handler, unlike SIG_IGN, is not inherited by the harness
@@ -430,6 +433,8 @@ def supervise(command, *, cwd, env, stdout, stop, stderr=None, stdin=os.devnull,
     this process is killed. The run's locks are inherited, so the run counts as alive until they are all gone."""
     if reason := stop():
         return 1, reason
+    if not LINUX:
+        env = env | {"AGENT_RUN_TAG": RUN_TAG}
     adopt_orphans()
     with open(stdin, "rb") as source, open(stdout, "wb") as out, \
             (open(stderr, "wb") if stderr else contextlib.nullcontext(subprocess.STDOUT)) as err:

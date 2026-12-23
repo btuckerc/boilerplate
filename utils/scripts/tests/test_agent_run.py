@@ -140,12 +140,12 @@ def commit(repo, message="change"):
 
 def running(marker):
     """Processes with marker in their command line."""
-    found = []
-    for name in filter(str.isdigit, os.listdir("/proc")):
-        with contextlib.suppress(OSError):
-            if marker.encode() in Path("/proc", name, "cmdline").read_bytes():
-                found.append(int(name))
-    return found
+    table = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True).stdout
+    return [int(line.split()[0]) for line in table.splitlines() if marker in line]
+
+
+def children(pid):
+    return [int(child) for child in subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()]
 
 
 def wait_for(condition, seconds=10):
@@ -526,8 +526,7 @@ def test_a_killed_runner_leaves_no_process_and_its_patch_is_recovered(world):
 def test_a_killed_guard_leaves_no_process(world):
     marker = f"daemon-{uuid.uuid4()}"
     process = world.start("astra", {"daemon": marker})
-    children = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
-    os.kill(int(children[0]), signal.SIGKILL)
+    os.kill(children(process.pid)[0], signal.SIGKILL)
     process.wait(20)
     assert world.last()[1]["state"] == "failed" and not running(marker)
 
@@ -852,7 +851,7 @@ def test_audit_packet_must_name_the_range_and_threat_model(world, candidate):
 
 # Accept
 
-def worker(world, sh="sed -i 's/^line 2$/line two/' app.txt; echo new > new.txt", **plan):
+def worker(world, sh="sed 's/^line 2$/line two/' app.txt > new.txt; cat new.txt > app.txt; echo new > new.txt", **plan):
     done = world.launch("astra", {"sh": sh} | plan)
     assert done.returncode == 0, done.stdout + done.stderr
     return done.run.name
@@ -932,8 +931,8 @@ def test_accept_works_in_a_terminal(world):
     master, slave = os.openpty()
     done = subprocess.run([sys.executable, str(PROGRAM), "accept", name], env=world.env, stdin=slave, stdout=slave,
                           stderr=subprocess.PIPE, timeout=60)
+    shown = os.read(master, 65536)  # before the last close, when macOS drops unread output
     os.close(slave)
-    shown = os.read(master, 65536)
     os.close(master)
     assert done.returncode == 0 and b"fine" in shown and b"accepted" in shown, done.stderr
 

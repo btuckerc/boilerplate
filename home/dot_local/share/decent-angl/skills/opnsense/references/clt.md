@@ -79,6 +79,7 @@ GS305E, unmanaged in practice (no agent access recorded).
 
 ## Change log
 
+- 2026-12-19 Temporary GL-SFT1200 bench outage, 16:27:40–16:32:40 EST. One Opal source in the live virusprot table only, 0 → 1 → 0 entries. Behind Opal, HTTPS passed before the test, failed during it and passed again within 5 s. Wi-Fi and nous internet stayed up. No persistent changes.
 - 2026-12-14 Added dnsmasq static host `ps5` `10.77.77.191` / `e8:6e:3a:5a:ec:d9` (`e67fadc7-43dd-4b18-8f4b-88a563c1dcb4`) for chiaki-ng Remote Play. Before: dynamic lease `.191`, no name. Verified `dig +short @10.77.77.1 ps5.home.arpa` `(none) -> 10.77.77.191`; PS5 discovery on UDP 9302 answers `200 Ok`.
 - 2026-12-11 Added Unbound Split-DNS override `surf.angl.gg -> 10.77.78.124` (`e2dbc44e-bf20-4aac-bc6f-523a6f6effaf`, CS2 surf page and game on Vision). Verified `dig +short @10.77.77.1 surf.angl.gg` `(none) -> 10.77.78.124`.
 - 2026-11-30 Added Unbound Split-DNS override `read.weavedweb.com -> 10.77.78.124` (`f6439bf4-177e-4743-8f22-0807248565d6`, Storyteller via Vision Caddy). Verified `dig +short @10.77.77.1 read.weavedweb.com` `(none) -> 10.77.78.124` and `https://read.weavedweb.com/api/health` HTTP 200 over `wg0`.

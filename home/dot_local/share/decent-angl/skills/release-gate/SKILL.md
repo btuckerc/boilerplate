@@ -69,12 +69,3 @@ refuses again, hold the change and ask Tucker.
   change. If the redesign also blocks, stop and ask Tucker with the run ids.
 - A contract item you narrow is a scope change, not evidence: name it to Tucker
   when you report the release.
-
-## Native OMP /review of an uncommitted tree
-
-Only when Tucker explicitly requests it; it never clears a publication gate.
-Follow the `/review` prompt instead of sections 1-3, with these additions: export
-the exact files into a frozen snapshot directory, run the repo's checks there,
-and put its absolute path and digest in the packet. After a BLOCK, repeat with a
-fresh snapshot and the prior findings and their dispositions; the stop rule
-above applies.

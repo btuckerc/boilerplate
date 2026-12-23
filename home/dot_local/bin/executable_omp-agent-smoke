@@ -28,7 +28,7 @@ const USAGE = `usage: omp-agent-smoke [--agents a,b,...] [--project-agents DIR] 
 // dotenv file), so the checked root is the dispatched root.
 const AGENT_DIR = path.join(os.homedir(), ".omp", "agent");
 
-const CONTRACT_AGENTS = ["architect", "auditor", "sol", "browser", "nous", "scout", "sonic", "task", "astra"];
+const CONTRACT_AGENTS = ["architect", "sol", "browser", "nous", "scout", "sonic", "task", "astra"];
 
 interface Prediction {
 	name: string;
@@ -54,21 +54,7 @@ interface TaskResult {
 	resolvedModelIdentity?: string;
 	resolvedThinkingLevel?: string;
 	resolvedModelIsFallback?: boolean;
-	structuredOutput?: { status?: string; mode?: string; source?: string; data?: any; error?: unknown };
 }
-
-/**
- * Agents whose own `output` schema the smoke exercises: the identity task asks for one schema-valid placeholder
- * yield in strict mode, and the result must validate against the agent schema (task/structured-subagent.ts:241-254; task/executor.ts:754-789).
- */
-const SCHEMA_SMOKE: Record<string, { task: string; check: (data: any) => boolean }> = {
-	auditor: {
-		task:
-			"Identity smoke, not an audit; there is no packet. Call yield once with exactly this result and use no other tool: " +
-			`{"verdict":"UNVERIFIED","candidate":"${"0".repeat(64)}","findings":[],"missing_evidence":["identity smoke: no packet"],"summary":"identity smoke"}`,
-		check: data => data?.verdict === "UNVERIFIED" && data?.candidate === "0".repeat(64),
-	},
-};
 
 function parseArgs(argv: string[]) {
 	const opts = {
@@ -228,12 +214,6 @@ export function checkChild(pred: Prediction, result: TaskResult | undefined, ses
 	if (result.resolvedModelIsFallback) fails.push("task result reports a fallback model");
 	if (bare(result.resolvedModelIdentity) !== pred.model) fails.push(`result model ${result.resolvedModelIdentity} predicted ${pred.model}`);
 	if (result.resolvedThinkingLevel !== pred.thinking) fails.push(`result thinking ${result.resolvedThinkingLevel} predicted ${pred.thinking}`);
-	const schemaSmoke = SCHEMA_SMOKE[pred.name];
-	if (schemaSmoke) {
-		const so = result.structuredOutput ?? {};
-		if (so.status !== "valid" || so.mode !== "strict" || so.source !== "agent" || !schemaSmoke.check(so.data))
-			fails.push(`structuredOutput status=${so.status} mode=${so.mode} source=${so.source} data=${JSON.stringify(so.data)}`);
-	}
 
 	const file = findFile(sessionsDir, `${result.id}.jsonl`);
 	if (!file) return [...fails, `child session ${result.id}.jsonl not found`];
@@ -350,9 +330,8 @@ function main() {
 		const tasks = selected.map(agent => ({
 			name: agentTaskName(agent),
 			agent,
-			task: SCHEMA_SMOKE[agent]?.task ?? "Finish immediately: call yield with the smallest valid result (a one-word summary). Use no other tool.",
+			task: "Finish immediately: call yield with the smallest valid result (a one-word summary). Use no other tool.",
 			solutionSpace: "none: identity smoke",
-			...(SCHEMA_SMOKE[agent] ? { schemaMode: "strict" } : {}),
 		}));
 		const prompt =
 			`Call the task tool exactly once with context "omp-agent-smoke identity check" and exactly this tasks array, ` +

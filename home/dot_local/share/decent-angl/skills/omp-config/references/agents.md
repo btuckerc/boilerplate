@@ -15,9 +15,9 @@
 - Cloud inference is Codex-only; `cycleOrder` is default → task. Do not restore
   retired cloud providers or removed agents.
 - Keep `task.enableEffort: true` in the default profile. Omit `effort` for the
-  agent default (medium, high for `sol` and `browser`, xhigh for `architect`
-  and `auditor`). Always omit it for `browser`, `architect` and `auditor` to
-  preserve their pins. See `local-workers` for per-task choices.
+  agent default (medium, high for `sol` and `browser`, xhigh for `architect`).
+  Always omit it for `browser` and `architect` to preserve their pins. See
+  `local-workers` for per-task choices.
 - In the default profile, keep task defaults (`eager: default`, recursion depth
   1, 100-request soft budget, 30-minute runtime cap) and leave prewalk and
   background advisors off.
@@ -53,10 +53,9 @@
   `config.yml` roles/enabledModels; after a generation upgrade, run
   `omp-baseline validate` to check role families, effort and discovery, then
   confirm the exact `provider`/`model` in a fresh `omp -p --mode json` response.
-  A Sol upgrade moves the `architect`, `auditor`, `sol` and `browser` contracts
-  in `omp-agent-policy`, `RELEASE_MODEL` in `omp-audit` and the audit lane text
-  in `references/audit.md` together after `model-eval` admission controls pass. A Luna generation
-  upgrade moves the `task` model contract in
+  A Sol upgrade moves the `architect`, `sol` and `browser` contracts in
+  `omp-agent-policy` together after `model-eval` admission controls pass. A Luna
+  generation upgrade moves the `task` model contract in
   `home/dot_local/bin/executable_omp-agent-policy` alongside the `config.yml`
   role and `enabledModels` changes.
 - Keep `private_models.yml` focused on catalog overrides plus tested custom

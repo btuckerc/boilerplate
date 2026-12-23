@@ -13,8 +13,7 @@ BUN = subprocess.check_output(["mise", "which", "bun"], text=True).strip()
 REPO = pathlib.Path(__file__).resolve().parents[2]
 CHECKER = REPO / "home/dot_local/bin/executable_omp-agent-policy"
 REVIEWED = REPO / "home/private_dot_omp/private_agent/private_extensions"
-AUDITOR = REPO / "home/private_dot_omp/private_agent/private_agents/auditor.md"
-REVIEW = REPO / "home/private_dot_omp/private_agent/private_commands/private_review/index.ts"
+AGENTS = REPO / "home/private_dot_omp/private_agent/private_agents"
 FULL = ["low", "medium", "high", "xhigh", "max"]
 # What `omp models --json` writes to stderr (still exiting 0) when native loading rejects models.yml.
 REJECTED = (
@@ -97,7 +96,6 @@ class PolicyTests(unittest.TestCase):
             "astGrep.enabled": True, "retry.modelFallback": False, "task.structured": True,
         }
         self.add("architect", "@plan:xhigh", "xhigh", ["read", "grep", "glob", "web_search", "yield"])
-        shutil.copy(AUDITOR, self.agent / "private_agents/auditor.md")
         self.add("browser", "@plan:high", "high", ["eval", "web_search", "yield"])
         self.add("nous", "vllm/test", "medium", ["read", "grep", "glob", "edit", "write", "web_search", "yield"])
         self.add("scout", "vllm/test", "low", ["read", "grep", "glob", "web_search", "yield"])
@@ -105,8 +103,6 @@ class PolicyTests(unittest.TestCase):
         self.add("sonic", "vllm/test", "low", ["read", "grep", "glob", "edit", "write", "web_search", "yield"])
         consult = ["read", "grep", "glob", "web_search", "yield"]
         self.add("astra", "@astra", "high", consult)
-        (self.agent / "private_commands/private_review").mkdir(parents=True)
-        shutil.copy(REVIEW, self.agent / "private_commands/private_review/index.ts")
 
     def add(self, name, model, thinking, tools=None, description="agent"):
         text = f"---\nname: {name}\ndescription: {description}\nmodel: \"{model}\"\nthinkingLevel: {thinking}\n"
@@ -151,13 +147,13 @@ class PolicyTests(unittest.TestCase):
 
     def test_web_grants_for_managed_agents(self):
         for name in ("nous", "sonic", "browser"):
-            shutil.copy(AUDITOR.with_name(name + ".md"), self.agent / "private_agents")
+            shutil.copy(AGENTS / (name + ".md"), self.agent / "private_agents")
         # The real nous selector is a concrete local model.
         nous = self.agent / "private_agents/nous.md"
         nous.write_text(nous.read_text().replace("vllm/Qwen4-35B-A3B", "vllm/test"))
         result = self.run_checker("--json", "--catalog", self.evidence())
         self.assertEqual(result.returncode, 0, result.stderr)
-        for name in ("architect", "auditor", "astra", "scout", "nous", "sonic", "sol", "task", "browser"):
+        for name in ("architect", "astra", "scout", "nous", "sonic", "sol", "task", "browser"):
             tools = self.agent_report(result, name)["callable"]
             self.assertIn("web_search", tools)
             self.assertIn("eval" if name == "browser" else "read", tools)
@@ -319,6 +315,7 @@ class PolicyTests(unittest.TestCase):
         (prompts / "nested/clean.md").write_text("---\ndescription: ok\n---\nbody\n")
         (prompts / ".hidden.md").write_text("---\nmodel: x\n---\n")
         commands = self.agent / "private_commands"
+        commands.mkdir(parents=True, exist_ok=True)
         (commands / "clean.md").write_text("---\ndescription: ok\nargument-hint: file\n---\nbody\n")
         result = self.run_checker("--catalog", self.evidence())
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -361,8 +358,6 @@ class PolicyTests(unittest.TestCase):
         (live / "config.yml").write_text(self.config.read_text())
         for agent in (self.agent / "private_agents").iterdir():
             (live / "agents" / agent.name).write_text(agent.read_text())
-        (live / "commands/review").mkdir(parents=True)
-        shutil.copy(REVIEW, live / "commands/review/index.ts")
         cwd = self.root / "work"
         (cwd / ".omp").mkdir(parents=True)
         # Hermetic: only the variables a test passes reach the checker's environment screen.
@@ -762,7 +757,6 @@ class PolicyTests(unittest.TestCase):
         result = self.run_checker("--catalog", self.evidence(models=narrowed))
         self.assertEqual(result.returncode, 1)
         self.assertIn("EFFORT architect expected xhigh resolved high via selector-suffix (openai-codex/gpt-6.1-sol:high:xhigh)", result.stderr)
-        self.assertIn("EFFORT auditor expected xhigh resolved high via selector-suffix", result.stderr)
         self.assertNotIn("EFFORT sol", result.stderr)
 
     def test_27_live_code_surfaces(self):
@@ -1087,10 +1081,8 @@ class PolicyTests(unittest.TestCase):
         self.assertIn(f"source=user {self.agent / 'private_agents/architect.md'}", result.stdout)
         self.assertNotIn("undefined", result.stdout)
 
-    def test_38_escalation_model_lists_and_auditor_schema(self):
+    def test_38_escalation_model_lists(self):
         catalog = lambda: self.evidence()
-        auditor = self.agent / "private_agents/auditor.md"
-        original = auditor.read_text()
         # A reserve candidate fails even though Sol, listed first, resolves.
         for name, models, thinking, tools in [("architect", "@plan:xhigh, openai-codex/gpt-6-astra:xhigh", "xhigh", "\ntools: [read, grep, glob, web_search, yield]"),
                                               ("sol", "@plan, openai-codex/gpt-6-astra:high", "high", "")]:
@@ -1102,36 +1094,11 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("MODEL sol declares [@plan, openai-codex/gpt-6-astra:high] expected [@plan] (no reserve candidates)", result.stderr)
         self.add("architect", "@plan:xhigh", "xhigh", ["read", "grep", "glob", "web_search", "yield"])
         self.add("sol", "@plan", "high")
-        # Key order is irrelevant; a weaker verdict enum, a looser nested object or no schema is not.
-        reordered = original.replace("  type: object\n  additionalProperties: false\n", "  additionalProperties: false\n  type: object\n", 1)
-        self.assertNotEqual(reordered, original)
-        for text, ok in [(reordered, True), (original.replace("enum: [PASS, BLOCK, UNVERIFIED]", "enum: [PASS, BLOCK]"), False),
-                         (original.replace("        additionalProperties: false\n", "", 1), False)]:
-            auditor.write_text(text)
-            result = self.run_checker("--catalog", catalog())
-            self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
-            if not ok:
-                self.assertIn("OUTPUT auditor schema differs from the reviewed verdict schema", result.stderr)
-        head, body = original.split("output:\n", 1)
-        auditor.write_text(head + body[body.index("---\n"):])
-        self.assertIn("OUTPUT auditor schema differs", self.run_checker("--catalog", catalog()).stderr)
-        auditor.unlink()
-        self.assertIn("MISSING auditor expected user definition; effective none", self.run_checker("--catalog", catalog()).stderr)
-
-    def test_38b_review_command_imports_and_renders(self):
-        script = ("const m = await import(process.argv[1]); const c = m.default();"
-                  " const out = c.execute([], null, 'scope-x'); if (typeof out !== 'string') process.exit(3);"
-                  " process.stdout.write(out);")
-        out = subprocess.run([BUN, "-e", script, str(REVIEW)], capture_output=True, text=True)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        for text in ("scope-x", "`Threat-Model:`", "publishing needs `agent-run audit`", "release-audit rule in RULES.md."):
-            self.assertIn(text, out.stdout)
 
     def test_39_live_custom_commands(self):
         cwd, run = self.live_fixture()
         home = self.root / "home-temp"
         live = home / ".omp/agent"
-        review = live / "commands/review/index.ts"
         self.assertEqual(run().returncode, 0, run().stderr)
         for created, message in [
             (live / "commands/x/index.ts", f"UNSUPPORTED custom command {live / 'commands/x/index.ts'} sha256"),
@@ -1144,35 +1111,15 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, created)
             self.assertIn(message, result.stderr)
             shutil.rmtree(created.parent)
-        # A dot directory is not discovered; a reviewed copy in a project root is a second /review.
-        (live / "commands/.hidden").mkdir()
+        # A dot directory is not discovered.
+        (live / "commands/.hidden").mkdir(parents=True)
         (live / "commands/.hidden/index.ts").write_text("export default 1;\n")
         self.assertEqual(run().returncode, 0, run().stderr)
-        dup = cwd / ".omp/commands/review/index.ts"
-        dup.parent.mkdir(parents=True)
-        shutil.copy(REVIEW, dup)
-        self.assertIn(f"UNSUPPORTED custom command {dup} duplicates {review}", run().stderr)
-        shutil.rmtree(cwd / ".omp/commands")
-        review.write_text(review.read_text() + "// edited\n")
-        result = run()
-        self.assertIn(f"UNSUPPORTED custom command {review} sha256", result.stderr)
-        self.assertIn(f"MISSING /review override {review} (the bundled reviewer would run)", result.stderr)
-        shutil.rmtree(live / "commands/review")
-        result = run()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f"MISSING /review override {review}", result.stderr)
-        # A symlinked command dir is skipped by the native loader, so it cannot provide the override.
-        outside = self.root / "outside-review"
-        outside.mkdir()
-        shutil.copy(REVIEW, outside / "index.ts")
-        (live / "commands/review").symlink_to(outside)
-        result = run()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f"MISSING /review override {review}", result.stderr)
 
     def test_40_source_custom_commands(self):
         catalog = lambda: self.evidence()
         commands = self.agent / "private_commands"
+        commands.mkdir(parents=True, exist_ok=True)
         (commands / "board.md").write_text("---\ndescription: x\n---\nbody\n")
         self.assertEqual(self.run_checker("--catalog", catalog()).returncode, 0, self.run_checker("--catalog", catalog()).stderr)
         for created, message in [
@@ -1203,16 +1150,6 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, opaque)
             self.assertIn(f"UNSUPPORTED source {opaque} (chezmoi template", result.stderr)
             opaque.unlink()
-        shutil.rmtree(commands / "private_review")
-        result = self.run_checker("--catalog", catalog())
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f"MISSING /review override {commands / 'review/index.ts'}", result.stderr)
-        # The local profile has no commands and needs no override.
-        local = self.root / "home/private_dot_omp/private_profiles/local/private_agent"
-        (local / "private_agents").mkdir(parents=True)
-        (local / "private_config.yml").write_text(self.config.read_text())
-        result = self.run_checker("--profile", "local", "--catalog", self.evidence(models_file=local / "private_models.yml", profile="local"))
-        self.assertNotIn("/review", result.stderr)
 
 
 if __name__ == "__main__":

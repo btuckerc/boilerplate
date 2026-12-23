@@ -1,7 +1,7 @@
 # Retired 2026-09-30: the task role moved to Luna, so `task` is the cloud worker.
 .omp/agent/agents/luna.md
-# Retired 2026-10-15: /review is commands/review/index.ts (the auditor); OMP's
-# bundled /review custom command shadowed this prompt template anyway.
+# Retired 2026-10-15: OMP's bundled /review custom command shadowed this prompt
+# template anyway.
 .omp/agent/prompts/review.md
 # Retired 2026-10-23: Bitwarden helpers replaced by op-secret (1Password).
 .local/bin/bw-restic-password
@@ -49,3 +49,8 @@
 .local/bin/codex-meter-publish
 .local/bin/macos-performance-audit
 .config/decent-angl/codex-meter.env
+# Retired 2026-12-23: release audits run through agent-run audit; omp-audit and its /review override are unused.
+.local/bin/omp-audit
+.omp/agent/agents/auditor.md
+.omp/agent/commands/review
+.local/share/decent-angl/skills/omp-config/references/audit.md

@@ -36,21 +36,19 @@ description: Explicit OMP baseline changes only. Upgrades, providers, model defa
   `omp-local` zero-cloud and automatic model fallback off. New models require
   `model-eval` before adoption.
 - Publication needs an Astra `agent-run audit` (`release-gate`) from every
-  director. `/review` and `omp-audit` review uncommitted trees only, per the
-  [audit rules](references/audit.md). Never use a plain `task` call for either.
-- Before any OMP version change or rollback, read [upgrade](references/upgrade.md),
-  [models and agents](references/agents.md) and [audit rules](references/audit.md).
-  Keep the agent policy mirror in step with the release.
+  director.
+- Before any OMP version change or rollback, read [upgrade](references/upgrade.md)
+  and [models and agents](references/agents.md). Keep the agent policy mirror in
+  step with the release.
 - `omp-baseline validate` runs `omp-agent-policy` with the pinned OMP version
   and `omp models --json` and `omp config list --json` evidence. `--root .`
   alone leaves contract efforts and settings merges unverified. Static policy
   covers fresh depth-1 dispatch. Paid `omp-agent-smoke` checks actual serving
   models under auth fallback and identifies MCP proxy servers at runtime.
 - `omp-agent-policy` fails closed on unreviewed hooks, tools or extensions
-  (`REVIEWED_EXTENSIONS`), custom command modules (`REVIEWED_COMMANDS`), a
-  missing `/review` override (`commands/review/index.ts`), and unmirrored
-  `OMP_*` or `PI_*` variables or launch-dir dotenv keys, settings or MCP
-  sources. It also rejects contract agents with prewalk, retry fallback or
+  (`REVIEWED_EXTENSIONS`), custom command modules (`REVIEWED_COMMANDS`), and
+  unmirrored `OMP_*` or `PI_*` variables or launch-dir dotenv keys, settings or
+  MCP sources. It also rejects contract agents with prewalk, retry fallback or
   a model inherited only from the parent. Native probes use a scratch HOME
   and fail if `bwrap` or `sandbox-exec` is unavailable on its platform or a
   settings layer or models file contains a `!command` value. Re-verify the

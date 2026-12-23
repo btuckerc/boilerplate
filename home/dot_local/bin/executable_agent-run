@@ -54,7 +54,6 @@ RESULT_SCHEMA = {
         "blockers": {"type": "array", "items": {"type": "string"}},
     },
 }
-# Identical to the output schema in .omp/agent/agents/auditor.md.
 AUDIT_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["verdict", "candidate", "findings", "missing_evidence", "summary"],

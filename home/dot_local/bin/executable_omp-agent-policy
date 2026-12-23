@@ -49,7 +49,6 @@ const ROLE_CONFIGURED_FALLBACK: Record<string, { role: string; configuredOnly: b
 /** Default-profile contracts. `model` is an exact id or, with a leading ^, a regex. */
 const CONTRACTS: Record<string, { model: string; thinking: string; tools?: string[]; source: string; models?: string[] }> = {
 	architect: { model: "openai-codex/gpt-6.1-sol", models: ["@plan:xhigh"], thinking: "xhigh", tools: ["read", "grep", "glob", "web_search", "yield"], source: "user" },
-	auditor: { model: "openai-codex/gpt-6.1-sol", models: ["@plan:xhigh"], thinking: "xhigh", tools: ["read", "grep", "glob", "web_search", "yield"], source: "user" },
 	sol: { model: "openai-codex/gpt-6.1-sol", models: ["@plan"], thinking: "high", source: "user" },
 	browser: { model: "openai-codex/gpt-6.1-sol", models: ["@plan:high"], thinking: "high", tools: ["eval", "web_search", "yield"], source: "user" },
 	nous: { model: "^vllm/", thinking: "medium", tools: ["read", "grep", "glob", "edit", "write", "web_search", "yield"], source: "user" },
@@ -57,36 +56,6 @@ const CONTRACTS: Record<string, { model: string; thinking: string; tools?: strin
 	sonic: { model: "^vllm/", thinking: "low", tools: ["read", "grep", "glob", "edit", "write", "web_search", "yield"], source: "user" },
 	task: { model: "openai-codex/gpt-6-luna", thinking: "medium", source: "bundled" },
 	astra: { model: "^openai-codex/gpt-[0-9]+(\\.[0-9]+)?-astra$", models: ["@astra"], thinking: "high", tools: ["read", "grep", "glob", "web_search", "yield"], source: "user" },
-};
-
-/** JSON with object keys sorted, so YAML key order does not matter. */
-const canonicalJson = (v: unknown): string =>
-	JSON.stringify(v, (_k, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b))) : x));
-
-/** The auditor's verdict schema (private_agents/auditor.md `output`); omp-audit passes the deployed copy as the caller schema. */
-const AUDITOR_OUTPUT = {
-	type: "object",
-	additionalProperties: false,
-	required: ["verdict", "candidate", "findings", "missing_evidence", "summary"],
-	properties: {
-		verdict: { type: "string", enum: ["PASS", "BLOCK", "UNVERIFIED"] },
-		candidate: { type: "string", pattern: "^([0-9a-f]{40}|[0-9a-f]{64})$", description: "The exact candidate id the packet states (Git tree or commit, or a sha256)." },
-		findings: {
-			type: "array",
-			items: {
-				type: "object", additionalProperties: false,
-				required: ["severity", "location", "claim", "counterexample"],
-				properties: {
-					severity: { type: "string", enum: ["blocker", "major", "minor"] },
-					location: { type: "string", pattern: "^\\S+:[0-9]+(-[0-9]+)?$", description: "file:line or file:start-end" },
-					claim: { type: "string" },
-					counterexample: { type: "string", description: "A concrete input or state that breaks the contract." },
-				},
-			},
-		},
-		missing_evidence: { type: "array", items: { type: "string" }, description: "Mandatory evidence the packet lacks and read-only inspection cannot supply." },
-		summary: { type: "string" },
-	},
 };
 
 interface Agent {
@@ -138,12 +107,10 @@ const REVIEWED_EXTENSIONS: Record<string, string> = {
 	"a694e5052fffd962925f168d587ff014f801269a7d265e374864942c1b537408": "fleet-status.ts",
 };
 /**
- * Reviewed custom command module, by sha256. Native loader discovery: extensibility/custom-commands/loader.ts:87-143,155-179,205-229,
+ * Reviewed custom command modules, by sha256. Native loader discovery: extensibility/custom-commands/loader.ts:87-143,155-179,205-229,
  * config.ts:11-16,84-156, config/claude-paths.ts, sdk.ts:1876-1879. Re-review on change/version bump.
  */
-const REVIEWED_COMMANDS: Record<string, string> = {
-	"e1372076b6395a517c03f8dd29987f92e7c81a974d265ef2118b11f20e6ec1f9": "review/index.ts",
-};
+const REVIEWED_COMMANDS: Record<string, string> = {};
 
 const errors: string[] = [];
 
@@ -635,7 +602,7 @@ function checkSettingsJson(file: string): void {
  * discovery/claude.ts:428-475, discovery/codex.ts:454-488). Subagents inherit them (sdk.ts:704-731,2654-2658) and their tools join even an
  * explicit tool list (sdk.ts:4159-4172). Roots are over-approximated: provider toggles are ignored.
  */
-function checkLiveCode(settings: any, agentDir: string, cwd: string, requireReview: boolean): void {
+function checkLiveCode(settings: any, agentDir: string, cwd: string): void {
 	const home = os.homedir();
 	const native = [agentDir];
 	if (nonEmptyDir(path.join(cwd, ".omp"))) native.push(path.join(cwd, ".omp"));
@@ -668,26 +635,21 @@ function checkLiveCode(settings: any, agentDir: string, cwd: string, requireRevi
 			if (index) modules.push(index);
 		}
 	}
-	checkCommandModules(modules, requireReview ? path.join(agentDir, "commands", "review", "index.ts") : undefined);
+	checkCommandModules(modules);
 }
 
 /**
  * TS custom commands (extensibility/custom-commands/loader.ts:117-139): each non-dot subdirectory's first
  * index.{ts,js,mjs,cjs}. Bundled commands load first and a user/project module with the same command name replaces
  * one (:155-179, :205-229); modules are imported in every session that loads custom commands, subagents included
- * (sdk.ts:1876-1879 skips them only for restricted sessions). The default profile's /review must be the reviewed
- * module, else OMP's bundled /review dispatches its own `reviewer` instead of the auditor.
+ * (sdk.ts:1876-1879 skips them only for restricted sessions).
  */
 const COMMAND_INDEX = ["index.ts", "index.js", "index.mjs", "index.cjs"];
-function checkCommandModules(modules: string[], review: string | undefined): void {
-	let first: string | undefined;
+function checkCommandModules(modules: string[]): void {
 	for (const m of modules) {
 		const digest = createHash("sha256").update(fs.readFileSync(m)).digest("hex");
 		if (!REVIEWED_COMMANDS[digest]) errors.push(`UNSUPPORTED custom command ${m} sha256 ${digest} is not a reviewed module`);
-		else if (first) errors.push(`UNSUPPORTED custom command ${m} duplicates ${first}`);
-		else first = m;
 	}
-	if (review && !(first === review && modules.includes(review))) errors.push(`MISSING /review override ${review} (the bundled reviewer would run)`);
 }
 
 /** extensibility/extensions/loader.ts:641-658: the merged `extensions` setting adds explicit module paths. */
@@ -785,7 +747,7 @@ function canonicalSource(dir: string, name: string, canonical: string): string {
  * launch cwd). Every other launch input a deployed dir would give omp (project .omp config, settings and extensions,
  * hooks, tools, dotenv files, foreign provider files whose provider is enabled) fails closed.
  */
-function checkSourceCode(settings: any, agentDir: string, defaultAgentDir: string, requireReview: boolean): void {
+function checkSourceCode(settings: any, agentDir: string, defaultAgentDir: string): void {
 	const scan = (dir: string, onlyExtensions: boolean) => {
 		for (const e of entriesOf(dir)) {
 			const t = chezmoiTarget(e);
@@ -813,9 +775,8 @@ function checkSourceCode(settings: any, agentDir: string, defaultAgentDir: strin
 	scan(agentDir, false);
 	checkConfiguredExtensions(settings);
 	const modules: string[] = [];
-	let reviewSource: string | undefined;
 	const opaque = (p: string) => errors.push(`UNSUPPORTED source ${p} (chezmoi template, symlink or script not mirrored)`);
-	const collect = (commands: string, agentRoot: boolean) => {
+	const collect = (commands: string) => {
 		for (const e of entriesOf(commands)) {
 			const t = chezmoiTarget(e);
 			const dir = path.join(commands, e.name);
@@ -830,10 +791,9 @@ function checkSourceCode(settings: any, agentDir: string, defaultAgentDir: strin
 			const index = COMMAND_INDEX.map(n => files.find(f => fold(f.t.name) === n)).find(Boolean);
 			if (index?.t.opaque) opaque(index.p);
 			else if (index) modules.push(index.p);
-			if (agentRoot && t.name === "review" && index && !index.t.opaque && index.t.name === "index.ts") reviewSource = index.p;
 		}
 	};
-	if (commandsDir) collect(commandsDir, true);
+	if (commandsDir) collect(commandsDir);
 	const ROOTS = [".omp", ".claude", ".codex", ".gemini"];
 	// Plugin registries the deployed home would hold, as in failClosedOnPluginRoots: ~/.omp, profile and XDG plugin
 	// dirs (utils/src/dirs.ts:342-434,669-674), project .omp/plugins (discovery/helpers.ts:1091-1135) and
@@ -921,14 +881,14 @@ function checkSourceCode(settings: any, agentDir: string, defaultAgentDir: strin
 					const ct = chezmoiTarget(c);
 					if (fold(ct.name) !== "commands") continue;
 					if (ct.opaque) opaque(path.join(p, c.name));
-					else collect(path.join(p, c.name), false);
+					else collect(path.join(p, c.name));
 				}
 			}
 			if (!t.opaque && kindOf(p) === "dir") walk(p, rel);
 		}
 	};
 	walk(path.resolve(defaultAgentDir, "../.."), "");
-	checkCommandModules(modules, requireReview ? reviewSource ?? path.join(commandsDir ?? path.join(agentDir, "private_commands"), "review", "index.ts") : undefined);
+	checkCommandModules(modules);
 }
 
 /** task/discovery.ts:86-177: project, user, (plugins), bundled; first definition of a name wins. */
@@ -1600,8 +1560,8 @@ function main(): number {
 	}
 	// task/settings.ts:255-258: task.structured defaults off. With it off, task/index.ts:781-782 drops the caller's
 	// outputSchema/schemaMode even for an agent declaring structured: true (task/structured-subagent.ts:241-254 then uses
-	// only the agent's own output schema, mode from the session, default permissive), so caller-schema verdicts such
-	// as omp-audit's strict auditor schema go unenforced. This global setting is checked per contract agent below.
+	// only the agent's own output schema, mode from the session, default permissive), so caller-schema outputs go
+	// unenforced. This global setting is checked per contract agent below.
 	// session/turn-recovery.ts:2104-2187,2283-2286: on provider errors a retrying child may switch models.
 	const retrySwitches = gate(settings, "retry.enabled") !== false && (gate(settings, "retry.modelFallback") !== false || gate(settings, "retry.usageAwareFallback") === true);
 
@@ -1609,13 +1569,13 @@ function main(): number {
 	if (root) {
 		if (one("--project-agents")) dirs.push({ dir: path.resolve(one("--project-agents")!), source: "project" });
 		dirs.push({ dir: canonicalSource(agentDir, "agents", "private_agents"), source: "user", sourceTree: true });
-		checkSourceCode(settings, agentDir, defaultAgentDir, profile === "default");
+		checkSourceCode(settings, agentDir, defaultAgentDir);
 	} else {
 		const project = nearestProjectAgents(cwd);
 		if (project) dirs.push({ dir: project, source: "project" });
 		dirs.push({ dir: path.join(agentDir, "agents"), source: "user" });
 		failClosedOnPluginRoots(cwd, profile);
-		checkLiveCode(settings, agentDir, cwd, profile === "default");
+		checkLiveCode(settings, agentDir, cwd);
 	}
 	const agents = discover(dirs);
 	const byName = new Map(agents.map(a => [a.name, a]));
@@ -1675,7 +1635,6 @@ function main(): number {
 			if (profile === "default" && prewalkAuto === "on")
 				errors.push(`RUNTIME ${agent.name} automatic prewalk is on (prewalk.autoTarget ${gate(settings, "prewalk.autoTarget")})`);
 			if (c.models && JSON.stringify(agent.model ?? null) !== JSON.stringify(c.models)) errors.push(`MODEL ${agent.name} declares [${(agent.model ?? []).join(", ")}] expected [${c.models.join(", ")}] (no reserve candidates)`);
-			if (agent.name === "auditor" && canonicalJson(agent.output) !== canonicalJson(AUDITOR_OUTPUT)) errors.push("OUTPUT auditor schema differs from the reviewed verdict schema");
 			if (c.tools && JSON.stringify(agent.tools ?? null) !== JSON.stringify(c.tools)) errors.push(`TOOLS ${agent.name} declared [${(agent.tools ?? ["<all>"]).join(", ")}] expected [${c.tools.join(", ")}]`);
 			if (prewalk) errors.push(`RUNTIME ${agent.name} prewalk armed (${prewalk}): hands off model and thinking at the first edit`);
 			if (retrySwitches) errors.push(`RUNTIME ${agent.name} retry may switch models (retry.modelFallback/usageAwareFallback)`);

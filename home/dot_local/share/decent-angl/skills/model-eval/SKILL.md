@@ -59,8 +59,8 @@ escalation, because it spreads load.
    exception to the director's no-direct-launch rule). Test
    the named lane itself at its intended effort: for an `agent-run` lane, a
    copy of `agent-run` with the candidate added under a new key beside the
-   incumbent (worker lanes read a fixed `WORKER_MODELS` key, so their copy
-   replaces it); run it with the normal `AGENT_RUN_HOME`, since a scratch home
+   incumbent (a worker lane reads the `MODELS` key with its own name, so its
+   copy replaces that entry); run it with the normal `AGENT_RUN_HOME`, since a scratch home
    gets its own slot locks and can oversubscribe a pool. The dated kit under
    `~/.local/state/model-eval/` (latest: `2026-12-launch/kit`, README there)
    has `make-candidate.sh`, a calibrated seeded/clean pair, a worker task with a
@@ -93,12 +93,10 @@ escalation, because it spreads load.
    of lower added value on comparable work. Sparse samples or a streak with
    no solo findings are inconclusive.
 6. **Decide.** Write a one-line verdict per lane (adopt / trial / reject) with
-   the deciding number. Then adopt: an `agent-run` lane is its model map
-   in `executable_agent-run`: `WORKER_MODELS` (Astra and Neon workers),
+   the deciding number. Then adopt: an `agent-run` lane is its entry
+   in `executable_agent-run`: `MODELS` (workers, asks and council seats) or
    `AUDIT_MODELS` (pass audit admission and get Tucker's approval before
-   changing it, then audit that commit with the incumbent),
-   `CODEX_MODELS`/`AGY_MODELS`/`CLAUDE_MODELS` (asks and council
-   seats), plus the
+   changing it, then audit that commit with the incumbent), plus the
    lane text in `director-rules.md` (rendered to `~/.claude/CLAUDE.md` and
    `~/.gemini/GEMINI.md`) and the council skill's
    [Choose independent questions](../council/SKILL.md#choose-independent-questions) section. Confirm with

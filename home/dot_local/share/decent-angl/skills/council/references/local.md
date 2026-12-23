@@ -8,7 +8,8 @@ to no answer." Require the exact command and observed output for every
 blocker or should on code. Unexecuted suspicions are at most nits.
 
 Only launch a requested non-voting probe on runnable Python stdlib/scripts
-or POSIX shell with all dependencies and platform support in the image.
+or POSIX shell with all dependencies and platform support in nous's system
+directories or mise.
 Use `--name <run>-local-probe-rN`, the `review` schema and a separate
 `seats/local-probe-rN/`. Ask it to run the changed code to reproduce or refute
 concrete behavior. Launch alongside reviewers. Its verdict, score and

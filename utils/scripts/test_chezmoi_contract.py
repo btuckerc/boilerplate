@@ -245,6 +245,8 @@ trust_level = "trusted"
         retired.parent.mkdir(parents=True, exist_ok=True)
         retired.write_text("#!/usr/bin/env python3\n")
         retired.chmod(0o755)
+        rootfs = self.dest / ".local/bin/agent-run-local-rootfs"
+        rootfs.write_text("#!/usr/bin/env bash\n")
         token = self.dest / ".gemini/antigravity-cli/antigravity-oauth-token"
         token.parent.mkdir(parents=True, exist_ok=True)
         token.write_text("secret-token\n")
@@ -258,20 +260,21 @@ trust_level = "trusted"
         self.assertNotIn(".bashrc", managed)
         for expected in (".gemini/GEMINI.md", ".gemini/antigravity-cli/settings.json",
                          ".gemini/config/hooks.json", ".gemini/config/skills.json",
-                         ".local/bin/agent-run", ".local/bin/agent-run-local-rootfs"):
+                         ".local/bin/agent-run"):
             self.assertIn(expected, managed)
         unmanaged = set(subprocess.run([*cmd, "unmanaged", str(self.dest / ".gemini")], stdin=subprocess.DEVNULL,
                                        capture_output=True, text=True, check=True).stdout.splitlines())
         self.assertNotIn(".gemini/antigravity-cli/antigravity-oauth-token", unmanaged)
         self.assertNotIn(".gemini/antigravity-cli/installation_id", unmanaged)
-        # 2) Retired agent-run-acp is scheduled for removal under agent-host role and removed on apply.
+        # 2) Retired helpers are scheduled for removal under agent-host role and removed on apply.
         removable = set(subprocess.run([*cmd, "managed", "--include=remove"], stdin=subprocess.DEVNULL,
                                        capture_output=True, text=True, check=True).stdout.splitlines())
         self.assertIn(".local/bin/agent-run-acp", removable)
+        self.assertIn(".local/bin/agent-run-local-rootfs", removable)
         applied = subprocess.run([*cmd, "apply", "--no-tty", "--exclude", "scripts,dirs",
-                                  str(retired)], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                                  str(retired), str(rootfs)], stdin=subprocess.DEVNULL, capture_output=True, text=True)
         self.assertEqual(applied.returncode, 0, applied.stderr)
-        self.assertFalse(retired.exists())
+        self.assertFalse(retired.exists() or rootfs.exists())
 
     def test_agent_host_manages_only_codex_config_and_ignores_runtime_state(self):
         import tomllib

@@ -38,11 +38,11 @@ HEAD; CPython guards it); pk-5e1 still 0/5 at should level (one root cause flagg
 nit). The cap removed the blank answers; recall and execution-free stdlib guesses remain.
 
 Execution in the consult (2026-12-05): `agent-run ask --model local` now offers
-`bash` inside its bwrap sandbox (its own rootfs built by `agent-run-local-rootfs`,
-no network but the model relay, private writable copies of the inputs whose
-changes are discarded and never touch the host, cleared environment, a systemd
-user scope of 8 GiB/no swap/512 tasks, 128 MiB of output). Its transcript, and
-so its model/effort attestation, is command-writable: treat the receipt as the
+`bash` inside its bwrap sandbox (the host's system directories read-only since
+2026-12-23, a built rootfs before that; no network but the model relay, private
+writable copies of the inputs whose changes are discarded and never touch the
+host, cleared environment, a systemd user scope of 8 GiB/no swap/512 tasks, files
+capped at 256 MiB). Its transcript, and so its model/effort attestation, is command-writable: treat the receipt as the
 model's own record, not independent evidence.
 
 Rootfs reruns (2026-12-05): pk-7f3 seeded blocker found and verified live, 23 bash calls, no false findings; pk-5e1 0/5 known defects, one should (EACCES on an in-root file reported as 404; plausible, the packet contract is silent on unreadable files) and nits, 48 bash calls.

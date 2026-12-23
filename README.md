@@ -62,68 +62,40 @@ headless or from another harness, agents may run `agy`; they still never use its
 OAuth token outside agy. Both directors delegate through
 `agent-run` (Neon and Astra workers in their own worktrees, read-only consults,
 release audits, local Qwen runs), with receipts under
-`~/.local/state/agent-runs/`. A receipt is `ok` only when the child's own
-transcript shows the expected model and effort on every request, only the
-lane's tools, and no subagent or MCP call. `attestation_evidence` identifies
-Codex's `rollout`, Claude's `transcript`, or local
-`omp-session-worker-writable` evidence: local model/effort evidence is not an
-independent attestation. Local Qwen workers have only read, edit, write, grep
-and glob tools; the director runs acceptance checks. They run under `bwrap`
-(the runner attests it) on a minimal root: system directories, the OMP and
-Python installs, the detached worktree (writable, without Git metadata) and the OMP
-launch inputs (read-only), and no host network except a relay to the model.
-The caller's checkout is not visible, so anything a worker needs must be
-committed or in the brief. `/tmp`, `/run` and `~/.cache` are private scratch
-discarded at exit. Every `.omp` directory from OMP's working directory up to
-HOME shows as empty inside (a linked `.omp` there, or an input inside one, is
-refused), so a reviewed repository cannot add OMP plugin tools. Local inputs may not be HOME, an ancestor of it, or inside a
-hidden directory directly under it other than `~/.local/state/{council,model-eval,briefs}`. Codex Astra
-workers exclude implicit `/tmp` and `$TMPDIR` writes; their only writable
-roots are the worktree and `RUN/child/tmp`, also their `TMPDIR`, `TMP` and
-`TEMP`; other lanes retain their temporary-directory environment, with local
-workers using private `/tmp`. Runs remove `RUN/child/tmp` (and audit `tree/` and leftover `candidate.tar`)
-automatically on finish before writing the finished receipt (skipped if child stop is unconfirmed or any recorded child pid/pgid is alive). `gc --scratch-only [--older-than DAYS] [--dry-run]`
-prunes scratch (`child/tmp`, audit `tree/` and `candidate.tar`, local temp artifacts) and, for verified finished runs ended >7 days ago, that run's own child harness artifacts (Codex rollout, Claude `<uuid>.jsonl` + `<uuid>/`, Antigravity `conversations/<uuid>.db*` + `brain/<uuid>`, recording `transcripts_pruned_at`); it never removes interactive harness sessions, `~/.omp`, pre-upgrade runs lacking `transcript_verified`, top-level harness files, worktrees, receipts, or `events.jsonl` (used daily by `nous-disk-hygiene.timer` on nous). Plain `gc` (a manual director action) removes
-the worker worktree and temporary files, keeping sessions and receipts. Every `gc` mode checks recorded child pid/pgid liveness (for any run) and `/proc` references (`cwd`/`root`/`exe`/`fd`/`maps`; unavailable `/proc` reports unknown and skips/refuses) before settling or rewriting any receipt. `accept` checks `runner.lock` and all `gc` preconditions up front before staging (unless `--keep`).
-GC persists worktree-removal progress before temporary cleanup. If cleanup
-fails, `gc_tmp_error` records the error; rerun `agent-run gc ID` to retry
-without repeating worktree removal. Temporary cleanup walks relative to
-directory descriptors without recursion or following symlinks.
-BSD user flags are cleared on directories via `dir_fd` where supported (non-directories are never chmodded or chflagged; there is no absolute-path `lchflags` fallback, and ACL entries are not cleared automatically). Any entry that cannot be removed is logged and cleanup continues with remaining entries.
-`gc --older-than 0` considers all finished runs without `gc_at`, continues after
-individual failures and exits 1 if any fail. A missing caller repository does not prevent
-removal of its safely named worktree; `worktree_removed_without_repo` records
-that cleanup mode.
-As a backstop, `astra` and `local` still refuse a caller checkout under
-`/tmp` or `$TMPDIR`. Every launch also refuses state, slot-lock or run
-directories overlapping those temporary roots or the worker-worktree root;
-only the designated `RUN/child` subtree is writable inside a local run.
-`result.patch` applies to the advertised base and is saved before transcript
-verification. Runner Git commands ignore worktree attributes and disable
-filters, hooks, fsmonitor, external diffs and textconv regardless of Git
-version; `GIT_ATTR_SOURCE` requires Git 2.40+ (nous has 2.53, mac has 2.56).
-Trusted global excludes are preserved. Worker outputs must be regular,
-non-symlink files; FIFOs cannot block settlement. Verification reads are
-bounded to 512 MiB total and 16 MiB per JSONL line; `worker_bytes_read` records
-the total in `meta.json`. Exceeding a limit leaves the patch intact and the
-receipt unverified. Workers cannot launch
-`agent-run` recursively. `meta.json` lists files a `--setup` step changed.
-`--setup` is director input: it runs unsandboxed in the worktree with the
-director's own rights before the worker starts. Setup keeps director SSH,
-IPC and temporary-directory settings, but drops session identity and provider
-credential variables; it is not marked as an agent-run child.
+`~/.local/state/agent-runs/`. `agent-run --help` is the reference.
+
+- A run is a directory holding the brief, the harness's raw output, `result.json`,
+  a worker's `result.patch` and the receipt `meta.json`. It is alive exactly
+  while its `runner.lock` is held. A guard process stops everything the harness
+  started when it ends, is cancelled, times out or loses its runner.
+- A receipt is `ok` only when the harness's own record shows the requested
+  model, effort and sandbox and only the lane's tools. For local runs that
+  record is writable by the worker, so it is not independent evidence.
+- Workers edit a detached worktree with read-only Git. The director's checkout
+  changes only through `accept`, which merges the patch, stages it and runs
+  `repo-check`. Consults and audits cannot write to the repository. An audit
+  reads the exported candidate, its packet and any repair diff.
+- The sandboxes are the harnesses' own: Codex permission profiles, agy's
+  terminal sandbox, Claude's tool list. On Linux `bwrap` also hides other
+  credentials and agent sockets from Claude, and holds the local lanes to the
+  committed worktree, the named inputs and the model relay.
+- Codex workers write only their worktree and `RUN/child/tmp`. They can read
+  the director's files except credential stores. An explicit `--net` opens the
+  SSH identity and `op-secret` to them.
+- `--setup` is director input and runs unsandboxed in the worktree first.
+- `gc` removes a finished run's worktree and scratch and keeps its receipt. It
+  saves changes made after the patch as `late.patch` and refuses what it cannot
+  capture. `gc --scratch-only` (daily on nous) leaves worktrees alone and prunes
+  a verified run's own transcripts after 7 days. Interactive sessions are never
+  touched.
 
 Cloud runs can search and fetch public sources. Keep private content and
-secrets out of public requests. In `meta.json`, `web` lists configured web
-grants and `network` records whether sandbox commands get network access.
-Neither guarantees a site is reachable.
+secrets out of public requests. In `meta.json`, `network` records whether
+sandboxed commands get network access. It does not prove a site is reachable.
 
-- Codex uses live search and checks command networking on every rollout
-  turn. Consults and audits use read-only profiles. Audit inputs are the
-  exported candidate, packet and any repair diff. Astra workers
-  have network access by default while commands can read the director's
-  files. Use trusted tasks and dependencies. `--no-net` disables worker
-  command networking while leaving hosted search on. `--net` still works.
+- Codex uses live search. Astra workers' commands have network access by
+  default, so use trusted tasks and dependencies. `--no-net` turns it off and
+  leaves hosted search on.
 - Claude consults offer WebSearch and WebFetch without a shell. Neon uses
   `search_web` and `read_url(*)` for URL reads and sandbox web requests.
   agy's transcript shows tool calls, not the effective network policy.

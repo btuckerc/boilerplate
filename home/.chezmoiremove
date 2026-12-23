@@ -54,3 +54,5 @@
 .omp/agent/agents/auditor.md
 .omp/agent/commands/review
 .local/share/decent-angl/skills/omp-config/references/audit.md
+# Retired 2026-12-23: local runs use the host's read-only system directories, not a built rootfs.
+.local/bin/agent-run-local-rootfs

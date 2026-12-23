@@ -200,23 +200,14 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     mounts, and `.`/`tmux-`/`ssh-`/`systemd-private-`/`snap-private-tmp`.
     `/tmp/claude-*` is aged out per file by `systemd-tmpfiles` (10 d), not by
     `nous-tmp-clean`.
-  - `agent-run`: removes `child/tmp`, audit `tree/`, and leftover `candidate.tar`
-    on run finish before writing the finished receipt (all lanes; skipped if child
-    process group stop is unconfirmed or any recorded child pid/pgid is alive).
-    `agent-run gc --scratch-only [--older-than DAYS] [--dry-run]` removes
-    `child/tmp`, audit `tree/` and `candidate.tar`, local temp artifacts, and
-    (for verified finished runs ended >7 d ago) that run's own child harness
-    artifacts (Codex rollout, Claude `<uuid>.jsonl` + `<uuid>/`, Antigravity
-    `conversations/<uuid>.db*` + `brain/<uuid>`), recording
-    `transcripts_pruned_at` in `meta.json` (legacy receipts lacking
-    `child.transcript_verified` are evaluated with the same verification
-    predicate from their stored receipt fields and skipped unless they pass).
-    Every `gc` mode checks liveness (any run's recorded child
-    pid/pgid) and `/proc` references (`cwd`/`root`/`exe`/`fd`/`maps`; unavailable
-    `/proc` reports unknown and skips/refuses) before settling or rewriting any
-    receipt. `accept` checks `runner.lock` and all `gc` preconditions up front
-    before staging (unless `--keep`). `events.jsonl` is kept (`council-yield`
-    reads cost from it).
+  - `agent-run`: removes `child/tmp`, audit `tree/` and leftover `candidate.tar`
+    when a run ends. `agent-run gc --scratch-only [--older-than DAYS] [--dry-run]` removes
+    what is left of them and, for verified runs that ended >7 d ago, that run's
+    own harness transcripts (Codex rollout, Claude `<uuid>.jsonl` + `<uuid>/`,
+    Antigravity `conversations/<uuid>.db*` + `brain/<uuid>`), recording
+    `transcripts_pruned_at` in `meta.json`. A run is alive exactly while its
+    `runner.lock` is held; `gc` skips those. `events.jsonl` is kept
+    (`council-yield` reads cost from it).
   - `nous-disk-hygiene.timer` (chezmoi user timer on `agent-host`, daily `03:30`
     + up to 30 min jitter, `Persistent=true`, `TimeoutStartSec=infinity`,
     `Nice=19`, `IOSchedulingClass=idle`; `~/.local/bin/nous-disk-hygiene`,

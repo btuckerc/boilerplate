@@ -25,7 +25,9 @@ LincPlus LincStation N2 all-flash NAS at `elsie` (Intel N100 4C Quick Sync, 16 G
 For delegated SSH work, use `agent-run astra --net --repo DIR --brief FILE` on a host
 with a route to Vision, a verified host key and the fleet identity. Scope the brief to
 the required operations. Check with `timeout 15 ssh -o BatchMode=yes vision true`.
-Codex workers use the identity file directly. The runner strips `SSH_AUTH_SOCK`.
+Only an explicit `--net` lets a Codex worker read the SSH identity and `op-secret`'s
+token. Default networking hides them. Codex workers use the identity file directly.
+The runner strips `SSH_AUTH_SOCK`.
 In a Linux user namespace, OpenSSH can reject a root-owned include under
 `/etc/ssh/ssh_config.d` because the owner appears as `nobody`. The runner supplies
 a worker-only `ssh` on PATH for this case, including calls from `vision-ctl`.
@@ -34,7 +36,8 @@ Keep host key verification enabled.
 
 For Neon use `agent-run neon --net --repo DIR --brief FILE` or, for read-only checks,
 `agent-run ask --model neon --net --repo DIR --brief FILE`. This runs all commands
-outside agy's terminal sandbox as the host user. Scope the brief to the required
+outside agy's terminal sandbox as the host user, in a bwrap mount that keeps the repo
+read-only, hides other providers' credentials and agent sockets, and has no `sudo`. Scope the brief to the required
 operations, such as `ssh vision true` and `vision-ctl status`. Without `--net`,
 Neon has web access only. Supply sanitized results to other consults. A 401 from
 `http://10.77.78.122/api/v2.0/system/info` confirms HTTP reachability only.

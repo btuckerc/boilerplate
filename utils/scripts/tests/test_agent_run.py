@@ -349,7 +349,8 @@ def fast(monkeypatch, tmp_path):
 @pytest.mark.parametrize("lane, search", [("ask astra", "web_search"), ("ask neon", "search_web"),
                                           pytest.param("ask opus", "WebSearch", marks=needs_bwrap)])
 def test_progress_counts_steps_on_stderr_without_worker_text(world, fast, lane, search):
-    events = [STARTS[lane](search), STARTS[lane]("evil\x1b[2J\nforged"), {"type": "item.started"}]
+    events = [STARTS[lane](search), STARTS[lane]("evil\x1b[2J\nforged"), {"type": "item.started"},
+              {"type": "item.started", "item": {"type": "tool_call", "tool": "exec"}}]
     done = world.run("--json", *world.arguments(lane, {"steps": events, "sleep": 1.4}))
     assert done.returncode == 0 and json.loads(done.stdout)["meta"]["state"] == "ok"
     assert "1 searches, 1 other steps\n" in done.stderr and "no new step for" in done.stderr

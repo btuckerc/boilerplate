@@ -475,8 +475,8 @@ STEPS = {"web_search": "searches", "search_web": "searches", "WebSearch": "searc
 def steps(event):
     """The names of the tool calls that one harness event starts."""
     update = event.get("step_update") or {}
-    if event.get("type") == "item.started":  # codex
-        return [event["item"]["type"]]
+    if event.get("type") == "item.started":  # codex, whose exec tool also reports each command it runs
+        return [] if event["item"].get("tool") == "exec" else [event["item"]["type"]]
     if event.get("type") == "tool_execution_start":  # omp
         return [event.get("toolName")]
     if event.get("type") == "assistant":  # claude

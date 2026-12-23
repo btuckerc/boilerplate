@@ -191,8 +191,7 @@ python3 utils/scripts/check_baseline.py
 The utility reports metadata and coverage limitations, never conversation text.
 Use `--home PATH` repeatedly to audit selected homes and `--output PATH` to save
 a snapshot. Compare like tasks and quality outcomes before asserting savings.
-The existing `codex-meter`/`codex-budget` tools remain responsible for actual
-account allowance snapshots; this utility does not replace them.
+`agent-quota` reports actual account allowance.
 
 Local evidence (not committed):
 `~/.local/state/codex-audits/usage-2026-09-19.json`; worker runs

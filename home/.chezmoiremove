@@ -42,3 +42,10 @@
 .local/bin/agent-triage
 # Retired 2026-12-23: one project's skill, now in chandelier-reconstruction-20260907/.agents/skills.
 .local/share/decent-angl/skills/chandelier-print
+# Retired 2026-12-23: agent-quota replaced codex-meter (last data April); the performance audit was never used.
+.local/bin/codex-budget
+.local/bin/codex-meter
+.local/bin/codex-meter-aggregate
+.local/bin/codex-meter-publish
+.local/bin/macos-performance-audit
+.config/decent-angl/codex-meter.env

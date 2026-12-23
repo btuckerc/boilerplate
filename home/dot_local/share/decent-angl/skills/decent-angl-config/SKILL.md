@@ -25,8 +25,8 @@ checkout. Never author or apply from exported validation snapshots.
    Never auto-commit, auto-stash or reset local work. Resolve divergence explicitly.
 5. Review all outgoing commits before `decent-angl-sync reconcile`, which
    publishes, applies and installs pins. For gated releases follow `release-gate`.
-   Set `DECENT_ANGL_PUBLISH_RECEIPT` to the accepted `agent-run audit` or
-   `omp-audit` result.json and `DECENT_ANGL_PUBLISH_PACKET` to its packet
+   Set `DECENT_ANGL_PUBLISH_RECEIPT` to the accepted `agent-run audit`
+   result.json and `DECENT_ANGL_PUBLISH_PACKET` to its packet
    with one `Audited-Range: BASE..COMMIT`. PASS must cover that exact commit and range.
 6. Verify clean `decent-angl-sync status` on nous and via `ssh mac`.
    Mini and T14 are optional. Mark offline hosts unverified.

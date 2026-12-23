@@ -14,14 +14,14 @@ skill produces the decision and its evidence.
 
 | Lane | Entry point | Pool | Current |
 | --- | --- | --- | --- |
-| Director | `claude` / `agy` | Claude Max / Google AI | Opus 5.5 high / Gemini 4 Neon |
+| Director | `claude` / `agy` | Claude Max / Google AI | Opus 5.6 high / Gemini 4 Neon |
 | Implementation | `agent-run neon` or `agent-run astra` | Google AI / Codex | Gemini 4 Neon high / GPT-6.3 Astra high |
 | Consults | `agent-run ask --model <by question>` | per model | Astra 6.3 first, Neon for validation and input, Opus or Fable only by request |
 | Release audit | `agent-run audit` | Codex | GPT-6.3 Astra high |
 | Extraction | `agent-run ask --model luna` | Codex | Luna low |
 | Council seats | `agent-run ask --model astra/neon` | per seat | Astra 6.3 high and Neon high. Other seats only by name or Local under `AGENT_LOCAL_ONLY`. Never Sol. |
 | Local worker | `agent-run local`, `ask --model local`, `omp-local` | nous GPU, no quota | Qwen4-35B-A3B (vllm-rdna4; llama.cpp and DaisyRose-27B archived) |
-| Legacy OMP roles | `config.yml` roles | Codex | Sol high default, Luna `task`/`vision` |
+| Legacy OMP roles | `config.yml` roles | Codex | GPT-6.1 Sol high (OMP cannot discover Astra 6.3 yet), Luna `task`/`vision` |
 
 A candidate must beat the incumbent for one lane on quality per unit of that
 lane's pool. Near-equal quality on a different pool can still win for
@@ -55,7 +55,8 @@ escalation, because it spreads load.
    weekly reset loses to a slightly weaker model on a pool with headroom.
 5. **Smoke.** For an `agent-run` lane, the scratch receipt below confirms the
    exact served model (never start `codex` or `claude -p` yourself); for an OMP
-   role, `omp -p --mode json --no-session --model CANDIDATE "Reply OK"`. Test
+   role, `omp -p --mode json --no-session --model CANDIDATE "Reply OK"` (the one
+   exception to the director's no-direct-launch rule). Test
    the named lane itself at its intended effort: for an `agent-run` lane, a
    copy of `agent-run` with the candidate added under a new key beside the
    incumbent (worker lanes read a fixed `WORKER_MODELS` key, so their copy

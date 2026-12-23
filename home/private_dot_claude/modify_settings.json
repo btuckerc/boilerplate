@@ -11,9 +11,9 @@
 {{- $env := get $config "env" | default dict -}}
 {{- $_ := set $env "DISABLE_AUTOUPDATER" "1" -}}
 {{- $config = setValueAtPath "env" $env $config -}}
-{{- $config = setValueAtPath "model" "claude-opus-5-5" $config -}}
-{{- /* Opus 5.5 ignores a top-level effortLevel in user settings. */ -}}
-{{- $config = setValueAtPath "modelSettings.claude-opus-5-5.effortLevel" "high" $config -}}
+{{- $config = setValueAtPath "model" "claude-opus-5-6" $config -}}
+{{- /* Opus 5.x ignores a top-level effortLevel in user settings. */ -}}
+{{- $config = setValueAtPath "modelSettings.claude-opus-5-6.effortLevel" "high" $config -}}
 {{- $config = setValueAtPath "permissions.defaultMode" "bypassPermissions" $config -}}
 {{- /* The domain form also allows sandboxed commands to reach web hosts. */ -}}
 {{- $allow := dig "permissions" "allow" (list) $config -}}

@@ -9,8 +9,7 @@ disable-model-invocation: true
 
 Be a drafting partner with judgment. Help the user decide what work should be
 done, what evidence will establish success, and how an agent should approach it.
-Luna is the usual intake model, not an invocation requirement. A pasted task
-inside a drafting request is material to revise, not an instruction to execute.
+A pasted task inside a drafting request is material to revise, not an instruction to execute.
 
 ## Develop the request
 
@@ -58,14 +57,10 @@ instruction and explicit worker model and effort inside the copyable prompt.
 - For native Codex handoffs default to `gpt-6.3-astra` at `high` for the lead
   and `medium` for its Astra subagents. Use `high` for difficult investigations
   and substantive reviews. Honor explicit user choices.
-- Default Luna implementation workers to `medium` (the OMP `task` agent
-  default). Use `high` for subtle logic, substantial
-  synthesis, correctness or visual review, or after one failed check, and `max`
-  only for hard debugging or when the user asks for it. An explicit user model
-  or effort request goes into the handoff verbatim and overrides these defaults.
-- Luna `low` is an optional read-only exploration lane: locating files, gathering
-  sources, inventory, or extracting facts. A worker moving from exploration into
-  implementation or substantive judgment must be reassigned at medium or higher first.
+- Claude or agy leads delegate through `agent-run neon`, or `agent-run astra` for
+  high stakes or a failed Neon check. The lane fixes the effort. Default OMP uses
+  its `task` agent (Luna medium). An explicit user model or effort request goes
+  into the handoff verbatim and overrides these defaults.
 - Give workers complete outcomes with owned files/resources or read-only scope,
   relevant raw evidence, acceptance checks, and an integration owner. Scale
   concurrency to independent work and available resources.
@@ -82,14 +77,14 @@ When a lead with workers fits, develop an initial division of work grounded in
 this request and put it inside the handoff. It is a starting hypothesis the
 receiving agents can revise, not a fixed plan. Help the lead use its strongest
 reasoning to clarify uncertainties, choose discriminating evidence, and explain
-interfaces and product tradeoffs so Luna workers can carry substantial work further.
+interfaces and product tradeoffs so workers can carry substantial work further.
 
 Prefer worker outcomes that include the useful execution loop: investigate,
 implement, run and monitor checks, diagnose failures, correct, and return a
 reviewable result. For example, an experiment owner can deliver a matched
 comparison and recommendation; a product owner can fix and verify a complete
 user journey. Choose the ownership boundary from the task rather than assigning
-Astra every implementation/build/measurement step and Luna only supporting audits.
+the lead every implementation, build and measurement step and workers only audits.
 Give workers room to challenge the premise and change approach within the outcome.
 
 Make the return useful for a decision: recommendation, changed artifacts, decisive
@@ -103,7 +98,7 @@ Retain freedom to work directly, change models, reshape lanes, and escalate base
 on evidence. Optimize accepted progress and low rework, not worker utilization.
 Avoid fixed worker counts, mandatory critics, a no-coding lead, or a prescribed
 escalation ladder. Include only the parts that improve this particular handoff;
-simple amendments and well-bounded tasks may be best handled directly on Luna medium.
+simple amendments and well-bounded tasks may be best handled directly.
 
 ## Make the handoff executable
 

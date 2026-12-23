@@ -1,6 +1,6 @@
 ---
 name: auditor
-description: Independent exact-candidate release audit before a consequential apply, commit or publish. Dispatch through `/review` or `omp-audit`. Not design advice.
+description: Independent exact-candidate release audit before a consequential apply or commit. Dispatch through `/review` or `omp-audit`. Not design advice.
 tools: [read, grep, glob, web_search, yield]
 model: ["@plan:xhigh"]
 thinkingLevel: xhigh

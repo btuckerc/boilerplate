@@ -126,3 +126,11 @@ Verdict: 6.3 Astra takes the Astra ask/seat and the Codex interactive default. T
 fix). Benchmarks were not compared (unverified).
 Sources: [Introducing GPT-6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/),
 [9to5Mac](https://9to5mac.com/2026/12/11/openai-gpt-6-3-astra-announcement/)
+
+## 2026-12-23: Opus 5.6 directs; Sol leaves `agent-run`
+
+Tucker chose Opus 5.6 high for the director and the `opus` consult. One consult receipt served
+`claude-opus-5-6` with no verification issue. Benchmarks, price and quota burn were not compared.
+Sol left the `agent-run` worker, consult and audit lanes: Astra 6.3 covers them, and the last Sol run
+was 2026-12-11. Only an Astra `agent-run audit` clears the publish gate. OMP keeps 6.1 Sol until its
+Codex client discovers Astra 6.3.

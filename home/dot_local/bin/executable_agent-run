@@ -116,17 +116,15 @@ prior blocker or major whose counterexample still reproduces, or the repair intr
 major as minor with its claim starting "Non-blocking major: ". Prior minors change nothing in the verdict.
 """
 SLOT_POOLS = {"codex": 3, "claude": 2, "agy": 10, "local": 4}
-CODEX_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.3-astra", "high"),
-                "luna": ("gpt-6-luna", "low")}
+CODEX_MODELS = {"astra": ("gpt-6.3-astra", "high"), "luna": ("gpt-6-luna", "low")}
 # Neon runs the unmodified Antigravity CLI in print mode on Tucker's sign-in, which Google's terms
 # (clause 6, 2026-12-01) allow as a subagent of another harness. The slug carries the effort.
 AGY_MODELS = {"neon": ("gemini-4-neon-high", "high")}
-CLAUDE_MODELS = {"opus": ("claude-opus-5-5", "high"), "fable": ("fable", "high")}
-WORKER_MODELS = {"sol": ("gpt-6.2-sol", "high"), "astra": ("gpt-6.3-astra", "high"),
-                 "neon": ("gemini-4-neon-high", "high")}
-AUDIT_MODELS = {"sol": ("gpt-6.2-sol", "xhigh"), "astra": ("gpt-6.3-astra", "high")}
+CLAUDE_MODELS = {"opus": ("claude-opus-5-6", "high"), "fable": ("fable", "high")}
+WORKER_MODELS = {"astra": ("gpt-6.3-astra", "high"), "neon": ("gemini-4-neon-high", "high")}
+AUDIT_MODELS = {"astra": ("gpt-6.3-astra", "high")}
 # agy runs in its native harness: its default prompt, the repo or worktree as its workspace (so the repo's
-# AGENTS.md loads, as for Sol), and the agent-run-consult and agent-run-worker agents chezmoi installs in
+# AGENTS.md loads, as for Astra), and the agent-run-consult and agent-run-worker agents chezmoi installs in
 # ~/.gemini/config/agents. By default run_command uses agy's terminal sandbox (read_url grants web access;
 # utils/nous/apparmor/antigravity grants user namespaces on Ubuntu). With --net, commands run as the
 # host user. The session's file rules apply only to the file tools in that mode.
@@ -147,8 +145,8 @@ CLAUDE_WEB = ("WebSearch", "WebFetch")
 CLAUDE_READ_TOOLS = ("Read", "Grep", "Glob", *CLAUDE_WEB)
 CLAUDE_TOOLS = {*CLAUDE_READ_TOOLS, "StructuredOutput"}
 LOCAL_TOOLS = ("read", "edit", "write", "grep", "glob")
-CODEX_WORKER_LANES = ("sol", "astra")
-WORKER_LANES = ("sol", "astra", "local", "neon")  # each returns result.patch from its own worktree
+CODEX_WORKER_LANES = ("astra",)
+WORKER_LANES = ("astra", "local", "neon")  # each returns result.patch from its own worktree
 # The consult may run commands (bash) to check a claim: inside the sandbox below there is no
 # network except the model relay, inputs are private writable copies (changes are discarded and
 # never touch the host), and /tmp, /run and ~/.cache are private scratch.
@@ -7385,7 +7383,7 @@ def accept(args, root):
 
     with get_run(root, args.run, persist=False, lock_accept=True) as (run, meta), contextlib.ExitStack() as files:
         if meta.get("lane") not in WORKER_LANES or meta.get("state") not in {"ok", "blockers"}:
-            raise ValueError(f"accept requires a finished sol, astra, local or neon run in state ok or blockers "
+            raise ValueError(f"accept requires a finished astra, local or neon run in state ok or blockers "
                              f"(got {meta.get('lane')}/{meta.get('state')})")
         try:
             run_lock = files.enter_context(open_lock(run / "runner.lock", create=False))
@@ -7735,8 +7733,6 @@ def nonnegative(value):
 
 
 LANE_HELP = {
-    "sol": f"{WORKER_MODELS['sol'][0]} ({WORKER_MODELS['sol'][1]}) implements in its own worktree and returns "
-           "result.patch",
     "astra": f"{WORKER_MODELS['astra'][0]} ({WORKER_MODELS['astra'][1]}), the strongest Codex implementer, "
              "implements in its own worktree and returns result.patch: for substantial or design-heavy work, or a failed Neon check",
     "neon": f"{WORKER_MODELS['neon'][0]} ({WORKER_MODELS['neon'][1]}), the default implementer, works in its own "
@@ -7747,7 +7743,7 @@ LANE_HELP = {
              "evidence is worker-writable, not independent attestation; from a cloud session it is cheap compute, not "
              "privacy (zero-cloud work starts in omp-local)",
     "ask": "read-only consult, model by question: neon (fast, precise), astra (high-consequence design or lifecycle), "
-           "sol (a repro or invariant), opus (fresh-context skeptic), fable (visual craft), luna (bounded extraction), "
+           "opus (fresh-context skeptic), fable (visual craft), luna (bounded extraction), "
            "local (zero-cloud; requires agent-run-local-rootfs; copies only --repo and --add-dir into private writable "
            "copies whose changes are discarded and never touch the host, not the brief's folder and nothing under "
            "/tmp or /run; may run commands in its sandbox: no network but the model, cleared environment (small "
@@ -7781,7 +7777,7 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     subs = parser.add_subparsers(dest="lane", required=True)
-    for lane in ("sol", "astra", "neon", "ask", "audit", "local"):
+    for lane in ("astra", "neon", "ask", "audit", "local"):
         sub = subs.add_parser(lane, help=LANE_HELP[lane], description=LANE_HELP[lane])
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         sub.add_argument("--repo", required=lane != "ask")

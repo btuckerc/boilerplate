@@ -8,23 +8,12 @@ rewriting the drafting workflow. User choices override these defaults.
 
 | Candidate | Useful starting role | Effort guidance |
 | --- | --- | --- |
-| Luna | Interactive drafting; bounded work with clear verification | medium for implementation (the OMP agent default); high for subtle logic, substantive review or after one failed check; max for hard debugging or on user request; low only for read-only exploration |
-| Terra | Everyday coding with manageable ambiguity | medium initially; increase when the reasoning burden warrants it |
-| Sol | Cross-cutting professional work and synthesis | medium initially; choose greater effort for interdependent reasoning |
-| Astra | Difficult architecture, uncertain diagnosis, or integration with costly errors | medium or high based on uncertainty; xhigh/max when justified by depth or observed failures |
+| Neon (`agent-run neon`) | Default implementer for Claude and agy leads | fixed by the lane |
+| Astra (`agent-run astra`, native Codex) | High stakes, uncertain diagnosis, costly integration, or after a failed Neon check | fixed by the lane; native Codex children medium, high for hard investigations and reviews |
+| Luna | OMP `task` agent; bounded read-only extraction | medium for `task`, low for extraction |
 
-There is no requirement to fail on medium before choosing high, or to escalate
-through every model. A missing tool, stale evidence, or bad task contract needs
-that problem fixed rather than more reasoning alone. Ultra is not a routine
-recommendation: use only when explicitly requested and supported, after checking
-its harness-specific behavior.
-
-Official [model descriptions](https://developers.openai.com/api/docs/models)
-describe Luna as cost-sensitive, Terra as balanced, and Astra as suited to complex
-work; Luna supports max reasoning. These API facts do not establish subscription
-usage, GUI availability, or performance on this user's tasks. Keep medium as the
-default (`local-workers`, OMP's `task` agent definition) and reserve max for hard
-debugging or an explicit request.
+A missing tool, stale evidence, or bad task contract needs that problem fixed
+rather than more reasoning.
 
 ## Resolve capabilities, then map the role
 
@@ -43,29 +32,21 @@ differ between providers, use their real controls; do not translate max blindly.
 
 ## Worker handoff
 
-Use this compact contract when Luna implementation workers are appropriate:
+Use this compact contract when workers are appropriate:
 
-> Use Luna subagents at reasoning effort `medium` for
-> implementation, `high` for subtle logic, substantive review or after one
-> failed check, and `max` only for hard debugging [or: the user's requested
-> effort, verbatim]. Use `low` only for explicitly read-only exploration. Set
-> both model and effort on each spawn; an exploration worker must be reassigned
-> at medium or higher before editing or making substantive design decisions.
-> Give each worker an outcome it can own through investigation,
-> implementation, validation and correction, with relevant evidence and acceptance
-> checks. Return a compact recommendation with artifacts, decisive evidence and
-> remaining gaps. The lead owns integration and targeted acceptance review,
-> and can revise the division of work or work directly where useful. If the
-> chosen effort cannot be selected, report the limitation and use a supported
-> capable fallback or let the lead do that work; do not silently lower it.
+> Delegate through [lane or model and effort]. Give each worker an outcome it can
+> own through investigation, implementation, validation and correction, with
+> relevant evidence and acceptance checks. Return a compact recommendation with
+> artifacts, decisive evidence and remaining gaps. The lead owns integration and
+> targeted acceptance review, and can revise the division of work or work
+> directly where useful. If the route or effort is unavailable, report it; do not
+> silently lower it.
 
 Adapt to the actual receiving tool schema:
 
-- Codex `collaboration.spawn_agent`: set `model: "gpt-6-luna"` and
-  `reasoning_effort` to the chosen effort (`"medium"` by default, `"max"` only
-  as above). Set `fork_turns: "none"` and supply the necessary context in the
-  brief. `"all"` inherits the parent's model. A task name such as `visual_review`
-  is a label, not the model selector.
+- Codex `collaboration.spawn_agent`: set `model: "gpt-6.3-astra"`,
+  `reasoning_effort: "medium"` and `fork_turns: "none"`, with the necessary
+  context in the brief. `"all"` inherits the parent's model.
 - Default OMP profile: `task.perCallModel` is off. The agent definition selects
   the model. Use the task `effort` field (`lo`/`med`/`hi`) when available.
   Omit it for Luna's medium default. On cloud models `med` gives high and

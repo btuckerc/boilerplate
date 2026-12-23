@@ -35,9 +35,9 @@ description: Explicit OMP baseline changes only. Upgrades, providers, model defa
   [models and agents](references/agents.md). Keep cloud inference Codex-only,
   `omp-local` zero-cloud and automatic model fallback off. New models require
   `model-eval` before adoption.
-- Native OMP release audits require [audit rules](references/audit.md) and
-  `/review` or `omp-audit`. Never use a plain `task` call for release verdicts.
-  Claude and agy directors follow `release-gate` with `agent-run audit`.
+- Publication needs an Astra `agent-run audit` (`release-gate`) from every
+  director. `/review` and `omp-audit` review uncommitted trees only, per the
+  [audit rules](references/audit.md). Never use a plain `task` call for either.
 - Before any OMP version change or rollback, read [upgrade](references/upgrade.md),
   [models and agents](references/agents.md) and [audit rules](references/audit.md).
   Keep the agent policy mirror in step with the release.

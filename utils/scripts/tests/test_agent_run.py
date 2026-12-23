@@ -602,7 +602,7 @@ def test_patch_has_untracked_deleted_binary_and_preserves_both_indexes(repo, env
     git(repo, "add", "keep.txt")
     original_index = (repo / ".git/index").read_bytes()
     env["FAKE_MODE"] = "edit"
-    p = invoke(environment, "sol", "--brief", brief, "--repo", repo)
+    p = invoke(environment, "astra", "--brief", brief, "--repo", repo)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     patch = (run / "result.patch").read_bytes()
@@ -695,7 +695,7 @@ def accept_worker(repo, accept_check, environment, request):
     env["FAKE_MODE"] = "edit"
     if path := getattr(request, "param", None):
         env["FAKE_EDIT_PATH"] = path
-    result = invoke(environment, "sol", "--repo", repo, "--brief", brief)
+    result = invoke(environment, "astra", "--repo", repo, "--brief", brief)
     assert result.returncode == 0, result.stdout + result.stderr
     return last_run(environment)
 
@@ -840,7 +840,7 @@ def test_accept_discovery_error_keeps_target_unchanged(repo, environment, accept
 
 def second_accept_run(repo, environment, run):
     _, brief = environment
-    result = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "second")
+    result = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "second")
     assert result.returncode == 0, result.stdout + result.stderr
     other = next(path for path in run.parent.glob("*/meta.json") if path.parent != run)
     return json.loads(other.read_text())["run"]
@@ -862,7 +862,7 @@ def test_accept_same_target_serializes_across_receipt_roots(repo, environment, a
     env, brief = environment
     other_env = dict(env, AGENT_RUN_HOME=str(tmp_path / "other-runs"))
     other_environment = other_env, brief
-    result = invoke(other_environment, "sol", "--repo", repo, "--brief", brief, "--name", "second")
+    result = invoke(other_environment, "astra", "--repo", repo, "--brief", brief, "--name", "second")
     assert result.returncode == 0, result.stdout + result.stderr
     _, other_meta = last_run(other_environment)
     target = tmp_path / "target"
@@ -1090,7 +1090,7 @@ def test_accept_retries_clean_three_way_merge_without_reapplying(repo, environme
     git(repo, "add", "merge.txt")
     git(repo, "commit", "-qm", "add merge fixture")
     env["FAKE_MODE"] = "edit"
-    result = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--setup",
+    result = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--setup",
                     "printf 'worker first\\ntwo\\nthree\\nbase fourth\\nfive\\n' > merge.txt")
     assert result.returncode == 0, result.stdout + result.stderr
     run, meta = last_run(environment)
@@ -1277,7 +1277,7 @@ def test_accept_refuses_missing_or_empty_patch(environment, accept_worker, missi
 def test_rollout_verifies_every_turn_and_disallows_delegation(repo, environment, mode, field):
     env, brief = environment
     env["FAKE_MODE"] = mode
-    p = invoke(environment, "ask", "--model", "sol", "--brief", brief, "--repo", repo)
+    p = invoke(environment, "ask", "--model", "astra", "--brief", brief, "--repo", repo)
     assert p.returncode == 1, p.stdout + p.stderr
     _, meta = last_run(environment)
     assert meta["state"] == "unverified"
@@ -1291,17 +1291,17 @@ def test_rollout_verifies_every_turn_and_disallows_delegation(repo, environment,
 
 
 @pytest.mark.parametrize("lane, model, pool", [
-    ("sol", None, "codex"), ("sol", "sol", "codex"),
     ("astra", None, "codex"), ("astra", "astra", "codex"),
-    ("audit", "sol", "codex"), ("audit", "astra", "codex"), ("local", None, "local"),
-    ("ask", "sol", "codex"), ("ask", "astra", "codex"), ("ask", "luna", "codex"),
+    ("astra", None, "codex"), ("astra", "astra", "codex"),
+    ("audit", "astra", "codex"), ("local", None, "local"),
+    ("ask", "astra", "codex"), ("ask", "luna", "codex"),
     ("ask", "opus", "claude"), ("ask", "fable", "claude"), ("ask", "neon", "agy"), ("ask", "local", "local"),
 ])
 def test_provider_pool_routes_each_lane_and_model(lane, model, pool):
     assert runner.provider_pool(lane, model) == pool
 
 
-@pytest.mark.parametrize("lane", ["sol", "astra", "audit", "local", "ask"])
+@pytest.mark.parametrize("lane", ["astra", "audit", "local", "ask"])
 def test_provider_pool_rejects_unknown_model(lane):
     with pytest.raises(ValueError, match=f"unknown {lane} model"):
         runner.provider_pool(lane, "unknown")
@@ -1418,7 +1418,7 @@ def test_ignore_quota_skips_snapshot(environment):
     assert not Path(env["FAKE_QUOTA_CALLED"]).exists()
 
 
-@pytest.mark.parametrize("lane, timeout", [("sol", 1800), ("ask", 1800), ("audit", 3600), ("local", 1800)])
+@pytest.mark.parametrize("lane, timeout", [("astra", 1800), ("ask", 1800), ("audit", 3600), ("local", 1800)])
 def test_launch_timeout_defaults_and_help(monkeypatch, capsys, lane, timeout):
     with pytest.raises(SystemExit, match="^0$"):
         runner.main([lane, "--help"])
@@ -1519,7 +1519,7 @@ def test_claude_subscription_env_and_persisted_transcript(environment, model):
     _, meta = last_run(environment)
     assert meta["pool"] == "claude" and meta["queued_seconds"] == 0
     assert not any(json.loads(Path(env["FAKE_ENV"]).read_text()).values())
-    assert meta["model"] == f"claude-{model}-5-5"
+    assert meta["model"] == {"opus": runner.CLAUDE_MODELS["opus"][0], "fable": "claude-fable-5-5"}[model]
     assert Path(meta["child"]["transcript_path"]).is_file()
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
     args = called["args"]
@@ -1541,7 +1541,7 @@ def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment,
     packet = repo.parent / "audit-contract-packet.md"
     packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: test\n")
     for command in (
-        ("sol", "--repo", repo, "--brief", brief),
+        ("astra", "--repo", repo, "--brief", brief),
         ("astra", "--repo", repo, "--brief", brief),
         ("neon", "--repo", repo, "--brief", brief),
         ("audit", "--packet", packet, "--candidate", candidate, "--repo", repo),
@@ -1553,12 +1553,12 @@ def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment,
         assert "Run the brief's acceptance check yourself." in text
         assert "Do not commit," in text and "git is read-only in your worktree" in text
         assert "no shell or process execution" not in text
-        if command[0] in {"sol", "astra", "audit"}:
+        if command[0] in {"astra", "audit"}:
             assert "Network: live web search and sandbox network granted." in text
 
     # ask runs get the read-only consult contract without acceptance-check or commit/worktree boilerplate.
     for command in (
-        ("ask", "--model", "sol", "--repo", repo, "--brief", brief),
+        ("ask", "--model", "astra", "--repo", repo, "--brief", brief),
         ("ask", "--model", "neon", "--repo", repo, "--brief", brief),
         ("ask", "--model", "opus", "--repo", repo, "--brief", brief),
     ):
@@ -1607,7 +1607,7 @@ def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
     candidate = git(repo, "rev-parse", "HEAD").decode().strip()
     packet = repo.parent / "packet.md"
     packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: the served model is untrusted\nContract and synthetic evidence\n")
-    p = invoke(environment, "audit", "--model", "sol", "--packet", packet, "--candidate", candidate, "--repo", repo)
+    p = invoke(environment, "audit", "--model", "astra", "--packet", packet, "--candidate", candidate, "--repo", repo)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     source = (BIN / "executable_decent-angl-sync").read_text()
@@ -1617,7 +1617,7 @@ def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
     result = json.loads((run / "result.json").read_text())
     assert result["packet_sha256"] == runner.hashlib.sha256(packet.read_bytes()).hexdigest()
     assert result["candidate"] == candidate and result["release"] is True
-    assert result["model"] == meta["model"] == "gpt-6.2-sol"
+    assert result["model"] == meta["model"] == "gpt-6.3-astra"
     assert meta["verification"]["sandbox_ok"] is True
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
     assert not called["keep_mode"] & 0o222
@@ -1915,7 +1915,7 @@ def test_audit_prior_audit_refuses_invalid_before_queueing(repo, environment, tm
     elif case == "bad-id":
         prior_lines = ["Prior-Audit: ../escape"]
     elif case == "non-audit":
-        p = invoke(environment, "sol", "--repo", repo, "--brief", packet)
+        p = invoke(environment, "astra", "--repo", repo, "--brief", packet)
         assert p.returncode == 0, p.stdout + p.stderr
         _, sol_meta = last_run(environment)
         prior_lines = [f"Prior-Audit: {sol_meta['run']}"]
@@ -2167,7 +2167,7 @@ def test_audit_requires_positive_attestation(tmp_path):
 def test_timeout_keeps_partial_patch_and_releases_slot(repo, environment):
     env, brief = environment
     env["FAKE_MODE"] = "sleep"
-    p = invoke(environment, "sol", "--brief", brief, "--repo", repo, "--timeout", "0.3")
+    p = invoke(environment, "astra", "--brief", brief, "--repo", repo, "--timeout", "0.3")
     assert p.returncode == 1
     run, meta = last_run(environment)
     assert meta["state"] == "timeout"
@@ -2182,7 +2182,7 @@ def test_timeout_keeps_partial_patch_and_releases_slot(repo, environment):
 def test_worker_leftovers_in_their_own_session_are_reaped(repo, environment, tmp_path):
     env, brief = environment
     env.update(FAKE_MODE="leak", FAKE_LEAK=str(tmp_path / "leak.pid"))
-    p = invoke(environment, "sol", "--brief", brief, "--repo", repo)
+    p = invoke(environment, "astra", "--brief", brief, "--repo", repo)
     leaked = int((tmp_path / "leak.pid").read_text())
     try:
         assert p.returncode == 0, p.stderr
@@ -2195,7 +2195,7 @@ def test_worker_leftovers_in_their_own_session_are_reaped(repo, environment, tmp
 
 def test_setup_failure_still_snapshots_patch(repo, environment):
     env, brief = environment
-    p = invoke(environment, "sol", "--brief", brief, "--repo", repo,
+    p = invoke(environment, "astra", "--brief", brief, "--repo", repo,
                "--setup", "printf 'from setup\\n' > new.txt; exit 9")
     assert p.returncode == 1
     run, meta = last_run(environment)
@@ -2208,7 +2208,7 @@ def test_setup_failure_still_snapshots_patch(repo, environment):
 def test_cancel_preserves_patch_and_marks_cancelled(repo, environment, method):
     env, brief = environment
     env["FAKE_MODE"] = "sleep"
-    proc = subprocess.Popen([sys.executable, str(RUN), "sol", "--brief", str(brief), "--repo", str(repo)],
+    proc = subprocess.Popen([sys.executable, str(RUN), "astra", "--brief", str(brief), "--repo", str(repo)],
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         deadline = time.monotonic() + 5
@@ -2322,15 +2322,15 @@ def test_nonrepo_consult_json_output_and_network_default(environment, monkeypatc
 def test_sandbox_and_network_checked_in_later_turn(tmp_path, network):
     path = tmp_path / "rollout.jsonl"
     contexts = [
-        {"type": "turn_context", "payload": {"model": "sol", "effort": "high",
+        {"type": "turn_context", "payload": {"model": "astra", "effort": "high",
                                             "sandbox_policy": {"type": "workspace-write", "network_access": network,
                                                                "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}}},
-        {"type": "turn_context", "payload": {"model": "sol", "effort": "high",
+        {"type": "turn_context", "payload": {"model": "astra", "effort": "high",
                                             "sandbox_policy": {"type": "workspace-write", "network_access": not network,
                                                                "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}}},
     ]
     path.write_text("".join(json.dumps(r) + "\n" for r in contexts))
-    verification, _, _ = runner.verify_rollout(path, "sol", "high", "workspace-write", network)
+    verification, _, _ = runner.verify_rollout(path, "astra", "high", "workspace-write", network)
     assert verification["sandbox_ok"] is False
     assert verification["issues"]
     # A conflicting managed policy must fail even if the legacy projection matches.
@@ -2338,7 +2338,7 @@ def test_sandbox_and_network_checked_in_later_turn(tmp_path, network):
     contexts[1]["payload"]["permission_profile"] = {
         "type": "managed", "network": "restricted" if network else "enabled"}
     write_records(path, contexts)
-    verification, _, _ = runner.verify_rollout(path, "sol", "high", "workspace-write", network)
+    verification, _, _ = runner.verify_rollout(path, "astra", "high", "workspace-write", network)
     assert verification["sandbox_ok"] is False
 
 
@@ -3006,7 +3006,7 @@ def test_codex_consult_network_file_grants(environment, repo, tmp_path, monkeypa
     assert meta["verification"]["sandbox_ok"] is True
 
 
-@pytest.mark.parametrize("model", ["sol", "astra", "luna"])
+@pytest.mark.parametrize("model", ["astra", "luna"])
 def test_codex_ask_uses_read_allowlist_without_outer_wrapper(environment, repo, model):
     env, brief = environment
     mise_data = Path(env["HOME"]) / ".local/share/mise"
@@ -3076,7 +3076,7 @@ def test_codex_ask_grants_resolved_codex_executable_dir(environment, repo, tmp_p
     link_dir.mkdir()
     (link_dir / "codex").symlink_to(real_codex)
     env["PATH"] = str(link_dir) + os.pathsep + env["PATH"]
-    p = invoke(environment, "ask", "--model", "sol", "--brief", brief, "--repo", repo)
+    p = invoke(environment, "ask", "--model", "astra", "--brief", brief, "--repo", repo)
     assert p.returncode == 0, p.stdout + p.stderr
     _, meta = last_run(environment)
     args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
@@ -3120,7 +3120,7 @@ def test_codex_ask_mise_shim_launches_real_binary_and_grants_toolchain(environme
 
     env["MISE_DATA_DIR"] = str(mise_data)
     env["PATH"] = os.pathsep.join([str(shims_dir), str(mise_bin_dir), env["PATH"]])
-    p = invoke(environment, "ask", "--model", "sol", "--brief", brief, "--repo", repo)
+    p = invoke(environment, "ask", "--model", "astra", "--brief", brief, "--repo", repo)
     assert p.returncode == 0, p.stdout + p.stderr
     _, meta = last_run(environment)
     assert meta["verification"]["sandbox_ok"] is True
@@ -3151,7 +3151,7 @@ def test_codex_ask_worktree_grants_git_common_dir(environment, repo, tmp_path):
     git(repo, "worktree", "add", "--detach", str(wt), "HEAD")
     assert (wt / ".git").is_file()
 
-    p = invoke(environment, "ask", "--model", "sol", "--brief", brief, "--repo", wt)
+    p = invoke(environment, "ask", "--model", "astra", "--brief", brief, "--repo", wt)
     assert p.returncode == 0, p.stdout + p.stderr
     _, meta = last_run(environment)
     assert meta["verification"]["sandbox_ok"] is True
@@ -3164,7 +3164,7 @@ def test_codex_ask_worktree_grants_git_common_dir(environment, repo, tmp_path):
     assert common_dir in meta["codex_consult_permissions"]["readable_roots"]
 
     # A normal checkout (.git is a directory) does not add a separate .git grant.
-    p_main = invoke(environment, "ask", "--model", "sol", "--brief", brief, "--repo", repo)
+    p_main = invoke(environment, "ask", "--model", "astra", "--brief", brief, "--repo", repo)
     assert p_main.returncode == 0, p_main.stdout + p_main.stderr
     args_main = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
     cfg_main = tomllib.loads("\n".join(args_main[i + 1] for i, arg in enumerate(args_main) if arg == "-c"))
@@ -3173,7 +3173,7 @@ def test_codex_ask_worktree_grants_git_common_dir(environment, repo, tmp_path):
     # A subdirectory of a linked worktree grants the common dir and the worktree's .git file (not the whole worktree).
     wt_sub = wt / "nested/sub"
     wt_sub.mkdir(parents=True)
-    p_wt_sub = invoke(environment, "ask", "--model", "sol", "--brief", brief, "--repo", wt_sub)
+    p_wt_sub = invoke(environment, "ask", "--model", "astra", "--brief", brief, "--repo", wt_sub)
     assert p_wt_sub.returncode == 0, p_wt_sub.stdout + p_wt_sub.stderr
     args_wt_sub = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
     fs_wt_sub = tomllib.loads("\n".join(args_wt_sub[i + 1] for i, arg in enumerate(args_wt_sub) if arg == "-c"))
@@ -3186,7 +3186,7 @@ def test_codex_ask_worktree_grants_git_common_dir(environment, repo, tmp_path):
     # A subdirectory of a normal checkout grants the common dir without granting the whole repo root.
     repo_sub = repo / "sub"
     repo_sub.mkdir()
-    p_sub = invoke(environment, "ask", "--model", "sol", "--brief", brief, "--repo", repo_sub)
+    p_sub = invoke(environment, "ask", "--model", "astra", "--brief", brief, "--repo", repo_sub)
     assert p_sub.returncode == 0, p_sub.stdout + p_sub.stderr
     args_sub = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
     fs_sub = tomllib.loads("\n".join(args_sub[i + 1] for i, arg in enumerate(args_sub) if arg == "-c"))
@@ -3200,7 +3200,7 @@ def test_codex_ask_rejects_glob_paths_before_launch(environment):
     env, brief = environment
     literal = brief.with_name("**")
     literal.mkdir()
-    p = invoke(environment, "ask", "--model", "sol", "--brief", brief, "--add-dir", literal)
+    p = invoke(environment, "ask", "--model", "astra", "--brief", brief, "--add-dir", literal)
     assert p.returncode == 1 and "literal path with glob characters" in p.stderr
     assert not Path(env["FAKE_CALLED"]).exists()
 
@@ -3257,13 +3257,13 @@ def test_codex_ask_attests_every_turn(tmp_path, monkeypatch, change):
     assert verification["sandbox_ok"] is (change is None)
 
 
-@pytest.mark.parametrize("lane", ["sol", "astra", "audit"])
+@pytest.mark.parametrize("lane", ["astra", "audit"])
 def test_codex_worker_and_audit_network_and_filesystem_grants(environment, repo, lane):
     env, brief = environment
     if lane == "audit":
         candidate = git(repo, "rev-parse", "HEAD").decode().strip()
         brief.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: synthetic audit\n")
-        lane_args = ["--model", "sol", "--packet", brief, "--candidate", candidate]
+        lane_args = ["--model", "astra", "--packet", brief, "--candidate", candidate]
     else:
         lane_args = ["--brief", brief]
     p = invoke(environment, lane, "--repo", repo, *lane_args)
@@ -3271,7 +3271,7 @@ def test_codex_worker_and_audit_network_and_filesystem_grants(environment, repo,
     run, meta = last_run(environment)
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
     args = called["args"]
-    expected_model = runner.WORKER_MODELS[lane][0] if lane in ("sol", "astra") else runner.AUDIT_MODELS["sol"][0]
+    expected_model = runner.WORKER_MODELS[lane][0] if lane == "astra" else runner.AUDIT_MODELS["astra"][0]
     expected = ["exec", "--ignore-user-config", "--ignore-rules"]
     assert meta["web"] == ["web_search=live"] and meta["network"] is True
     assert meta["sandbox_policies"][0]["network_access"] is True
@@ -3297,13 +3297,13 @@ def test_codex_worker_and_audit_network_and_filesystem_grants(environment, repo,
         expected += ["-s", "workspace-write"]
     expected += ["--disable", "hooks", "--disable", "multi_agent", "--disable", "plugins",
                  "--disable", "apps", "--disable", "goals", "-c", "skills.include_instructions=false"]
-    if lane in ("sol", "astra"):
+    if lane == "astra":
         expected += ["-c", "sandbox_workspace_write.exclude_slash_tmp=true",
                      "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                      "--add-dir", str(run / "child/tmp"), "-c", "sandbox_workspace_write.network_access=true"]
     else:
         expected += ["--skip-git-repo-check"]
-    cwd = meta["worktree"] if lane in ("sol", "astra") else str(run / "tree")
+    cwd = meta["worktree"] if lane == "astra" else str(run / "tree")
     assert args[:len(expected) + 3] == expected + ["-C", cwd, "--output-schema"]
     assert re.fullmatch(r"/dev/fd/\d+", args[-5])
     assert args[-4] == "-o" and re.fullmatch(r"/dev/fd/\d+", args[-3])
@@ -3313,7 +3313,7 @@ def test_codex_worker_and_audit_network_and_filesystem_grants(environment, repo,
 @pytest.mark.parametrize("flag, network", [("--net", True), ("--no-net", False)])
 def test_codex_worker_network_override_keeps_live_search(environment, repo, flag, network):
     env, brief = environment
-    p = invoke(environment, "sol", "--repo", repo, "--brief", brief, flag)
+    p = invoke(environment, "astra", "--repo", repo, "--brief", brief, flag)
     assert p.returncode == 0, p.stdout + p.stderr
     _, meta = last_run(environment)
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
@@ -3653,7 +3653,7 @@ def test_ask_shims_only_path_launches_real_claude_and_codex(environment, repo, t
     env["PATH"] = os.pathsep.join([str(shims_dir), "/usr/bin", "/bin"])
 
     # 1. Codex ask resolves and launches the real Codex executable and grants mise config/data/bin.
-    p_codex = invoke(environment, "ask", "--model", "sol", "--ignore-quota", "--repo", repo, "--brief", brief)
+    p_codex = invoke(environment, "ask", "--model", "astra", "--ignore-quota", "--repo", repo, "--brief", brief)
     assert p_codex.returncode == 0, p_codex.stdout + p_codex.stderr
     called_codex = json.loads(Path(env["FAKE_CALLED"]).read_text())
     assert called_codex["argv0"] == str(real_codex.resolve())
@@ -3751,7 +3751,7 @@ def test_ask_mise_directory_xdg_precedence(tmp_path, repo, monkeypatch):
     assert str((xdg_cfg / "mise").resolve()) not in perms2["readable_roots"]
 
 
-@pytest.mark.parametrize("model,tool", [("sol", "codex"), ("opus", "claude")])
+@pytest.mark.parametrize("model,tool", [("astra", "codex"), ("opus", "claude")])
 def test_ask_mise_tool_lookup_timeout_yields_clean_error(environment, repo, tmp_path, monkeypatch, capsys, model, tool):
     env, brief = environment
     shims_dir = tmp_path / "shims"
@@ -3803,7 +3803,7 @@ def test_codex_failure_message_survives(environment):
 @pytest.mark.parametrize("holder", [False, True])
 def test_abandoned_lock_and_gc(repo, environment, holder):
     env, brief = environment
-    p = invoke(environment, "sol", "--repo", repo, "--brief", brief)
+    p = invoke(environment, "astra", "--repo", repo, "--brief", brief)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     meta.update(state="running", ended_at=None, pid=None, pgid=None)
@@ -3871,7 +3871,7 @@ def test_setup_baseline_and_new_ignored_files(repo, environment):
     git(repo, "add", ".gitignore")
     git(repo, "commit", "-qm", "ignore fixture")
     env["FAKE_MODE"] = "edit"
-    p = invoke(environment, "sol", "--brief", brief, "--repo", repo,
+    p = invoke(environment, "astra", "--brief", brief, "--repo", repo,
                "--setup", "printf setup > setup.txt; printf baseline > setup.ignored")
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
@@ -4183,7 +4183,7 @@ def test_r2_orphan_never_signals_unrelated_process(tmp_path):
 def test_r2_child_inherits_runner_lock_after_runner_death(repo, environment):
     env, brief = environment
     env["FAKE_MODE"] = "sleep"
-    proc = subprocess.Popen([sys.executable, str(RUN), "sol", "--repo", str(repo), "--brief", str(brief)],
+    proc = subprocess.Popen([sys.executable, str(RUN), "astra", "--repo", str(repo), "--brief", str(brief)],
                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     child = None
     try:
@@ -4206,7 +4206,7 @@ def test_r2_child_inherits_runner_lock_after_runner_death(repo, environment):
         proc.wait(timeout=5)
 
 
-@pytest.mark.parametrize("lane", ["sol", "local"])
+@pytest.mark.parametrize("lane", ["astra", "local"])
 @pytest.mark.parametrize("target", ["toplevel", "common"])
 def test_r2_refuses_real_tmp_repo_before_dispatch(repo, environment, lane, target):
     env, brief = environment
@@ -4258,7 +4258,7 @@ def test_codex_spawn_events_are_dispatch(tmp_path):
 def test_r2_setup_patch_applies_to_advertised_base(repo, environment):
     env, brief = environment
     env["FAKE_MODE"] = "edit"
-    p = invoke(environment, "sol", "--repo", repo, "--brief", brief,
+    p = invoke(environment, "astra", "--repo", repo, "--brief", brief,
                "--setup", "printf setup > keep.txt")
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
@@ -4479,7 +4479,7 @@ def test_audit_cloud_slot_survives_runner_sigkill(repo, environment):
     env["FAKE_MODE"] = "sleep"
     root = Path(env["AGENT_RUN_HOME"])
     held = [runner.acquire_slot(root, "codex") for _ in range(2)]
-    proc = subprocess.Popen([sys.executable, str(RUN), "sol", "--repo", str(repo), "--brief", str(brief)],
+    proc = subprocess.Popen([sys.executable, str(RUN), "astra", "--repo", str(repo), "--brief", str(brief)],
                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     child = None
     try:
@@ -4656,7 +4656,7 @@ def test_audit_child_directory_symlink_is_not_traversed(tmp_path):
     assert issues
 
 
-@pytest.mark.parametrize("lane", ["sol", "ask", "audit"])
+@pytest.mark.parametrize("lane", ["astra", "ask", "audit"])
 def test_a2_run_outputs_are_pinned_across_ancestor_swap(repo, environment, lane):
     env, brief = environment
     env.update(FAKE_MODE="swap-ancestor", FAKE_CALLER=str(repo))
@@ -4674,7 +4674,7 @@ def test_a2_run_outputs_are_pinned_across_ancestor_swap(repo, environment, lane)
     assert len(receipts) == 1
     meta = json.loads(receipts[0].read_text())
     assert meta["state"] != "running"
-    if lane == "sol":
+    if lane == "astra":
         assert (receipts[0].parent / "result.patch").is_file()
     else:
         assert (receipts[0].parent / "result.json").is_file()
@@ -4715,7 +4715,7 @@ def test_a2_real_bwrap_persistent_surface_is_only_worker_and_child(audit_sandbox
     assert (run / "child/persistent-child-file").read_text() == "child"
 
 
-@pytest.mark.parametrize("lane", ["sol", "local"])
+@pytest.mark.parametrize("lane", ["astra", "local"])
 @pytest.mark.parametrize("layout", ["worker-in-caller", "worker-over-caller", "state-in-caller",
                                   "state-in-worker", "worker-in-git"])
 def test_a2_overlap_is_rejected_before_any_state_creation(repo, environment, lane, layout):
@@ -4861,7 +4861,7 @@ def test_a2_local_stdio_exposes_no_host_control_file_descriptors(audit_sandbox):
     assert (run / "prompt.md").read_text() == "original prompt"
 
 
-@pytest.mark.parametrize("lane", ["sol", "local", "ask", "audit"])
+@pytest.mark.parametrize("lane", ["astra", "local", "ask", "audit"])
 @pytest.mark.parametrize("layout", ["slash-tmp", "tmpdir", "tmpdir-in-state", "slots-in-tmpdir"])
 def test_a3_state_temp_overlap_refused_without_state(repo, environment, lane, layout):
     env, brief = environment
@@ -4914,7 +4914,7 @@ def test_a3_capture_never_executes_worker_filter_or_diff(repo, environment, info
     if info_attributes:
         (repo / ".git/info/attributes").write_text("*.txt filter=x diff=x\n")
     env.update(FAKE_MODE="filter-edit", FAKE_FILTER_MARKER=str(marker))
-    p = invoke(environment, "sol", "--repo", repo, "--brief", brief)
+    p = invoke(environment, "astra", "--repo", repo, "--brief", brief)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     assert not marker.exists()
@@ -4924,12 +4924,12 @@ def test_a3_capture_never_executes_worker_filter_or_diff(repo, environment, info
     assert {"keep.txt", "filter.sh", ".gitattributes"} <= set(meta["changed_paths"])
 
 
-@pytest.mark.parametrize("lane", ["sol", "local"])
+@pytest.mark.parametrize("lane", ["astra", "local"])
 def test_a3_fifo_transcript_settles_with_patch(repo, environment, lane):
     env, brief = environment
     env["FAKE_MODE"] = "fifo-transcript"
     args = [lane, "--repo", str(repo), "--brief", str(brief)]
-    if lane == "sol":
+    if lane == "astra":
         command = [sys.executable, str(RUN), *args]
     else:
         # Exercise the complete local settlement without requiring a live vLLM
@@ -4982,7 +4982,7 @@ def test_a3_worker_reads_reject_nonregular_files(tmp_path, kind):
     assert p.returncode == 0, p.stdout + p.stderr
 
 
-@pytest.mark.parametrize("lane", ["sol", "local"])
+@pytest.mark.parametrize("lane", ["astra", "local"])
 def test_a3_patch_precedes_transcript_verification(repo, environment, monkeypatch, lane):
     env, brief = environment
     for key, value in env.items():
@@ -5002,7 +5002,7 @@ def test_a3_patch_precedes_transcript_verification(repo, environment, monkeypatc
         raise ValueError("stop after observing patch")
 
     monkeypatch.setattr(runner, "execute", finish)
-    monkeypatch.setattr(runner, "verify_codex" if lane == "sol" else "verify_local", verify)
+    monkeypatch.setattr(runner, "verify_codex" if lane == "astra" else "verify_local", verify)
     assert runner.main([lane, "--repo", str(repo), "--brief", str(brief)]) == 1
     _, meta = last_run(environment)
     assert meta["error"] == "stop after observing patch"
@@ -5127,7 +5127,7 @@ def test_r6_patch_index_never_uses_shared_temp(repo, tmp_path, monkeypatch):
 def test_r6_sol_tmp_policy_and_child_tmp(repo, environment, mode):
     env, brief = environment
     env["FAKE_MODE"] = mode
-    p = invoke(environment, "sol", "--repo", repo, "--brief", brief)
+    p = invoke(environment, "astra", "--repo", repo, "--brief", brief)
     run, meta = last_run(environment)
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
     args = called["args"]
@@ -5149,7 +5149,7 @@ def test_r6_oversized_worker_file_settles_promptly_with_patch(repo, environment,
     def limit_memory():
         resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024,) * 2)
     start = time.monotonic()
-    p = subprocess.run([sys.executable, str(RUN), "sol", "--repo", str(repo), "--brief", str(brief)],
+    p = subprocess.run([sys.executable, str(RUN), "astra", "--repo", str(repo), "--brief", str(brief)],
                        env=env, capture_output=True, text=True, timeout=5, preexec_fn=limit_memory)
     assert time.monotonic() - start < 5
     assert p.returncode == 1, p.stdout + p.stderr
@@ -5246,7 +5246,7 @@ def test_r6_temp_repo_guard_runs_once(repo, environment, monkeypatch):
         calls.append(path)
         return original(path)
     monkeypatch.setattr(runner, "refuse_temporary_repo", guard)
-    assert runner.main(["sol", "--repo", str(repo), "--brief", str(brief)]) == 0
+    assert runner.main(["astra", "--repo", str(repo), "--brief", str(brief)]) == 0
     assert calls == [repo]
 
 
@@ -5331,7 +5331,7 @@ def test_r7_gc_removes_only_child_tmp_even_with_locked_directories(tmp_path):
                 path.chmod(0o700)
 
 
-@pytest.mark.parametrize("lane,setup", [("sol", True), ("sol", False), ("ask", False), ("local", False)])
+@pytest.mark.parametrize("lane,setup", [("astra", True), ("astra", False), ("ask", False), ("local", False)])
 def test_r7_execute_environment_separates_setup_and_workers(tmp_path, monkeypatch, lane, setup):
     run = tmp_path / "run"
     (run / "child/tmp").mkdir(parents=True)
@@ -5359,7 +5359,7 @@ def test_r7_execute_environment_separates_setup_and_workers(tmp_path, monkeypatc
         assert env.get(key) == ("director-" + key if setup else None)
     assert env.get("AGENT_RUN_CHILD") == (None if setup else "1")
     for key in ("TMPDIR", "TMP", "TEMP"):
-        assert env[key] == (str(run / "child/tmp") if lane == "sol" and not setup else "director-" + key)
+        assert env[key] == (str(run / "child/tmp") if lane == "astra" and not setup else "director-" + key)
 
 
 @pytest.mark.parametrize("kind", ["file", "directory", "socket", "outside-run"])
@@ -5398,7 +5398,7 @@ def test_r7_read_budget_accepts_long_rollouts_and_keeps_line_cap():
 
 def test_r7_receipt_records_worker_bytes_read(repo, environment):
     _, brief = environment
-    p = invoke(environment, "sol", "--repo", repo, "--brief", brief)
+    p = invoke(environment, "astra", "--repo", repo, "--brief", brief)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     sources = [run / "events.jsonl", Path(meta["child"]["transcript_path"]),
@@ -5450,7 +5450,7 @@ def test_r7_gc_tmp_symlink_never_traverses_outside_run(tmp_path):
 
 def test_r8_gc_retries_tmp_without_repeating_worktree_removal(repo, environment, monkeypatch):
     _, brief = environment
-    p = invoke(environment, "sol", "--repo", repo, "--brief", brief)
+    p = invoke(environment, "astra", "--repo", repo, "--brief", brief)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     original_remove = getattr(runner, "remove_child_tmp", lambda run: None)
@@ -5666,10 +5666,10 @@ def test_r9_gc_sweep_collects_missing_repo_and_later_healthy_run(repo, environme
     _, brief = environment
     healthy_repo = tmp_path / "healthy-repo"
     git(repo, "clone", "-q", str(repo), str(healthy_repo))
-    first = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "a-missing")
+    first = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "a-missing")
     assert first.returncode == 0, first.stdout + first.stderr
     missing_run, missing_meta = last_run(environment)
-    second = invoke(environment, "sol", "--repo", healthy_repo, "--brief", brief, "--name", "b-healthy")
+    second = invoke(environment, "astra", "--repo", healthy_repo, "--brief", brief, "--name", "b-healthy")
     assert second.returncode == 0, second.stdout + second.stderr
     healthy_run = next(path.parent for path in missing_run.parent.glob("*/meta.json") if path.parent != missing_run)
     healthy_meta = json.loads((healthy_run / "meta.json").read_text())
@@ -5689,10 +5689,10 @@ def test_r9_gc_sweep_collects_missing_repo_and_later_healthy_run(repo, environme
 
 def test_r9_gc_sweep_reports_failure_and_continues(repo, environment):
     _, brief = environment
-    first = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "a-bad")
+    first = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "a-bad")
     assert first.returncode == 0, first.stdout + first.stderr
     bad_run, bad_meta = last_run(environment)
-    second = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "b-healthy")
+    second = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "b-healthy")
     assert second.returncode == 0, second.stdout + second.stderr
     healthy_run = next(path.parent for path in bad_run.parent.glob("*/meta.json") if path.parent != bad_run)
     bad_worker = Path(bad_meta["worktree"])
@@ -5714,7 +5714,7 @@ def test_r9_gc_sweep_reports_failure_and_continues(repo, environment):
 
 def test_r9_gc_present_repo_git_error_never_uses_direct_remover(repo, environment, monkeypatch):
     _, brief = environment
-    p = invoke(environment, "sol", "--repo", repo, "--brief", brief)
+    p = invoke(environment, "astra", "--repo", repo, "--brief", brief)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     def fail_git(*args, **kwargs):
@@ -5972,7 +5972,7 @@ def test_schema_from_a_pipe_still_reads(environment, tmp_path):
     assert p.returncode == 0, p.stdout + p.stderr
 
 
-@pytest.mark.parametrize("model", ["neon", "sol"])
+@pytest.mark.parametrize("model", ["neon", "astra"])
 def test_no_lane_reads_a_brief_that_resolves_into_agy_folders(environment, tmp_path, model):
     env, _ = environment
     token = Path(env["AGENT_RUN_AGY_HOME"]) / "antigravity-oauth-token"
@@ -7299,7 +7299,7 @@ def test_execute_caps_shell_consult_streams(tmp_path, monkeypatch):
     (run / "prompt.md").write_text("")
     command = [sys.executable, "-c", "import sys,time\nsys.stdout.write('x'*(1<<20)); sys.stdout.flush(); time.sleep(20)"]
     started = time.monotonic()
-    code, reason = runner.execute(command, tmp_path, run, {"lane": "sol", "local_shell": True},
+    code, reason = runner.execute(command, tmp_path, run, {"lane": "astra", "local_shell": True},
                                   time.monotonic() + 30, [False])
     assert reason == "failed" and time.monotonic() - started < 15
     assert (run / "events.jsonl").stat().st_size <= 64 * 1024
@@ -7431,7 +7431,7 @@ def test_execute_flags_stream_overrun_found_in_final_drain(tmp_path, monkeypatch
     (run / "child").mkdir(parents=True)
     (run / "prompt.md").write_text("")
     command = [sys.executable, "-c", "import os,time\nos.write(1,b'a'*500); time.sleep(0.05); os.write(1,b'b'*1000); os._exit(0)"]
-    meta = {"lane": "sol", "local_shell": True}
+    meta = {"lane": "astra", "local_shell": True}
     code, reason = runner.execute(command, tmp_path, run, meta, time.monotonic() + 30, [False])
     assert reason == "failed" and "output budget" in meta["error"]
 
@@ -13414,7 +13414,7 @@ def test_decoded_answer_validated_stored_and_printed_consistently(
     runs_cloud = tmp_path / "runs-decoded-cloud"
     monkeypatch.setenv("AGENT_RUN_HOME", str(runs_cloud))
     capsys.readouterr()
-    code_c = runner.main(["ask", "--model", "sol", "--repo", str(caller), "--brief", str(brief),
+    code_c = runner.main(["ask", "--model", "astra", "--repo", str(caller), "--brief", str(brief),
                           "--schema", str(schema_file), "--ignore-quota", "--timeout", "30", "--json"])
     assert code_c == 0
     out_c_text = capsys.readouterr().out
@@ -15163,7 +15163,7 @@ def _make_synthetic_run(runs_root, run_id, *, lane="sol", state="ok", ended_days
 
 
 @pytest.mark.parametrize("lane,mode", [
-    ("sol", "ok"), ("sol", "turn-failed"),
+    ("astra", "ok"), ("astra", "turn-failed"),
     ("neon", "ok"), ("neon", "agy-error"),
     ("ask-neon", "ok"),
     ("audit", "ok"), ("audit", "audit-block"),
@@ -15193,7 +15193,7 @@ def test_finish_removes_scratch_and_keeps_worktree_and_receipts(repo, environmen
     if lane == "audit":
         assert (run / "packet.md").is_file()
         assert (run / "result.json").is_file()
-    if lane in {"sol", "neon"}:
+    if lane in {"sol", "astra", "neon"}:
         assert Path(meta["worktree"]).is_dir()
         assert (run / "result.patch").is_file()
 
@@ -15220,7 +15220,7 @@ def test_finish_removes_scratch_before_releasing_runner_lock(repo, environment, 
         return original_remove(run)
 
     monkeypatch.setattr(runner, "remove_child_tmp", check_lock_and_remove)
-    rc = runner.main(["sol", "--repo", str(repo), "--brief", str(brief)])
+    rc = runner.main(["astra", "--repo", str(repo), "--brief", str(brief)])
     assert rc == 0
     assert lock_held_during_cleanup == [True]
     run, _ = last_run(environment)
@@ -15468,7 +15468,7 @@ def test_gc_plain_older_than_skips_gc_at_and_supports_dry_run_and_empty_home(rep
     empty_plain = invoke(environment, "gc", "--older-than", "1")
     assert empty_plain.returncode == 0 and empty_plain.stdout == ""
 
-    p = invoke(environment, "sol", "--repo", repo, "--brief", brief)
+    p = invoke(environment, "astra", "--repo", repo, "--brief", brief)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
 
@@ -15579,7 +15579,7 @@ def test_finish_skips_scratch_removal_when_stop_group_unconfirmed(repo, environm
         return False
 
     monkeypatch.setattr(runner, "stop_group", fail_stop_group)
-    rc = runner.main(["sol", "--repo", str(repo), "--brief", str(brief), "--timeout", "0.3"])
+    rc = runner.main(["astra", "--repo", str(repo), "--brief", str(brief), "--timeout", "0.3"])
     assert rc == 1
     run, meta = last_run(environment)
     assert "unverified" in meta.get("cancel_note", "")
@@ -15824,7 +15824,7 @@ def test_finish_removes_scratch_before_publishing_finished_receipt(repo, environ
         return orig_remove_tmp(run)
 
     monkeypatch.setattr(runner, "remove_child_tmp", inspect_during_cleanup)
-    rc = runner.main(["sol", "--repo", str(repo), "--brief", str(brief)])
+    rc = runner.main(["astra", "--repo", str(repo), "--brief", str(brief)])
     assert rc == 0
     assert observed_states == [("running", True, True)]
     run, meta = last_run(environment)
@@ -15864,7 +15864,7 @@ def test_plain_gc_refuses_and_sweep_skips_unconfirmed_stop_with_live_child(repo,
     env["FAKE_MODE"] = "edit"
     env["FAKE_WRITE_TMP"] = "1"
     # Launch a real worker run so we have a real registered worktree.
-    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "unstopped-plain-gc")
+    res = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "unstopped-plain-gc")
     assert res.returncode == 0, res.stdout + res.stderr
     run_dir, meta = last_run(environment)
     worktree = Path(meta["worktree"])
@@ -15944,7 +15944,7 @@ def test_gc_modes_scan_proc_for_cwd_root_fd_in_run_and_worktree(repo, environmen
     import datetime as dt
     env, brief = environment
     env["FAKE_MODE"] = "edit"
-    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "proc-ref-guard")
+    res = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "proc-ref-guard")
     assert res.returncode == 0, res.stdout + res.stderr
     run_dir, meta = last_run(environment)
     worktree = Path(meta["worktree"])
@@ -16031,7 +16031,7 @@ def test_accept_refuses_when_runner_lock_held_and_changes_nothing(repo, environm
     import fcntl
     env, brief = environment
     env["FAKE_MODE"] = "edit"
-    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "accept-finishing")
+    res = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "accept-finishing")
     assert res.returncode == 0, res.stdout + res.stderr
     run_dir, meta = last_run(environment)
     assert meta["state"] == "ok"
@@ -16077,21 +16077,21 @@ def test_verify_sets_transcript_verified_only_on_verified_runs(repo, environment
 
     # Verified Codex worker -> transcript_verified is True.
     env["FAKE_MODE"] = "ok"
-    p_codex = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "tv-codex-ok")
+    p_codex = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "tv-codex-ok")
     assert p_codex.returncode == 0, p_codex.stdout + p_codex.stderr
     m_codex = meta_by_name("tv-codex-ok")
     assert m_codex["state"] == "ok" and m_codex["child"]["transcript_verified"] is True
 
     # Failed Codex worker (turn-failed) -> transcript_verified is False.
     env["FAKE_MODE"] = "turn-failed"
-    p_codex_fail = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "tv-codex-fail")
+    p_codex_fail = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "tv-codex-fail")
     assert p_codex_fail.returncode == 1
     m_codex_fail = meta_by_name("tv-codex-fail")
     assert m_codex_fail["child"]["transcript_verified"] is False
 
     # Unverified Codex worker (wrong-turn) -> transcript_verified is False.
     env["FAKE_MODE"] = "wrong-turn"
-    p_codex_unv = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "tv-codex-unv")
+    p_codex_unv = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "tv-codex-unv")
     assert p_codex_unv.returncode == 1
     m_codex_unv = meta_by_name("tv-codex-unv")
     assert m_codex_unv["state"] == "unverified" and m_codex_unv["child"]["transcript_verified"] is False
@@ -16373,7 +16373,7 @@ def test_gc_scratch_only_transcripts_refuses_symlinks_and_skips_proc_refs_and_mi
 def test_gc_unavailable_proc_reports_unknown_and_skips_or_refuses(repo, environment, tmp_path, monkeypatch, capsys):
     env, brief = environment
     env["FAKE_MODE"] = "edit"
-    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "no-proc-guard")
+    res = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "no-proc-guard")
     assert res.returncode == 0, res.stdout + res.stderr
     run_dir, meta = last_run(environment)
     worktree = Path(meta["worktree"])
@@ -16425,7 +16425,7 @@ def test_gc_unavailable_proc_reports_unknown_and_skips_or_refuses(repo, environm
 def test_gc_modes_check_liveness_and_proc_refs_before_settling_running_run(repo, environment):
     env, brief = environment
     env["FAKE_MODE"] = "edit"
-    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "running-ref-settle")
+    res = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "running-ref-settle")
     assert res.returncode == 0, res.stdout + res.stderr
     run_dir, meta = last_run(environment)
     worktree = Path(meta["worktree"])
@@ -16484,7 +16484,7 @@ def test_gc_modes_check_liveness_and_proc_refs_before_settling_running_run(repo,
 def test_gc_checks_live_child_and_pgid_on_any_run_without_stop_marker(repo, environment, tmp_path):
     env, brief = environment
     env["FAKE_MODE"] = "edit"
-    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "pre-upgrade-pgid")
+    res = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "pre-upgrade-pgid")
     assert res.returncode == 0, res.stdout + res.stderr
     run_dir, meta = last_run(environment)
     worktree = Path(meta["worktree"])
@@ -16560,7 +16560,7 @@ def test_gc_checks_live_child_and_pgid_on_any_run_without_stop_marker(repo, envi
 def test_accept_checks_gc_preconditions_before_staging(repo, environment, tmp_path, monkeypatch, capsys):
     env, brief = environment
     env["FAKE_MODE"] = "edit"
-    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "accept-precheck")
+    res = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "accept-precheck")
     assert res.returncode == 0, res.stdout + res.stderr
     run_dir, meta = last_run(environment)
     worktree = Path(meta["worktree"])
@@ -16838,7 +16838,7 @@ def test_run_has_live_child_ignores_pre_reboot_pgid_fallback(repo, environment, 
         pytest.skip("Linux boot_id check")
     env, brief = environment
     env["FAKE_MODE"] = "edit"
-    res = invoke(environment, "sol", "--repo", repo, "--brief", brief, "--name", "pre-reboot-pgid")
+    res = invoke(environment, "astra", "--repo", repo, "--brief", brief, "--name", "pre-reboot-pgid")
     assert res.returncode == 0, res.stdout + res.stderr
     run_dir, meta = last_run(environment)
     worktree = Path(meta["worktree"])
@@ -17308,34 +17308,21 @@ def test_role_separated_model_maps_are_independent(repo, environment, monkeypatc
         assert meta["state"] == "ok", meta
         return meta["model"], meta["effort"]
 
-    orig_audit_sol = runner.AUDIT_MODELS["sol"]
-    orig_worker_sol = runner.WORKER_MODELS["sol"]
-    orig_worker_astra = runner.WORKER_MODELS["astra"]
-    orig_ask_astra = runner.CODEX_MODELS["astra"]
-    orig_audit_astra = runner.AUDIT_MODELS["astra"]
+    orig_audit = runner.AUDIT_MODELS["astra"]
+    orig_worker = runner.WORKER_MODELS["astra"]
     orig_ask_neon = runner.AGY_MODELS["neon"]
+    ask = ("ask", "--model", "astra", "--repo", str(repo), "--brief", str(brief))
+    audit = ("audit", "--model", "astra", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo))
+    worker = ("astra", "--repo", str(repo), "--brief", str(brief))
 
-    # Changing only CODEX_MODELS["sol"] changes ask --model sol, leaving audit and sol worker intact.
-    monkeypatch.setitem(runner.CODEX_MODELS, "sol", ("gpt-9-ask-sol", "medium"))
-    assert run_meta("ask", "--model", "sol", "--repo", str(repo), "--brief", str(brief)) == ("gpt-9-ask-sol", "medium")
-    assert run_meta("audit", "--model", "sol", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)) == orig_audit_sol
-    assert run_meta("sol", "--repo", str(repo), "--brief", str(brief)) == orig_worker_sol
-
-    # Changing only AUDIT_MODELS["sol"] changes only audit.
-    monkeypatch.setitem(runner.AUDIT_MODELS, "sol", ("gpt-9-audit-sol", "low"))
-    assert run_meta("audit", "--model", "sol", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)) == (
-        "gpt-9-audit-sol", "low"
-    )
-    assert run_meta("ask", "--model", "sol", "--repo", str(repo), "--brief", str(brief)) == ("gpt-9-ask-sol", "medium")
-    assert run_meta("sol", "--repo", str(repo), "--brief", str(brief)) == orig_worker_sol
-
-    # Changing only WORKER_MODELS["astra"] changes only the astra worker, leaving ask/audit astra and sol worker intact.
+    # Each map changes only its own lane.
+    monkeypatch.setitem(runner.CODEX_MODELS, "astra", ("gpt-9-ask-astra", "medium"))
+    assert (run_meta(*ask), run_meta(*audit), run_meta(*worker)) == (("gpt-9-ask-astra", "medium"), orig_audit, orig_worker)
+    monkeypatch.setitem(runner.AUDIT_MODELS, "astra", ("gpt-9-audit-astra", "low"))
+    assert (run_meta(*audit), run_meta(*worker)) == (("gpt-9-audit-astra", "low"), orig_worker)
     monkeypatch.setitem(runner.WORKER_MODELS, "astra", ("gpt-9-worker-astra", "medium"))
-    assert run_meta("astra", "--repo", str(repo), "--brief", str(brief)) == ("gpt-9-worker-astra", "medium")
-    assert run_meta("ask", "--model", "astra", "--repo", str(repo), "--brief", str(brief)) == orig_ask_astra
-    assert run_meta("audit", "--model", "astra", "--packet", str(packet), "--candidate", candidate, "--repo", str(repo)) == orig_audit_astra
-    assert run_meta("sol", "--repo", str(repo), "--brief", str(brief)) == orig_worker_sol
-    assert orig_worker_astra == ("gpt-6.3-astra", "high")
+    assert (run_meta(*ask), run_meta(*audit), run_meta(*worker)) == (
+        ("gpt-9-ask-astra", "medium"), ("gpt-9-audit-astra", "low"), ("gpt-9-worker-astra", "medium"))
 
     # Changing only WORKER_MODELS["neon"] changes only the neon worker, not ask --model neon.
     monkeypatch.setitem(runner.WORKER_MODELS, "neon", ("gemini-9-worker-neon-medium", "medium"))
@@ -17375,15 +17362,13 @@ def test_claude_ask_resolves_through_claude_models_and_alias_prefix(repo, enviro
 
 
 def test_worker_lane_help_uses_worker_models():
-    sol_id, sol_effort = runner.WORKER_MODELS["sol"]
     astra_id, astra_effort = runner.WORKER_MODELS["astra"]
     neon_id, neon_effort = runner.WORKER_MODELS["neon"]
-    assert f"{sol_id} ({sol_effort})" in runner.LANE_HELP["sol"]
-    assert "implements in its own worktree and returns result.patch" in runner.LANE_HELP["sol"]
+    assert "implements in its own worktree and returns result.patch" in runner.LANE_HELP["astra"]
     assert f"{astra_id} ({astra_effort})" in runner.LANE_HELP["astra"]
     assert "strongest Codex implementer" in runner.LANE_HELP["astra"]
     assert "substantial or design-heavy work" in runner.LANE_HELP["astra"]
-    assert "failed Neon check" in runner.LANE_HELP["astra"] and "Neon" not in runner.LANE_HELP["sol"]
+    assert "failed Neon check" in runner.LANE_HELP["astra"]
     assert f"{neon_id} ({neon_effort})" in runner.LANE_HELP["neon"]
     assert "the default implementer, works in its own worktree in agy's native harness" in runner.LANE_HELP["neon"]
 

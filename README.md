@@ -46,7 +46,7 @@ pins install through `decent-angl-sync reconcile` and each host's guard.
 
 ## Agents and Herdr
 
-Claude Code (`claude`, Opus 5.5 high on Tucker's Claude login) and Antigravity
+Claude Code (`claude`, Opus 5.6 high on Tucker's Claude login) and Antigravity
 CLI (`agy`, Gemini 4 Neon on Tucker's personal Google login, pinned via
 `http:antigravity` and launched through the `agy` wrapper) are the peer
 directors. One shared template
@@ -60,7 +60,7 @@ harnesses) to refuse detached or grouped `agent-run` calls. Since Google's
 2026-12-01 Antigravity terms (clause 6) allow calling the unmodified harness
 headless or from another harness, agents may run `agy`; they still never use its
 OAuth token outside agy. Both directors delegate through
-`agent-run` (Neon, Sol and Astra workers in their own worktrees, read-only consults,
+`agent-run` (Neon and Astra workers in their own worktrees, read-only consults,
 release audits, local Qwen runs), with receipts under
 `~/.local/state/agent-runs/`. A receipt is `ok` only when the child's own
 transcript shows the expected model and effort on every request, only the
@@ -77,7 +77,7 @@ committed or in the brief. `/tmp`, `/run` and `~/.cache` are private scratch
 discarded at exit. Every `.omp` directory from OMP's working directory up to
 HOME shows as empty inside (a linked `.omp` there, or an input inside one, is
 refused), so a reviewed repository cannot add OMP plugin tools. Local inputs may not be HOME, an ancestor of it, or inside a
-hidden directory directly under it other than `~/.local/state/{council,model-eval,briefs}`. Codex Sol and Astra
+hidden directory directly under it other than `~/.local/state/{council,model-eval,briefs}`. Codex Astra
 workers exclude implicit `/tmp` and `$TMPDIR` writes; their only writable
 roots are the worktree and `RUN/child/tmp`, also their `TMPDIR`, `TMP` and
 `TEMP`; other lanes retain their temporary-directory environment, with local
@@ -94,7 +94,7 @@ BSD user flags are cleared on directories via `dir_fd` where supported (non-dire
 individual failures and exits 1 if any fail. A missing caller repository does not prevent
 removal of its safely named worktree; `worktree_removed_without_repo` records
 that cleanup mode.
-As a backstop, `sol` and `local` still refuse a caller checkout under
+As a backstop, `astra` and `local` still refuse a caller checkout under
 `/tmp` or `$TMPDIR`. Every launch also refuses state, slot-lock or run
 directories overlapping those temporary roots or the worker-worktree root;
 only the designated `RUN/child` subtree is writable inside a local run.
@@ -120,7 +120,7 @@ Neither guarantees a site is reachable.
 
 - Codex uses live search and checks command networking on every rollout
   turn. Consults and audits use read-only profiles. Audit inputs are the
-  exported candidate, packet and any repair diff. Sol and Astra workers
+  exported candidate, packet and any repair diff. Astra workers
   have network access by default while commands can read the director's
   files. Use trusted tasks and dependencies. `--no-net` disables worker
   command networking while leaving hosted search on. `--net` still works.
@@ -131,9 +131,7 @@ Neither guarantees a site is reachable.
   relay. Interactive `omp-local` keeps inference local and can use third-party
   search and URL reads. OMP's `read` tool fetches URLs.
 
-`agent-quota` prints the percent used of the Claude, Codex and agy Gemini quotas (rounded up to 0.1, so a figure over a threshold never displays under it); agy reports its own through `agy -p /usage`. `--json` adds each window's UTC reset time. `agent-triage`
-(formerly `omp-triage`) is an optional advisory that names the lane a request
-fits. The status line shows fleet guard markers (`fleet: config drift`,
+`agent-quota` prints the percent used of the Claude, Codex and agy Gemini quotas (rounded up to 0.1, so a figure over a threshold never displays under it); agy reports its own through `agy -p /usage`. `--json` adds each window's UTC reset time. The status line shows fleet guard markers (`fleet: config drift`,
 `nous inference down`) as OMP's does, and `omp-board` accepts a Claude Code
 session as a board lock owner. OMP remains for the zero-cloud `omp-local`
 session and legacy Codex-only roles.
@@ -149,11 +147,11 @@ Runtime sessions and saved SSH-machine profiles remain machine-local.
 Reverting the director commit returns `.claude` to the global ignore list, so
 chezmoi stops managing it but leaves deployed files behind. After the revert
 reconciles, on each agent host remove `~/.claude/CLAUDE.md` and
-`~/.local/bin/{agent-run,agent-quota,agent-triage,claude-statusline,council-yield}`, drop the
+`~/.local/bin/{agent-run,agent-quota,claude-statusline,council-yield}`, drop the
 skill links with
 `find ~/.claude/skills -maxdepth 1 -type l -lname "$HOME/.local/share/decent-angl/*" -delete`,
 and strip the owned settings keys:
-`jq 'del(.model, .modelSettings["claude-opus-5-5"].effortLevel, .permissions.defaultMode, .skipDangerousModePermissionPrompt, .attribution, .cleanupPeriodDays, .statusLine, .env.DISABLE_AUTOUPDATER)' ~/.claude/settings.json`
+`jq 'del(.model, .modelSettings["claude-opus-5-6"].effortLevel, .permissions.defaultMode, .skipDangerousModePermissionPrompt, .attribution, .cleanupPeriodDays, .statusLine, .env.DISABLE_AUTOUPDATER)' ~/.claude/settings.json`
 (write the result back). Receipts under `~/.local/state/agent-runs/` stay as
 history.
 

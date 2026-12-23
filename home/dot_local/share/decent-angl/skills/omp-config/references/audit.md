@@ -1,15 +1,12 @@
 # Native OMP release audit
 
-- Release `auditor` (read-only, strict verdict schema) uses `@plan:xhigh`, like
+- These routes review uncommitted trees. Publishing needs `agent-run audit`
+  (`release-gate`), whichever harness directs.
+- `auditor` (read-only, strict verdict schema) uses `@plan:xhigh`, like
   `architect` (`plan`'s `:high` suffix beats frontmatter `thinkingLevel`). In a
-  native OMP director session, run release audits through `/review` or
+  native OMP director session, run these reviews through `/review` or
   `omp-audit NAME PACKET CANDIDATE`, never a plain `task` call: an ordinary
-  child inherits MCP servers and the `xd://` write transport. (Claude and `agy`
-  directors use `agent-run audit` via `release-gate`, not `/review` or
-  `omp-audit`.) A native OMP director publishing a committed candidate uses
-  `/review` or `omp-audit` with the same final commit, `Audited-Range`, outgoing
-  history, checks and receipt requirements as `release-gate`'s publication path;
-  the uncommitted-tree route is only for non-publication reviews. `omp-audit`
+  child inherits MCP servers and the `xd://` write transport. `omp-audit`
   dispatches from a hardened project (no MCP, no
   device write, structured results) with a single read-only project agent
   copied from `~/.omp/agent/agents/AGENT.md`, which takes precedence over other

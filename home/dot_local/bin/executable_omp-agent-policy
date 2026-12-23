@@ -142,7 +142,7 @@ const REVIEWED_EXTENSIONS: Record<string, string> = {
  * config.ts:11-16,84-156, config/claude-paths.ts, sdk.ts:1876-1879. Re-review on change/version bump.
  */
 const REVIEWED_COMMANDS: Record<string, string> = {
-	"fe6b754696cd8a50c8cddfcaf9769ae7adc6ca05e5934c356657bbe2b64fe3ec": "review/index.ts",
+	"e1372076b6395a517c03f8dd29987f92e7c81a974d265ef2118b11f20e6ec1f9": "review/index.ts",
 };
 
 const errors: string[] = [];

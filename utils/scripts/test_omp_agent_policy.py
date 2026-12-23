@@ -1124,7 +1124,7 @@ class PolicyTests(unittest.TestCase):
                   " process.stdout.write(out);")
         out = subprocess.run([BUN, "-e", script, str(REVIEW)], capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
-        for text in ("scope-x", "`Threat-Model:`", "`Audited-Range: BASE..COMMIT`", "release-audit rule in RULES.md."):
+        for text in ("scope-x", "`Threat-Model:`", "publishing needs `agent-run audit`", "release-audit rule in RULES.md."):
             self.assertIn(text, out.stdout)
 
     def test_39_live_custom_commands(self):

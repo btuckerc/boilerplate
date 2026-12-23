@@ -54,6 +54,9 @@ class ChezmoiContract(unittest.TestCase):
         self.assertEqual(render(once), once)
         hooks = json.loads(once)["hooks"]
         self.assertEqual(hooks["SessionStart"], seeded["hooks"]["SessionStart"])
+        self.assertEqual([h["command"] for entry in hooks["Stop"] for h in entry["hooks"]],
+                         [str(Path.home() / ".local/bin/agent-settle-guard")])
+        seeded["hooks"]["Stop"] = hooks["Stop"]
         commands = [h["command"] for entry in hooks["PreToolUse"] for h in entry["hooks"]]
         self.assertEqual(commands.count("other"), 1)
         bash = [h["command"] for entry in hooks["PreToolUse"] if entry["matcher"] == "Bash" for h in entry["hooks"]]
@@ -71,7 +74,8 @@ class ChezmoiContract(unittest.TestCase):
                        [{"matcher": "Bash", "hooks": [{"type": 5, "command": "x"}]}]):
             render(json.dumps({"hooks": {"PreToolUse": broken}}))  # never aborts
         for kept in ({"hooks": {"PreToolUse": False}}, {"hooks": False}):  # non-list values are left as they are
-            self.assertEqual(json.loads(render(json.dumps(kept)))["hooks"], kept["hooks"])
+            merged = json.loads(render(json.dumps(kept)))["hooks"]
+            self.assertIs(merged and merged["PreToolUse"], False)
         seeded["hooks"]["PreToolUse"][1]["matcher"] = "^mcp__(Read|Bash|Write)$"  # a regex naming mcp__Bash only
         self.assertEqual(len(json.loads(render(json.dumps(seeded)))["hooks"]["PreToolUse"]), 3)
 

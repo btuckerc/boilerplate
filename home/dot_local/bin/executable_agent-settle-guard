@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Stop hook (Claude Code): send a turn that ends by asking Tucker back once, to settle it or confirm only he can."""
+import json
+import os
+import re
+import sys
+
+ASK = re.compile(
+    r"[a-z0-9)`*]\?[*_)]*(\s|$)"  # a question, unless quoted
+    r"|^\W*(open )?(questions?|decisions?)( for (you|tucker))?\W*$"  # a questions heading
+    r"|\b(if you want,? (i|me)|(it|that|this)('s| is| stays) your (call|decision)|up to you|say the word"
+    r"|(let me know|tell me|say) (if|whether|which|what|how)|need(s)? your (ok|go-ahead|approval|decision|input|answer)"
+    r"|(without|until|once|after) you(r (ok|go-ahead|approval|answer|decision)| (approve|decide|confirm|choose|pick))"
+    r"|reply (with )?[\"“'])",
+    re.I | re.M)
+REASON = """This turn ends by asking Tucker. Settle it before stopping (see "Blockers" in the director rules):
+- Assumption, missing evidence or time: test it, get it, or carry on with the rest.
+- Judgment call: take your recommendation if one step undoes it. Otherwise get one fresh model's decision and act on it.
+- Extra work he did not ask for: do not start it. Name it in one line without a question, or drop it.
+- Only Tucker can supply it (credential or sign-in, physical step, new spending, his taste or private facts, or an
+  irreversible step beyond scope), or he asked for options: finish everything else, then end with the same message.
+Do not mention this check."""
+
+
+def asks(text):
+    text = re.sub(r"```[\s\S]*?```|^>.*$|https?://\S+", "", text, flags=re.M)
+    paragraphs = [p for p in re.split(r"\n\s*\n", text) if p.strip() and not re.match(r"\W*sources?\b", p, re.I)]
+    return bool(ASK.search("\n\n".join(paragraphs[-2:])[-900:]))
+
+
+def main():
+    try:
+        event = json.load(sys.stdin)
+        ask = not event.get("stop_hook_active") and asks(event.get("last_assistant_message") or "")
+    except (ValueError, AttributeError, TypeError):
+        return  # a broken check must never trap a session
+    if ask and not os.environ.get("AGENT_RUN_CHILD"):
+        print(json.dumps({"decision": "block", "reason": REASON}))
+
+
+if __name__ == "__main__":
+    main()

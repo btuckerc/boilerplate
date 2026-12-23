@@ -43,8 +43,8 @@ a distinct scenario and the shared integration contract. Verify as they finish.
 
 - **Design or research (round 0).** Test competing proposals with the cheapest
   discriminating check. Verify primary sources, counting repeats once.
-  Report the choice and surviving objections. Stop unless Tucker authorized
-  further work.
+  Report the choice and surviving objections. Continue into the work when it
+  is part of the request.
 - **[Compare artifacts](references/comparison.md).** Blind and balance order.
   Keep only demonstrated wins on the user path. Stop on regression, plateau
   or oscillation.
@@ -78,8 +78,9 @@ a distinct scenario and the shared integration contract. Verify as they finish.
    one evidence exchange. Only explicit scoring can require a whole-roster
    refresh.
 5. Finish when material issues are settled and further checks would not
-   change the decision. Stop and report both sides on oscillation or when
-   evidence runs out. Leave unverified work open.
+   change the decision. On oscillation or when evidence runs out, get one
+   [blinded ruling](references/tiebreak.md), act on it and report both sides.
+   Leave unverified work open.
 
 ## Report
 

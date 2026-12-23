@@ -44,6 +44,7 @@ const USAGE = `usage: omp-audit [--agent auditor|architect] [--timeout SEC] [--a
   --agent-file  model admission only: scratch AGENT definition, dispatched as a project agent of this run
   --model       model admission only: provider/model the scratch definition must serve (with --agent-file)
 State root: $OMP_AUDIT_HOME, else \${XDG_STATE_HOME:-~/.local/state}/omp-audit.
+A PASS never clears publishing; that needs agent-run audit.
 Exit 0: accepted PASS. 1: BLOCK, UNVERIFIED or not accepted. 2: usage.
 An --agent-file run reports release: false; its verdict is a model-admission control, not a release audit.`;
 

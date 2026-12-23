@@ -774,6 +774,7 @@ import hashlib, json, os, re, subprocess, sys
 repo, revision, base, receipt_path, packet_path = sys.argv[1:]
 KEYS = {"accepted", "candidate", "findings", "missing_evidence", "model", "packet_sha256", "release", "run",
         "summary", "verdict"}
+FINDING = {"severity", "location", "claim", "counterexample"}
 
 
 def need(ok, message):
@@ -783,10 +784,12 @@ def need(ok, message):
 
 def read(path, name):
     try:
-        with open(path, "rb") as file:
-            return file.read()
+        if os.path.isfile(path):
+            with open(path, "rb") as file:
+                return file.read()
     except OSError:
-        need(False, f"{name} '{path}' is empty or unreadable")
+        pass
+    need(False, f"{name} '{path}' is empty or unreadable")
 
 
 def unique(pairs):
@@ -815,8 +818,11 @@ need(isinstance(model, str) and re.fullmatch(r"gpt-[0-9]+(\.[0-9]+)*-astra", mod
 need(set(receipt) == KEYS, "receipt keys are not those of agent-run audit")
 need(receipt["accepted"] is True and receipt["release"] is True and receipt["verdict"] == "PASS",
      "receipt is not an accepted release PASS")
-need(receipt["missing_evidence"] == [] and isinstance(receipt["findings"], list)
-     and all(isinstance(f, dict) and f.get("severity") == "minor" for f in receipt["findings"]),
+need(isinstance(receipt["summary"], str) and isinstance(receipt["findings"], list)
+     and all(isinstance(f, dict) and set(f) == FINDING and all(isinstance(v, str) for v in f.values())
+             and re.fullmatch(r"\S+:[0-9]+(-[0-9]+)?", f["location"]) for f in receipt["findings"]),
+     "receipt findings or summary do not match the audit schema")
+need(receipt["missing_evidence"] == [] and all(f["severity"] == "minor" for f in receipt["findings"]),
      "receipt PASS contradicts its findings or missing evidence")
 need(receipt["candidate"] == revision, f"candidate {receipt['candidate']!r} is not the outgoing commit {revision}")
 digest = hashlib.sha256(packet).hexdigest()
@@ -824,6 +830,11 @@ need(receipt["packet_sha256"] == digest, "packet digest differs from packet_sha2
 meta = load(os.path.join(os.path.dirname(os.path.realpath(receipt_path)), "meta.json"), "the run's meta.json")
 need(isinstance(receipt["run"], str) and [meta.get(k) for k in ("lane", "state", "run", "model", "base", "packet_sha256")]
      == ["audit", "ok", receipt["run"], model, revision, digest], "meta.json is not this receipt's finished audit run")
+checks = meta.get("verification")
+need(meta.get("exit_code") == 0 and isinstance(checks, dict) and checks.get("issues") == []
+     and all(checks.get(k) is True for k in ("model_ok", "effort_ok", "sandbox_ok"))
+     and checks.get("spawned_subagents") == 0 and checks.get("mcp_calls") == 0,
+     "meta.json records a failed or unverified audit run")
 try:
     ranges = [line for line in packet.decode().splitlines() if line.startswith("Audited-Range: ")]
 except UnicodeDecodeError:

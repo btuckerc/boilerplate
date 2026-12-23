@@ -411,6 +411,10 @@ exec "{real_git}" "$@"
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.remote_head())
         self.assertEqual(len(self.check_source_runs()), 1)
 
+    VERIFIED = {"model_ok": True, "effort_ok": True, "sandbox_ok": True, "spawned_subagents": 0, "mcp_calls": 0,
+                "issues": []}
+    MINOR = {"severity": "minor", "location": "home/example:1", "claim": "x", "counterexample": "y"}
+
     def receipt(self, candidate, start=None, end=None, extra="", meta=None, **fields):
         import hashlib
         import json
@@ -421,7 +425,7 @@ exec "{real_git}" "$@"
                 "run": "r1", "findings": [], "missing_evidence": [], "summary": "reviewed"}
         data.update(fields)
         run = {"lane": "audit", "state": "ok", "run": "r1", "model": data["model"], "base": candidate,
-               "packet_sha256": data["packet_sha256"], **(meta or {})}
+               "packet_sha256": data["packet_sha256"], "exit_code": 0, "verification": self.VERIFIED, **(meta or {})}
         (self.root / "meta.json").write_text(json.dumps(run))
         result = self.root / "result.json"
         result.write_text(json.dumps(data))
@@ -449,7 +453,7 @@ exec "{real_git}" "$@"
         self.write("home/example", "reviewed\n")
         self.commit("reviewed")
         revision = self.git("rev-parse", "HEAD").stdout.strip()
-        result, _ = self.receipt(revision, findings=[{"severity": "minor", "claim": "x"}])
+        result, _ = self.receipt(revision, findings=[self.MINOR])
         self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
         self.assertEqual(self.remote_head(), revision)
 
@@ -565,7 +569,14 @@ exec "{real_git}" "$@"
             "duplicate verdict": lambda: self.duplicate(revision, '"verdict": "BLOCK"'),
             "candidate with a newline": lambda: self.with_newline(revision, "candidate"),
             "digest with a newline": lambda: self.with_newline(revision, "packet_sha256"),
-            "blocker finding": lambda: self.receipt(revision, findings=[{"severity": "blocker"}]),
+            "blocker finding": lambda: self.receipt(revision, findings=[{**self.MINOR, "severity": "blocker"}]),
+            "finding without its fields": lambda: self.receipt(revision, findings=[{"severity": "minor", "claim": "x"}]),
+            "finding without a line": lambda: self.receipt(revision, findings=[{**self.MINOR, "location": "home"}]),
+            "null summary": lambda: self.receipt(revision, summary=None),
+            "failed child": lambda: self.receipt(revision, meta={"exit_code": 1}),
+            "no verification": lambda: self.receipt(revision, meta={"verification": None}),
+            "unattested model": lambda: self.receipt(revision, meta={"verification": {
+                **self.VERIFIED, "model_ok": False, "issues": ["model_ok not attested"]}}),
             "missing evidence": lambda: self.receipt(revision, missing_evidence=["tests failed"]),
             "model with a newline": lambda: self.receipt(revision, model="gpt-6.3-astra\nDaisyRose"),
             "no meta.json": lambda: (self.receipt(revision), (self.root / "meta.json").unlink()),

@@ -38,3 +38,7 @@
 .local/share/decent-angl/skills/opnsense/references/glkvm.md
 # Retired 2026-12-04: Ruby dropped from the baseline; .gemrc only worked around gem:rails.
 .gemrc
+# Retired 2026-12-23: unused lane advisory.
+.local/bin/agent-triage
+# Retired 2026-12-23: one project's skill, now in chandelier-reconstruction-20260907/.agents/skills.
+.local/share/decent-angl/skills/chandelier-print

@@ -184,6 +184,7 @@ Applications/Codex Third.app/**
 # Kept in the allowlist so .chezmoiremove removes the retired helper on nous.
 !.local/bin/agent-run-acp
 !.local/bin/agent-quota
+# Kept so .chezmoiremove removes the retired advisory.
 !.local/bin/agent-triage
 !.local/bin/agent-discover
 !.local/bin/agent-launch-guard
@@ -226,6 +227,8 @@ Applications/Codex Third.app/**
 !.local/share/decent-angl/bin/bw_bot.py
 !.local/share/decent-angl/bin/ideogram-worker.py
 !.local/share/decent-angl/skills
+# Kept so .chezmoiremove removes the retired skill.
+!.local/share/decent-angl/skills/chandelier-print
 # Excludes beat ignores: whitelist skills by name, skipping `.macos-only` ones.
 {{- range glob (joinPath .chezmoi.sourceDir "dot_local/share/decent-angl/skills/*") }}
 {{- if not (stat (joinPath . ".macos-only")) }}

@@ -7,14 +7,13 @@
 - Escalation uses GPT-6.1 Sol (`architect` read-only at xhigh, `sol`
   implementation at high, both from `@plan` without reserve models) and GPT-6
   Astra (the read-only `astra` agent, in `enabledModels`). OMP's Codex client
-  version does not discover 6.2. Move these pins only once
+  version does not discover Astra 6.2 or 6.3. Move these pins only once
   `omp models openai-codex` discovers their replacements. Escalation
   delegates to a child without switching the parent model. See `RULES.md` for
   routing and `council` for seat lifecycle.
 
 - Cloud inference is Codex-only; `cycleOrder` is default → task. Do not restore
-  retired cloud providers or removed agents. `agent-triage` is separate from
-  OMP model routing and keeps its OpenRouter key plumbing (`omp-env`).
+  retired cloud providers or removed agents.
 - Keep `task.enableEffort: true` in the default profile. Omit `effort` for the
   agent default (medium, high for `sol` and `browser`, xhigh for `architect`
   and `auditor`). Always omit it for `browser`, `architect` and `auditor` to

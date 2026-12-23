@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""decent-angl-skills treats failed output-producing probes as errors."""
+"""Tests for decent-angl-skills discovery, projection, symlink safety, and fail-closed probes."""
 import os
 import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "home/dot_local/bin/executable_decent-angl-skills"
-REAL_READLINK = shutil.which("readlink")
-REAL_UNAME = shutil.which("uname")
-REAL_FIND = shutil.which("find")
 
 
 class DecentAnglSkillsTest(unittest.TestCase):
@@ -52,7 +50,7 @@ class DecentAnglSkillsTest(unittest.TestCase):
         }
 
     def run_script(self, *args, **extra):
-        return subprocess.run(["bash", str(SCRIPT), *args], env={**self.env, **extra},
+        return subprocess.run([sys.executable, str(SCRIPT), *args], env={**self.env, **extra},
                               capture_output=True, text=True, timeout=30)
 
     def sync_and_validate(self):
@@ -62,11 +60,6 @@ class DecentAnglSkillsTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("SKILL  live ok 1 skill(s)", result.stdout)
         return result
-
-    def install_shim(self, name, body):
-        shim = self.bin / name
-        shim.write_text("#!/bin/sh\n" + body + "\n")
-        shim.chmod(0o755)
 
     def test_header_checks_stop_at_fence_and_reject_invalid_fields(self):
         valid = "name: demo\ndescription:   multi word detail\nargument-hint: text\n"
@@ -406,67 +399,116 @@ class DecentAnglSkillsTest(unittest.TestCase):
         self.assertTrue(user_dir.is_dir())
         self.assertEqual(str(unmanaged_target), os.readlink(user_link))
 
-    @unittest.skipUnless(REAL_READLINK, "readlink binary not found")
-    def test_readlink_output_with_failure_is_not_accepted(self):
+    def test_bash_invocation_compat(self):
         self.sync_and_validate()
-        self.install_shim("readlink", '"$REAL_READLINK" "$@"; exit 7')
-        result = self.run_script("validate", REAL_READLINK=REAL_READLINK)
-        self.assertNotEqual(0, result.returncode)
-        self.assertNotIn("SKILL  live ok", result.stdout)
+        env = {**self.env, "PATH": f"{os.path.dirname(sys.executable)}{os.pathsep}{self.env['PATH']}"}
+        for cmd in ("audit-source", "validate"):
+            result = subprocess.run(["bash", str(SCRIPT), cmd], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, result.returncode, result.stderr)
 
-    def shim_readlink_for(self, name, succeed_first):
-        counter = self.root / "readlink-count"
-        counter.unlink(missing_ok=True)
-        limit = 1 if succeed_first else 0
-        self.install_shim("readlink", f'''for target; do :; done
-case "$target" in
-  */{name})
-    n=$(cat "{counter}" 2>/dev/null || echo 0); echo $((n + 1)) > "{counter}"
-    [ "$n" -lt {limit} ] || exit 7 ;;
-esac
-exec "$REAL_READLINK" "$@"''')
-
-    @unittest.skipUnless(REAL_READLINK, "readlink binary not found")
-    def test_stale_link_readlink_failing_after_first_read_never_validates(self):
-        self.sync_and_validate()
-        stale = self.home / ".claude/skills/retired-demo"
-        stale.symlink_to(self.canonical / "demo")
-        self.shim_readlink_for("retired-demo", succeed_first=True)
-        result = self.run_script("validate", REAL_READLINK=REAL_READLINK)
-        self.assertNotEqual(0, result.returncode, result.stderr)
-        self.assertNotIn("SKILL  live ok", result.stdout)
-
-    @unittest.skipUnless(REAL_READLINK, "readlink binary not found")
-    def test_stale_link_readlink_failure_is_a_probe_failure(self):
-        self.sync_and_validate()
-        stale = self.home / ".claude/skills/retired-demo"
-        stale.symlink_to(self.canonical / "demo")
-        for command in ("validate", "sync"):
-            self.shim_readlink_for("retired-demo", succeed_first=False)
-            result = self.run_script(command, REAL_READLINK=REAL_READLINK)
-            self.assertNotEqual(0, result.returncode, command)
-            self.assertIn("SKILL  probe failed (link target)", result.stderr, command)
-            self.assertNotIn("SKILL  live ok", result.stdout, command)
-        self.assertTrue(stale.is_symlink())
-
-    @unittest.skipUnless(REAL_UNAME, "uname binary not found")
-    def test_uname_output_with_failure_is_not_accepted(self):
-        self.sync_and_validate()
-        self.install_shim("uname", 'printf "Linux\\n"; exit 7')
-        result = self.run_script("validate")
-        self.assertNotEqual(0, result.returncode)
-        self.assertNotIn("SKILL  live ok", result.stdout)
-
-    @unittest.skipUnless(REAL_FIND, "find binary not found")
-    def test_find_output_with_failure_is_not_accepted(self):
-        (self.skill / "references").mkdir()
-        (self.skill / "references" / "note.md").write_text("reference\n")
-        self.skill_file.write_text("---\nname: demo\ndescription: d\n---\nSee (references/note.md)\n")
-        self.install_shim("find", '"$REAL_FIND" "$@"; exit 7')
-        result = self.run_script("audit-source", REAL_FIND=REAL_FIND)
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses chmod 000")
+    def test_unreadable_references_directory_fails_audit(self):
+        refs = self.skill / "references"
+        sub = refs / "sub"
+        sub.mkdir(parents=True)
+        (sub / "note.md").write_text("reference\n")
+        self.skill_file.write_text("---\nname: demo\ndescription: d\n---\nSee (references/sub/note.md)\n")
+        sub.chmod(0o000)
+        self.addCleanup(lambda: sub.chmod(0o700))
+        result = self.run_script("audit-source")
         self.assertNotEqual(0, result.returncode)
         self.assertIn("references unreadable", result.stderr)
         self.assertNotIn("SKILL  source ok", result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses chmod 000")
+    def test_unreadable_skill_root_fails_probe(self):
+        self.sync_and_validate()
+        claude_dir = self.home / ".claude/skills"
+        claude_dir.chmod(0o000)
+        self.addCleanup(lambda: claude_dir.chmod(0o700))
+        for command in ("validate", "sync"):
+            result = self.run_script(command)
+            self.assertNotEqual(0, result.returncode, command)
+            self.assertNotIn("SKILL  live ok", result.stdout, command)
+
+    def test_foreign_file_in_way_refuses_sync_without_mutation(self):
+        self.sync_and_validate()
+        claude_path = self.home / ".claude/skills/demo"
+        claude_path.unlink()
+        claude_path.write_text("user file\n")
+        validated = self.run_script("validate")
+        self.assertNotEqual(0, validated.returncode)
+        synced = self.run_script("sync")
+        self.assertNotEqual(0, synced.returncode)
+        self.assertIn("SKILL  collision unmanaged path", synced.stderr)
+        self.assertEqual("user file\n", claude_path.read_text())
+
+    def test_missing_rendered_skill_fails_validate_and_sync_repairs(self):
+        self.sync_and_validate()
+        shutil.rmtree(self.render / "codex/demo")
+        validated = self.run_script("validate")
+        self.assertNotEqual(0, validated.returncode)
+        self.assertIn("SKILL  Codex projection drift: demo", validated.stderr)
+        self.sync_and_validate()
+
+    def test_macos_only_skill_skipped_on_non_darwin(self):
+        mac = self.source / "mac-tool"
+        mac.mkdir()
+        (mac / ".macos-only").write_text("")
+        (mac / "SKILL.md").write_text("---\nname: mac-tool\ndescription: macOS only\n---\nbody\n")
+        if os.uname().sysname == "Darwin":
+            shutil.copytree(mac, self.canonical / "mac-tool", ignore=shutil.ignore_patterns(".macos-only"))
+            synced = self.run_script("sync")
+            self.assertEqual(0, synced.returncode, synced.stderr)
+            self.assertIn("SKILL  live ok 2 skill(s)", synced.stdout)
+        else:
+            result = self.sync_and_validate()
+            self.assertIn("SKILL  skipped on", result.stdout)
+            self.assertIn("mac-tool", result.stdout)
+            self.assertFalse((self.omp / "mac-tool").exists())
+
+    def test_interrupted_sync_artifacts_repaired_on_rerun(self):
+        self.sync_and_validate()
+        (self.render / "codex/.sync.leftover").mkdir()
+        (self.render / "codex/.demo.old.99999").mkdir()
+        (self.omp / ".demo.tmp.99999").symlink_to(self.canonical / "demo")
+        (self.state / "decent-angl/shared-skills.tsv").write_text("demo\tomp\n")
+        (self.codex / "demo").unlink()
+        self.sync_and_validate()
+        self.assertFalse((self.omp / ".demo.tmp.99999").is_symlink())
+
+    def test_list_add_update_and_provenance(self):
+        listed = self.run_script("list")
+        self.assertEqual(0, listed.returncode, listed.stderr)
+        self.assertIn("demo\tmodel\t", listed.stdout)
+        staged = self.root / "staged-fresh"
+        (staged / "agents").mkdir(parents=True)
+        (staged / "agents/openai.yaml").write_text("stale\n")
+        (staged / "SKILL.md").write_text("---\nname: fresh\ndescription: fresh skill\ndisable-model-invocation: true\n---\nbody\n")
+        (staged / "LICENSE").write_text("MIT\n")
+        added = self.run_script("add", str(staged), "https://example.com/fresh")
+        self.assertEqual(0, added.returncode, added.stderr)
+        self.assertIn("SKILL  add fresh", added.stdout)
+        self.assertFalse((self.source / "fresh/agents").exists())
+        self.assertTrue((self.source / "fresh/provenance.tsv").is_file())
+        self.assertEqual(0, self.run_script("audit-source").returncode)
+        self.assertIn("fresh\texplicit\t", self.run_script("list").stdout)
+        (self.source / "fresh/SKILL.md").write_text("---\nname: fresh\ndescription: tampered\n---\n")
+        bad_prov = self.run_script("audit-source")
+        self.assertNotEqual(0, bad_prov.returncode)
+        self.assertIn("vendored skill differs from pinned upstream", bad_prov.stderr)
+        bad_staged = self.root / "staged-bad"
+        bad_staged.mkdir()
+        (bad_staged / "SKILL.md").write_text("---\nname: fresh\ndescription: \n---\n")
+        rejected = self.run_script("update", str(bad_staged), "https://example.com/fresh2")
+        self.assertNotEqual(0, rejected.returncode)
+        self.assertIn("Import rejected", rejected.stderr)
+
+    def test_unsafe_roots_rejected(self):
+        for bad in ("/", str(self.home), "/etc/decent-angl", f"{self.home}/../escape"):
+            with self.subTest(bad=bad):
+                res = self.run_script("validate", DECENT_ANGL_CODEX_SKILL_ROOT=bad)
+                self.assertNotEqual(0, res.returncode)
 
 
 if __name__ == "__main__":

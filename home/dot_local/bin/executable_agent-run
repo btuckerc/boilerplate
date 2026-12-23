@@ -1602,8 +1602,11 @@ def stage_patch(patch, target, head):
     status = git_names(target, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=no")
     if dirty := sorted({row[3:] for row in status} & set(paths)):
         raise ValueError(f"the target has uncommitted changes to files in the patch: {', '.join(dirty)}")
-    if blocked := [path for path in paths if (target / path).is_dir() and not (target / path).is_symlink()
-                   and git_names(target, "ls-files", "--others", "-z", "--", path)]:
+    parents = {str(parent) for path in paths for parent in Path(path).parents} - {".", *paths}
+    blocked = [name for name in sorted(parents) if os.path.lexists(target / name)
+               and ((target / name).is_symlink() or not (target / name).is_dir())]
+    if blocked := blocked + [path for path in paths if (target / path).is_dir() and not (target / path).is_symlink()
+                             and git_names(target, "ls-files", "--others", "-z", "--", path)]:
         raise ValueError(f"untracked files are in the way of the patch: {', '.join(blocked)}")
     difference = git(target, "diff-tree", "-r", "-p", "--no-renames", "--binary", "--full-index", head, merged)
     git(target, "apply", "--index", "--whitespace=nowarn", "-", stdin=difference)

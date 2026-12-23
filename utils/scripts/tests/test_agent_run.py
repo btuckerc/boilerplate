@@ -85,6 +85,7 @@ if name == "codex":
     if answer is not None:
         Path(option("-o")).write_text(json.dumps(answer))
     emit({"type": "thread.started", "thread_id": session}, {"type": "error", "message": "Reconnecting... 2/5"},
+         *([{"type": "item.completed", "item": {"type": "error", "message": plan["reports"]}}] if "reports" in plan else []),
          {"type": "turn.failed", "error": {"message": plan["fails"]}} if "fails" in plan else {"type": "turn.completed"})
 elif name == "claude":
     model = {"fable": "claude-fable-5-2"}.get(option("--model"), option("--model"))
@@ -282,6 +283,7 @@ def test_consult_returns_its_answer_and_an_attested_receipt(world, lane):
     assert all(meta["verification"][key] is True for key in ("model_ok", "effort_ok", "sandbox_ok"))
     assert meta["verification"]["issues"] == [] and meta["ended_at"] > meta["started_at"]
     assert meta["repo"] == str(world.repo) and meta["worktree"] is None
+    assert meta["network"] is (harness == "codex")
     assert world.answer()["summary"] == "looks right"
     assert done.stdout.splitlines() == [f"{meta['run']} ok ask/{model}", f"result: {done.run}/result.json",
                                         "summary: looks right"]
@@ -743,6 +745,7 @@ def test_audit_pass_binds_the_exact_commit(world, candidate):
 @pytest.mark.parametrize("plan", [
     {"answer": {"findings": [FINDING]}}, {"answer": {"missing_evidence": ["tests"]}}, {"answer": {"candidate": "0" * 40}},
     {"answer": {"verdict": "UNVERIFIED"}}, {"answer": {"verdict": "BLOCK"}}, {"model": "gpt-6-luna"}, {"exit": 1},
+    {"reports": "This turn was served by gpt-6-luna"},
     {"answer": {"verdict": "MAYBE"}}, {"only": None}, {"profile": "other"}])
 def test_anything_short_of_a_consistent_pass_is_not_accepted(world, candidate, plan):
     done = audit(world, plan)
@@ -841,6 +844,26 @@ def test_accept_that_cannot_apply_changes_nothing(world, change):
     assert meta["accept"]["applied"] is False and meta["accept"]["outcome"] == "rejected" and Path(meta["worktree"]).exists()
 
 
+def test_accept_refuses_untracked_files_in_the_way(world):
+    name = worker(world, "echo x > config; echo z > app.txt")
+    (world.repo / "config").mkdir()
+    (world.repo / "config/local.json").write_text("mine")
+    done = world.run("accept", name)
+    assert done.returncode == 1 and "in the way" in done.stderr and world.status() == "?? config/"
+
+
+def test_accept_works_in_a_terminal(world):
+    with_check(world, "echo fine\n")
+    name = worker(world)
+    master, slave = os.openpty()
+    done = subprocess.run([sys.executable, str(PROGRAM), "accept", name], env=world.env, stdin=slave, stdout=slave,
+                          stderr=subprocess.PIPE, timeout=60)
+    os.close(slave)
+    shown = os.read(master, 65536)
+    os.close(master)
+    assert done.returncode == 0 and b"fine" in shown and b"accepted" in shown, done.stderr
+
+
 def test_a_failed_check_keeps_the_patch_staged_and_says_how_to_undo_it(world):
     with_check(world, "echo broken; exit 1\n")
     name = worker(world)
@@ -868,6 +891,13 @@ def test_a_patch_may_not_remove_the_check(world):
     with_check(world, "true\n")
     done = world.run("accept", worker(world, "git rm -q mise.toml check.sh 2>/dev/null || rm mise.toml check.sh"))
     assert done.returncode == 1 and "removed the repository's check" in done.stderr
+
+
+def test_an_unknown_earlier_check_does_not_count_as_none(world):
+    name = worker(world)
+    world.program("repo-check", '#!/bin/sh\n[ "$1" = has-check ] && exit 2\necho "check: NONE"\n')
+    done = world.run("accept", name)
+    assert done.returncode == 1 and "cannot tell" in done.stderr
 
 
 def test_accept_options_and_refusals(world):
@@ -902,6 +932,14 @@ def test_gc_keeps_work_the_patch_does_not_hold(world):
     Path(meta["worktree"], "late.txt").write_text("written after the run\n")
     done = world.run("gc", name)
     assert done.returncode == 0 and "written after the run" in (world.runs / name / "late.patch").read_text()
+
+
+def test_gc_leaves_a_locked_worktree(world):
+    name = worker(world)
+    tree = world.trees / f"repo-{name}"
+    git(world.repo, "worktree", "lock", tree)
+    done = world.run("gc", name)
+    assert done.returncode == 1 and "locked" in done.stderr and (tree / "new.txt").exists()
 
 
 def test_gc_refuses_what_is_not_its_own(world):

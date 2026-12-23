@@ -355,7 +355,7 @@ def descendants(group=None):
             if int(pid) != ps.pid and not state.startswith("Z"):
                 table[int(pid)] = (int(parent), int(pgid))
     below = {pid for pid, (_, pgid) in table.items() if group and pgid == group}
-    frontier = {os.getpid()}
+    frontier = {os.getpid()} | below
     while frontier:
         frontier = {pid for pid, (parent, _) in table.items() if parent in frontier} - below
         below |= frontier
@@ -651,6 +651,8 @@ def check_codex(run, meta, checks, issues, _schema):
         elif event.get("type") in ("turn.failed", "error"):
             detail = event.get("error", event.get("message"))
             failure, completed = str(detail.get("message", detail) if isinstance(detail, dict) else detail), False
+        elif event.get("type") == "item.completed" and (event.get("item") or {}).get("type") == "error":
+            issues.append(f"Codex reported: {event['item'].get('message')}")  # such as another model serving the turn
         elif event.get("type") == "turn.completed":  # a dropped connection reports errors, then goes on
             completed = True
     if not completed:
@@ -1276,7 +1278,7 @@ def launch(args):
     limit = started + CLAUDE_BUDGET if parent["harness"] == "claude" else float("inf")
     deadline = min(time.monotonic() + args.timeout, limit)
     allowance = max(1, int(deadline - time.monotonic() + 0.5))
-    network = {"codex": getattr(args, "net", None) is not False, "agy": getattr(args, "net", False)}.get(pool, False)
+    network = {"codex": getattr(args, "net", None) is not False, "agy": bool(getattr(args, "net", None))}.get(pool, False)
     run_id = f"{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%S}-{args.lane}-{name}"
     run = state_home() / run_id
     run.mkdir(mode=0o700)
@@ -1600,6 +1602,9 @@ def stage_patch(patch, target, head):
     status = git_names(target, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=no")
     if dirty := sorted({row[3:] for row in status} & set(paths)):
         raise ValueError(f"the target has uncommitted changes to files in the patch: {', '.join(dirty)}")
+    if blocked := [path for path in paths if (target / path).is_dir() and not (target / path).is_symlink()
+                   and git_names(target, "ls-files", "--others", "-z", "--", path)]:
+        raise ValueError(f"untracked files are in the way of the patch: {', '.join(blocked)}")
     difference = git(target, "diff-tree", "-r", "-p", "--no-renames", "--binary", "--full-index", head, merged)
     git(target, "apply", "--index", "--whitespace=nowarn", "-", stdin=difference)
     return paths
@@ -1621,8 +1626,11 @@ def has_check(target, tree):
     with tempfile.TemporaryDirectory(prefix="agent-run-check-") as folder:
         folder = Path(folder).resolve()
         export_tree(target, tree, folder)
-        return subprocess.run([repo_check(), "has-check", str(folder)], cwd=folder, env=check_env(folder),
-                              stdin=subprocess.DEVNULL, capture_output=True).returncode == 0
+        code = subprocess.run([repo_check(), "has-check", str(folder)], cwd=folder, env=check_env(folder),
+                              stdin=subprocess.DEVNULL, capture_output=True).returncode
+        if code not in (0, 1):
+            raise RuntimeError("cannot tell whether HEAD had a check")
+        return code == 0
 
 
 def staged_check(args, run, target, tree):
@@ -1631,6 +1639,8 @@ def staged_check(args, run, target, tree):
     quiet = not sys.stdout.isatty()
     old = {sig: signal.signal(sig, lambda number, _: signals.append(number))
            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+
+    log.touch()
 
     def show():
         nonlocal shown
@@ -1676,15 +1686,15 @@ def collect(run, meta, *, dry=False):
         if worktree != Path(meta["worktree_root"], f"{repo.name}-{meta['run']}"):
             raise ValueError(f"{worktree} is not this run's worktree path; left alone")
         if worktree.exists():
-            if str(worktree) not in git_worktrees(repo):
-                raise ValueError(f"{worktree} is not a worktree of {repo}; left alone")
+            if (locked := git_worktrees(repo).get(str(worktree))) is not False:
+                raise ValueError(f"{worktree} is {'locked' if locked else f'not a worktree of {repo}'}; left alone")
             actions.append((f"worktree {worktree}", size_of(worktree)))
             if not dry:
                 keep_late_changes(run, meta, worktree)
                 remove_tree(worktree)
         if not dry:
             if str(worktree) in git_worktrees(repo):
-                git(repo, "worktree", "remove", "--force", "--force", worktree)
+                git(repo, "worktree", "remove", "--force", worktree)
             meta["worktree_removed"] = True
     actions += collect_scratch(run, meta, dry=dry)
     if not dry:
@@ -1694,10 +1704,14 @@ def collect(run, meta, *, dry=False):
 
 
 def git_worktrees(repo):
-    if not repo.is_dir():
-        return []
-    return [row.removeprefix("worktree ") for row in git_names(repo, "worktree", "list", "--porcelain", "-z")
-            if row.startswith("worktree ")]
+    """The repository's registered worktrees: path to whether it is locked."""
+    found, path = {}, None
+    for row in git_names(repo, "worktree", "list", "--porcelain", "-z") if repo.is_dir() else ():
+        if row.startswith("worktree "):
+            found[path := row.removeprefix("worktree ")] = False
+        elif row.split(" ")[0] == "locked":
+            found[path] = True
+    return found
 
 
 def keep_late_changes(run, meta, worktree):
@@ -1880,7 +1894,7 @@ def parse(argv):
                       "secrets become readable. --no-net cuts command networking and leaves live web search on")
     add["astra"]("--setup", metavar="COMMAND", help="director command run first in the worktree, outside the sandbox")
     for lane in ("neon", "ask"):
-        add[lane]("--net", action="store_true", help="Neon only: fleet access. Commands run outside agy's sandbox with "
+        add[lane]("--net", action="store_true", default=None, help="Neon only: fleet access. Commands run outside agy's sandbox with "
                   "your files, SSH identities and network; the repository stays read-only")
     add["ask"]("--model", required=True, choices=list(MODELS))
     add["ask"]("--schema", help="JSON Schema of the answer")

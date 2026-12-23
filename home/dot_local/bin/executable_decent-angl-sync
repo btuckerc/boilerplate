@@ -765,7 +765,8 @@ fetch_branch() {
 # result.json, beside its meta.json: an accepted Astra release PASS whose candidate is the exact outgoing
 # commit (its id binds the whole history; a tree would not). DECENT_ANGL_PUBLISH_PACKET must be its audited
 # packet, whose one `Audited-Range: BASE..COMMIT` line starts at or before the remote base, so the audit
-# covered every outgoing commit. Each file is read once.
+# covered every outgoing commit. Each file is read once. This catches a mistaken, stale or wrong-tool
+# receipt, not a forged run directory: whoever can write one can also publish without the variable.
 check_publish_receipt() {
   [[ ${DECENT_ANGL_PUBLISH_RECEIPT+x} ]] || return 0
   python3 -I -S - "$REPO_ROOT" "$1" "$2" "$DECENT_ANGL_PUBLISH_RECEIPT" "${DECENT_ANGL_PUBLISH_PACKET-}" <<'PY'
@@ -828,7 +829,7 @@ need(receipt["candidate"] == revision, f"candidate {receipt['candidate']!r} is n
 digest = hashlib.sha256(packet).hexdigest()
 need(receipt["packet_sha256"] == digest, "packet digest differs from packet_sha256")
 meta = load(os.path.join(os.path.dirname(os.path.realpath(receipt_path)), "meta.json"), "the run's meta.json")
-need(isinstance(receipt["run"], str) and [meta.get(k) for k in ("lane", "state", "run", "model", "base", "packet_sha256")]
+need(isinstance(receipt["run"], str) and re.fullmatch(r"[A-Za-z0-9_-]+", receipt["run"]) and [meta.get(k) for k in ("lane", "state", "run", "model", "base", "packet_sha256")]
      == ["audit", "ok", receipt["run"], model, revision, digest], "meta.json is not this receipt's finished audit run")
 checks = meta.get("verification")
 need(meta.get("exit_code") == 0 and isinstance(checks, dict) and checks.get("issues") == []
@@ -836,9 +837,13 @@ need(meta.get("exit_code") == 0 and isinstance(checks, dict) and checks.get("iss
      and checks.get("spawned_subagents") == 0 and checks.get("mcp_calls") == 0,
      "meta.json records a failed or unverified audit run")
 try:
-    ranges = [line for line in packet.decode().splitlines() if line.startswith("Audited-Range: ")]
+    lines = packet.decode().splitlines()
 except UnicodeDecodeError:
     need(False, "packet is not valid UTF-8")
+threats = [line[13:].strip() for line in lines if line.startswith("Threat-Model:")]
+need(len(threats) == 1 and threats[0] and sum(line.startswith("Prior-Audit:") for line in lines) < 2,
+     "packet needs one Threat-Model line and at most one Prior-Audit line")
+ranges = [line for line in lines if line.startswith("Audited-Range: ")]
 match = len(ranges) == 1 and re.fullmatch(r"Audited-Range: ([0-9a-f]{40})\.\.([0-9a-f]{40})", ranges[0])
 need(match, "packet needs exactly one 'Audited-Range: BASE..COMMIT' line of full ids")
 first, last = match.groups()

@@ -419,7 +419,7 @@ exec "{real_git}" "$@"
         import hashlib
         import json
         packet = self.root / "packet.md"
-        packet.write_text(f"# packet\nAudited-Range: {start or self.initial}..{end or candidate}\n{extra}")
+        packet.write_text(f"# packet\nThreat-Model: test\nAudited-Range: {start or self.initial}..{end or candidate}\n{extra}")
         data = {"accepted": True, "verdict": "PASS", "release": True, "candidate": candidate,
                 "packet_sha256": hashlib.sha256(packet.read_bytes()).hexdigest(), "model": "gpt-6.3-astra",
                 "run": "r1", "findings": [], "missing_evidence": [], "summary": "reviewed"}
@@ -435,6 +435,14 @@ exec "{real_git}" "$@"
     def duplicate(self, revision, earlier):
         result, _ = self.receipt(revision)
         result.write_text("{" + earlier + ", " + result.read_text()[1:])
+
+    def without_threat_model(self, revision):
+        import hashlib
+        result, packet = self.receipt(revision)
+        packet.write_text(packet.read_text().replace("Threat-Model: test\n", ""))
+        digest = {"packet_sha256": hashlib.sha256(packet.read_bytes()).hexdigest()}
+        for path in (result, self.root / "meta.json"):
+            path.write_text(json.dumps({**json.loads(path.read_text()), **digest}))
 
     def with_newline(self, revision, key):
         result, _ = self.receipt(revision)
@@ -584,6 +592,11 @@ exec "{real_git}" "$@"
             "cancelled audit run": lambda: self.receipt(revision, meta={"state": "cancelled"}),
             "another run's meta.json": lambda: self.receipt(revision, meta={"run": "r2"}),
             "no run ids": lambda: self.receipt(revision, run=None, meta={"run": None}),
+            "empty run ids": lambda: self.receipt(revision, run="", meta={"run": ""}),
+            "surrogate run ids": lambda: self.receipt(revision, run="\ud800", meta={"run": "\ud800"}),
+            "two threat models": lambda: self.receipt(revision, extra="Threat-Model: other\n"),
+            "two prior audits": lambda: self.receipt(revision, extra="Prior-Audit: a\nPrior-Audit: b\n"),
+            "no threat model": lambda: self.without_threat_model(revision),
             "Sol in meta.json": lambda: self.receipt(revision, meta={"model": "gpt-6.2-sol"}),
             "other commit in meta.json": lambda: self.receipt(revision, meta={"base": first}),
             "other packet in meta.json": lambda: self.receipt(revision, meta={"packet_sha256": "0" * 64}),

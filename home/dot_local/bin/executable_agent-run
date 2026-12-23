@@ -1599,15 +1599,16 @@ def stage_patch(patch, target, head):
         raise ValueError("HEAD already contains this patch; `agent-run gc` removes the worktree")
     if not set(paths) & set(git_names(target, "diff-index", "--cached", "--name-only", "-z", merged)):
         return paths  # an earlier accept staged it: only the check is left
-    status = git_names(target, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=no")
-    if dirty := sorted({row[3:] for row in status} & set(paths)):
-        raise ValueError(f"the target has uncommitted changes to files in the patch: {', '.join(dirty)}")
-    parents = {str(parent) for path in paths for parent in Path(path).parents} - {".", *paths}
-    blocked = [name for name in sorted(parents) if os.path.lexists(target / name)
-               and ((target / name).is_symlink() or not (target / name).is_dir())]
-    if blocked := blocked + [path for path in paths if (target / path).is_dir() and not (target / path).is_symlink()
-                             and git_names(target, "ls-files", "--others", "-z", "--", path)]:
-        raise ValueError(f"untracked files are in the way of the patch: {', '.join(blocked)}")
+    # Git writes file by file, so anything of the user's at, above or below a patch path must stop it beforehand.
+    wanted, above = set(paths), {str(parent) for path in paths for parent in Path(path).parents}
+    blocked = []
+    for row in git_names(target, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching"):
+        name = row[3:].rstrip("/")
+        ignored_folder = row.startswith("!!") and row.endswith("/")  # a patch may add files inside one
+        if name in wanted or name in above and not ignored_folder or not wanted.isdisjoint(map(str, Path(name).parents)):
+            blocked.append(name)
+    if blocked:
+        raise ValueError(f"the target has uncommitted or untracked files in the way of the patch: {', '.join(blocked)}")
     difference = git(target, "diff-tree", "-r", "-p", "--no-renames", "--binary", "--full-index", head, merged)
     git(target, "apply", "--index", "--whitespace=nowarn", "-", stdin=difference)
     return paths

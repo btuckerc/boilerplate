@@ -850,6 +850,10 @@ def test_accept_refuses_untracked_files_in_the_way(world):
     (world.repo / "config/local.json").write_text("mine")
     done = world.run("accept", name)
     assert done.returncode == 1 and "in the way" in done.stderr and world.status() == "?? config/"
+    git(world.repo, "add", "config")
+    done = world.run("accept", name)
+    assert done.returncode == 1 and "in the way" in done.stderr and world.status() == "A  config/local.json"
+    git(world.repo, "reset", "-q")
     (world.repo / "config/local.json").unlink()
     (world.repo / "config").rmdir()
     (world.repo / "config").write_text("mine")

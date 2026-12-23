@@ -25,8 +25,7 @@ export it, since `decent-angl-sync` reads it too and refuses a split source.
 2. Run `DECENT_ANGL_REPO_ROOT=<worktree> decent-angl-skills add DIR [UPSTREAM]`.
 3. Review the Git diff, then run
    `DECENT_ANGL_REPO_ROOT=<worktree> decent-angl-skills audit-source`.
-4. Preview with `chezmoi -S <worktree> diff`, commit, land with
-   `git merge --ff-only`, and run `decent-angl-sync reconcile`.
+4. Preview, commit, land and publish per `decent-angl-config` steps 3-6.
 
 To refresh a vendored skill, stage the reviewed replacement and run
 `DECENT_ANGL_REPO_ROOT=<worktree> decent-angl-skills update DIR UPSTREAM`, then

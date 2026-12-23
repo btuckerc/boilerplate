@@ -33,10 +33,5 @@ description: Explicit Codex baseline changes only. Config, model policy, CLI pin
 
 ## Workflow
 
-1. Run `decent-angl-sync status`, then edit `home/...` in a worktree
-   (`git -C ~/src/boilerplate worktree add ~/src/boilerplate-wt/<task>`).
-2. Preview with `chezmoi -S ~/src/boilerplate-wt/<task> diff`.
-3. Commit, land with `git merge --ff-only` in `~/src/boilerplate`, then run
-   `decent-angl-sync reconcile`: it validates the committed snapshot's OMP
-   agent policy, publishes, and applies. Verify rendered files and
-   `codex --version`.
+Change, publish and apply through `decent-angl-config`. Afterwards verify the
+rendered files and `codex --version`.

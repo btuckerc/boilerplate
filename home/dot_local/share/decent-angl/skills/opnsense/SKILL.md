@@ -66,7 +66,7 @@ Live WAN share recipe and the Steam multi-flow failure are in
 and a host mask on its queue. That does not isolate LAN IPs. Current share
 recipe is WFQ pipes at 85/21 Mbit, queue mask `dst-ip` down and `src-ip` up,
 CoDel on the queues. Two bulk WAN hosts split the pipe. They cannot each
-get 85 Mbit on this circuit. Since 2026-11-11 a per-host Interactive queue
+get 85 Mbit on this circuit. A per-host Interactive queue
 on each pipe takes ICMP and non-443 UDP ahead of the catch-all rules, so a
 host's games and DNS do not queue behind its own downloads.
 
@@ -147,8 +147,5 @@ Do not dump destination lists or DNS queries into chat.
 Interface RRD is still LAN/WAN totals. Packet capture is on-demand at
 `diagnostics/packet_capture`. Do not leave a capture running.
 
-Do not install ntopng, Zenarmor, or Sensei. Do not add a remote Netflow
-collector. Do not listen for Netflow on WAN.
-
-
-
+Local Netflow covers this, so do not install ntopng, Zenarmor or Sensei, or
+add a remote collector or WAN listener.

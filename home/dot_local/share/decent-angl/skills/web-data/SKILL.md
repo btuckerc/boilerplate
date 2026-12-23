@@ -40,7 +40,7 @@ Read the subcommand's `--help` first; flags change between releases.
 
 ## Spending
 
-- Firecrawl is on the free plan: 1,000 credits a month. Search costs 2 per 10
+- Firecrawl is on the free plan (2026-10-29): 1,000 credits a month. Search costs 2 per 10
   results, scrape 1 per page (+4 for JSON; PDFs 1 per parsed page), crawl 1
   per page. Always pass `crawl --limit` (the API default is 10,000 pages) and
   `--max-pages` for PDFs; check `firecrawl credits` before bulk work.

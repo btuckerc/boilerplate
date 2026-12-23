@@ -42,10 +42,8 @@
 - Repo root: `{{ .decentangl.defaults.repo_root }}`
 {{- else if eq .chezmoi.os "linux" }}
 - Platform: `linux`
-- OS packages: `native package manager`
 - Repo root: `{{ .decentangl.defaults.repo_root }}`
 {{- else }}
 - Platform: `{{ .chezmoi.os }}`
-- OS packages: `native package manager`
 - Repo root: `{{ .decentangl.defaults.repo_root }}`
 {{- end }}

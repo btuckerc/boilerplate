@@ -16,8 +16,9 @@ Tucker's starting point on nous for ideas, new projects and stack questions.
   `src/boilerplate` itself.
 - `sudo -n` works for anything on nous (passwordless); don't hand root steps to
   Tucker.
-- Zero-cloud work starts in `omp-local`. Mac GUI work from nous: the `mac`
-  MCP (Peekaboo). New models: invoke the `model-eval` skill.
+- Tucker starts zero-cloud sessions with `omp-local`. Mac GUI work from nous:
+  the `mac` MCP (Peekaboo). New models: ask Tucker to run `model-eval`, which
+  agents cannot invoke.
 - For Raspberry Pi projects, leave onboard power, activity and Ethernet LEDs
   off after setup by default. Verify the model's settings and persistence
   across a restart. Keep any dedicated setup indicator on only during setup.

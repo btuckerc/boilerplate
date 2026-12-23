@@ -769,7 +769,8 @@ def start_claude(run, meta, job):
     command = [str(claude), "-p", "--safe-mode", "--model", meta["model"], "--effort", meta["effort"],
                "--tools", ",".join(CLAUDE_TOOLS), "--allowedTools", ",".join(CLAUDE_TOOLS),
                "--disallowedTools", ",".join(denied), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-               "--permission-mode", "dontAsk", "--output-format", "stream-json", "--verbose", "--json-schema", json.dumps(job.schema)]
+               "--permission-mode", "dontAsk", "--output-format", "stream-json", "--verbose",
+               "--json-schema", json.dumps(job.schema)]
     folders = [path if path.is_dir() else path.parent for path in job.readable]
     for folder in dict.fromkeys([*folders, job.brief.parent]):
         command += ["--add-dir", str(folder)]

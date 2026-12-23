@@ -1602,7 +1602,7 @@ def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment,
     assert "no shell or process execution" not in prompts[0]
 
 
-def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
+def test_audit_receipt_passes_the_publish_gate(repo, environment):
     env, _ = environment
     candidate = git(repo, "rev-parse", "HEAD").decode().strip()
     packet = repo.parent / "packet.md"
@@ -1611,9 +1611,11 @@ def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
     source = (BIN / "executable_decent-angl-sync").read_text()
-    predicate = re.search(r"jq -e '(type == \"object\" and \.accepted.*?packet_sha256.*?)'", source, re.S).group(1)
-    checked = subprocess.run(["jq", "-e", predicate, str(run / "result.json")], capture_output=True, text=True)
-    assert checked.returncode == 0, checked.stderr
+    gate = re.search(r"^check_publish_receipt\(\) \{.*?^PY\n\}\n", source, re.S | re.M).group(0)
+    checked = subprocess.run(["bash", "-c", f'{gate}check_publish_receipt "$1" "$1"', "gate", candidate],
+                             env={**os.environ, "REPO_ROOT": str(repo), "DECENT_ANGL_PUBLISH_PACKET": str(packet),
+                                  "DECENT_ANGL_PUBLISH_RECEIPT": str(run / "result.json")}, capture_output=True, text=True)
+    assert checked.returncode == 0 and "RECEIPT PASS" in checked.stdout, checked.stderr
     result = json.loads((run / "result.json").read_text())
     assert result["packet_sha256"] == runner.hashlib.sha256(packet.read_bytes()).hexdigest()
     assert result["candidate"] == candidate and result["release"] is True

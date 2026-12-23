@@ -13,7 +13,7 @@ rewriting the drafting workflow. User choices override these defaults.
 | Luna | OMP `task` agent; bounded read-only extraction | medium for `task`, low for extraction |
 
 A missing tool, stale evidence, or bad task contract needs that problem fixed
-rather than more reasoning.
+rather than more reasoning. Suggest Ultra only when the user asks for it.
 
 ## Resolve capabilities, then map the role
 

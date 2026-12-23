@@ -436,6 +436,14 @@ exec "{real_git}" "$@"
                 self.assertIn(f"audit {action}\n", result.stdout)
                 self.assertEqual(self.remote_head(), revision)
 
+    def test_audit_flag_refuses_when_nothing_is_outgoing(self):
+        for action in ("publish", "reconcile"):
+            with self.subTest(action):
+                result = self.publish("--with-scripts", "--audit", "unknown", action=action)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("no outgoing commits", result.stderr)
+        self.assertFalse((self.user / "apply.log").exists())
+
     def test_audit_gate_refuses_and_publishes_nothing(self):
         # Same final tree, but its history restores an unaudited commit's change.
         self.write("home/example", "unaudited\n")
@@ -469,7 +477,7 @@ exec "{real_git}" "$@"
                 self.assertIn(message, result.stderr)
                 self.assertEqual(self.remote_head(), self.initial)
         self.env["DECENT_ANGL_PUBLISH_RECEIPT"] = "result.json"
-        self.assertIn("is retired, use --audit RUN", self.publish().stderr)
+        self.assertIn("is retired; use --audit RUN", self.publish().stderr)
         self.assertEqual(self.remote_head(), self.initial)
         self.assertEqual(self.check_source_runs(), [])
 

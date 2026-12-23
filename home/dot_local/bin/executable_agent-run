@@ -6100,6 +6100,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     result = {"verdict": "UNVERIFIED", "release": True, "candidate": args.candidate,
                               "packet_sha256": meta.get("packet_sha256"), "run": run_id, "findings": [],
                               "missing_evidence": ["no audit result"], "summary": "Audit failed"}
+                result["model"] = meta["model"]
                 if meta["state"] not in {"ok", "blockers"}:
                     result.update(accepted=False, verdict="UNVERIFIED")
                 atomic_json(run / "result.json", result)

@@ -1618,6 +1618,7 @@ def test_audit_pass_records_what_the_publish_gate_reads(repo, environment):
     result = json.loads((run / "result.json").read_text())
     assert result["packet_sha256"] == runner.hashlib.sha256(packet.read_bytes()).hexdigest()
     assert result["candidate"] == candidate and result["release"] is True
+    assert result["model"] == meta["model"] == "gpt-6.3-astra"
     assert meta["verification"]["sandbox_ok"] is True
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
     assert not called["keep_mode"] & 0o222
@@ -2064,7 +2065,7 @@ def test_audit_astra_model_and_help(repo, environment):
     assert meta["verification"]["model_ok"] is True
     assert meta["verification"]["effort_ok"] is True
     assert meta["verification"]["sandbox_ok"] is True
-    assert result["accepted"] is True and result["verdict"] == "PASS"
+    assert result["model"] == "gpt-6.3-astra" and result["accepted"] is True and result["verdict"] == "PASS"
     args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
     assert args[args.index("-m") + 1] == "gpt-6.3-astra"
     assert 'model_reasoning_effort="high"' in args

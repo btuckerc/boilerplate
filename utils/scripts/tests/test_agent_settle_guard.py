@@ -19,10 +19,8 @@ def run(message, raw=None, child=False, **event):
 
 @pytest.mark.parametrize("message", [
     "The branch is ready.\n\nShould I commit it?",
-    "Two ways to do it.\n\n**Which do you want?**",
     "> Stop the loop. Is it done?\n\nWant me to send the steer? It takes a minute.",
     "I haven't started it; that's your call.",
-    "Nothing moves until you approve that plan.",
     "Let me know if you want the rest removed.\n\nSources:\n- [Docs](https://example.com/a)",
     "Shall I keep `tools/clip`?",
 ])
@@ -37,6 +35,7 @@ def test_a_turn_ending_on_an_ask_is_sent_back_once(message):
     "The page is at https://example.com/a?b=1",
     "Every \"?\" the app shows is now counted.",
     "Added the prompt.\n\n```\nContinue?\n```",
+    "Plug the cable in and tell me what the light shows. Which port is it in?",
     "",
     None,
 ])

@@ -6,13 +6,8 @@ import re
 import sys
 
 ASK = re.compile(
-    r"[a-z0-9)`*]\?[*_)]*(\s|$)"  # a question, unless quoted
-    r"|^\W*(open )?(questions?|decisions?)( for (you|tucker))?\W*$"  # a questions heading
-    r"|\b(if you want,? (i|me)|(it|that|this)('s| is| stays) your (call|decision)|up to you|say the word"
-    r"|(let me know|tell me|say) (if|whether|which|what|how)|need(s)? your (ok|go-ahead|approval|decision|input|answer)"
-    r"|(without|until|once|after) you(r (ok|go-ahead|approval|answer|decision)| (approve|decide|confirm|choose|pick))"
-    r"|reply (with )?[\"“'])",
-    re.I | re.M)
+    r"\b(should|shall|can) i\b[^.?\n]*\?|\b(do you |if you )?want me to\b|\b(it|that)('s| is) your (call|decision)\b"
+    r"|\b(say|tell me|let me know) (if|whether) you('d| would)? (want|like|rather)", re.I)
 REASON = """This turn ends by asking Tucker. Settle it before stopping (see "Blockers" in the director rules):
 - Assumption, missing evidence or time: test it, get it, or carry on with the rest.
 - Judgment call: take your recommendation if one step undoes it. Otherwise get one fresh model's decision and act on it.

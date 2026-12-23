@@ -46,6 +46,8 @@ seen = subprocess.run(plan["sh"], shell=True, capture_output=True, text=True, st
 if "daemon" in plan:  # leaves its session and its parent, and ignores SIGTERM
     code = "import os,signal,sys,time\nos.setsid()\nif os.fork(): os._exit(0)\nsignal.signal(15,signal.SIG_IGN)\ntime.sleep(300)"
     subprocess.Popen([sys.executable, "-c", code, plan["daemon"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait()
+for step in plan.get("steps", []):
+    print(json.dumps(step), flush=True)
 if "started" in plan:
     Path(plan["started"]).write_text("")
 time.sleep(plan.get("sleep", 0))
@@ -97,14 +99,16 @@ elif name == "claude":
          {"type": "assistant", "message": {"model": "<synthetic>", "content": []}},
          {"type": "assistant", "message": {"model": plan.get("model", model),
                                            "content": [{"type": "tool_use", "name": tool or "Read"}]}})
-    emit({"type": "result", "is_error": "fails" in plan, "result": plan.get("fails"), "session_id": session,
+    emit({"type": "system", "subtype": "init"}, {"type": "result", "is_error": "fails" in plan, "result": plan.get("fails"), "session_id": session,
           "structured_output": answer, "usage": {"input_tokens": 1}, "total_cost_usd": 0.5})
 elif name == "agy":
     save(Path(os.environ["AGENT_RUN_AGY_HOME"], f"brain/{session}/.system_generated/logs/transcript.jsonl"),
          {"type": "PLANNER_RESPONSE", "model": plan.get("model", option("--model")),
           "tool_calls": [{"name": tool or "run_command", "args": {"BypassSandbox": plan.get("bypass", "false")}}]})
-    emit({"status": "ERROR" if "fails" in plan else "SUCCESS", "error": plan.get("fails"), "conversation_id": session,
-          "usage": {"total_tokens": 9}, **({} if answer is None else {"structured_output": answer})})
+    emit({"event": "init", "conversation_id": session},
+         {"event": "result", "result": {
+             "status": "ERROR" if "fails" in plan else "SUCCESS", "error": plan.get("fails"), "conversation_id": session,
+             "usage": {"total_tokens": 9}, **({} if answer is None else {"structured_output": answer})}})
 elif name == "omp":
     models = re.search(r"baseUrl: (\S+)", Path.home().joinpath(".omp/profiles/local/agent/models.yml").read_text())[1]
     served = json.load(urllib.request.urlopen(models + "/models", timeout=5))["data"][0]["id"]
@@ -116,6 +120,8 @@ elif name == "omp":
          {"type": "thinking_level_change", "thinkingLevel": plan.get("effort", option("--thinking"))},
          {"type": "message", "message": message})
     emit({"type": "session", "id": session}, {"type": "message_end", "message": message})
+if "after" in plan:
+    print(plan["after"])
 if "stderr" in plan:
     print(plan["stderr"], file=sys.stderr)
 sys.exit(plan.get("exit", 0))
@@ -323,6 +329,52 @@ def test_blockers_are_reported_and_are_not_success(world):
     done = world.launch("ask luna", {"answer": {"blockers": ["no \x1b[2Jaccess"]}})
     assert done.returncode == 1 and done.meta["state"] == "blockers"
     assert "blocker: no  [2Jaccess" in done.stdout
+
+
+STARTS = {"ask astra": lambda name: {"type": "item.started", "item": {"type": name, "command": "SECRET"}},
+          "ask neon": lambda name: {"event": "step_update", "step_update": {
+              "step_type": "tool", "state": "ACTIVE", "tool_name": name, "tool_info": {"parameters": {"q": "SECRET"}}}},
+          "ask opus": lambda name: {"type": "assistant", "message": {"content": [
+              {"type": "tool_use", "name": name, "input": {"q": "SECRET"}}]}}}
+
+
+@pytest.fixture
+def fast(monkeypatch, tmp_path):
+    """agent-run with a line every half second instead of every minute."""
+    path = tmp_path / "agent-run"
+    path.write_text(PROGRAM.read_text().replace("PROGRESS_EVERY = 60 ", "PROGRESS_EVERY = 0.5 "))
+    monkeypatch.setitem(globals(), "PROGRAM", path)
+
+
+@pytest.mark.parametrize("lane, search", [("ask astra", "web_search"), ("ask neon", "search_web"),
+                                          pytest.param("ask opus", "WebSearch", marks=needs_bwrap)])
+def test_progress_counts_steps_on_stderr_without_worker_text(world, fast, lane, search):
+    events = [STARTS[lane](search), STARTS[lane]("evil\x1b[2J\nforged"), {"type": "item.started"}]
+    done = world.run("--json", *world.arguments(lane, {"steps": events, "sleep": 1.4}))
+    assert done.returncode == 0 and json.loads(done.stdout)["meta"]["state"] == "ok"
+    assert "1 searches, 1 other steps\n" in done.stderr and "no new step for" in done.stderr
+    assert not re.search("SECRET|evil|forged|\x1b", done.stderr)
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_an_unread_stderr_cannot_hold_up_or_fail_a_run(world, fast, closed):
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    with contextlib.suppress(BlockingIOError):
+        while True:
+            os.write(writer, b"x" * 4096)
+    os.set_blocking(writer, True)
+    if closed:
+        os.close(reader)
+    done = subprocess.run([sys.executable, str(PROGRAM), *map(str, world.arguments("ask astra", {"sleep": 1.2}))],
+                          env=world.env, cwd=world.repo, stdout=subprocess.PIPE, stderr=writer, timeout=30)
+    assert done.returncode == 0 and world.last()[1]["state"] == "ok"
+
+
+@pytest.mark.parametrize("lane", [pytest.param("ask opus", marks=needs_bwrap), "ask neon"])
+def test_a_torn_event_after_success_is_not_verified(world, lane):
+    done = world.launch(lane, {"after": '{"type": "result", "is_err'})
+    assert done.returncode == 1 and done.meta["state"] == "unverified" and "unreadable" in done.stdout
 
 
 def test_custom_schema_is_sent_and_enforced(world):

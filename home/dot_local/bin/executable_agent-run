@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -421,7 +422,8 @@ def guard(alive, command, relay_to, **options):
     return 1 if code is None else 128 - code if code < 0 else code
 
 
-def supervise(command, *, cwd, env, stdout, stop, stderr=None, stdin=os.devnull, locks=(), relay_to=None):
+def supervise(command, *, cwd, env, stdout, stop, stderr=None, stdin=os.devnull, locks=(), relay_to=None,
+              tick=lambda: None):
     """Run command under a guard and return (exit code, stop reason). stop() is polled for a reason to stop.
 
     Nothing the command started survives: the guard adopts and stops its descendants, and does so on its own when
@@ -455,11 +457,76 @@ def supervise(command, *, cwd, env, stdout, stop, stderr=None, stdin=os.devnull,
             if done:
                 status = os.waitstatus_to_exitcode(value)
             else:
+                tick()
                 time.sleep(0.05)
         if reason is None:
             os.close(runner)
     stop_descendants()  # only finds something when the guard itself was killed
     return 128 - status if status < 0 else status, reason
+
+
+PROGRESS_EVERY = 60  # seconds
+STEPS = {"web_search": "searches", "search_web": "searches", "WebSearch": "searches", "WebFetch": "reads", "Read": "reads",
+         "Grep": "reads", "Glob": "reads", "read_file": "reads", "read": "reads", "grep": "reads", "glob": "reads",
+         "command_execution": "commands", "run_command": "commands", "bash": "commands", "file_change": "edits",
+         "edit": "edits", "write": "edits", "edit_file": "edits", "write_file": "edits"}
+
+
+def steps(event):
+    """The names of the tool calls that one harness event starts."""
+    update = event.get("step_update") or {}
+    if event.get("type") == "item.started":  # codex
+        return [event["item"]["type"]]
+    if event.get("type") == "tool_execution_start":  # omp
+        return [event.get("toolName")]
+    if event.get("type") == "assistant":  # claude
+        return [part.get("name") for part in event["message"]["content"] if part.get("type") == "tool_use"]
+    return [update.get("tool_name")] if (update.get("step_type"), update.get("state")) == ("tool", "ACTIVE") else []  # agy
+
+
+def say(line):
+    """A line on stderr, dropped when nobody reads it: a full or closed pipe must not hold up or fail a run."""
+    with contextlib.suppress(OSError, ValueError):
+        if select.select([], [2], [], 0)[1]:
+            os.write(2, f"{line}\n".encode(errors="replace"))
+
+
+class Progress:
+    """A line a minute with the harness's step counts. It shows no worker text, which is neither trusted nor checked yet."""
+
+    def __init__(self, run):
+        self.log, self.offset, self.counts = run / "events.jsonl", 0, dict.fromkeys([*STEPS.values(), "other steps"], 0)
+        self.began = self.moved = time.monotonic()
+        self.due = self.began + PROGRESS_EVERY
+        say(f"agent-run: {run.name} started; events: {self.log}")
+
+    def __call__(self):
+        if (at := time.monotonic()) < self.due:
+            return
+        self.due, before = at + PROGRESS_EVERY, sum(self.counts.values())
+        with contextlib.suppress(OSError):
+            self.read()
+        if sum(self.counts.values()) != before:
+            self.moved = at
+        done = ", ".join(f"{count} {name}" for name, count in self.counts.items() if count) or "no steps yet"
+        idle = f"; no new step for {minutes(at - self.moved)}" if self.moved != at else ""
+        say(f"[{minutes(at - self.began)}] {done}{idle}")
+
+    def read(self, limit=16 << 20):
+        with open(self.log, "rb") as file:
+            file.seek(self.offset)
+            data = file.read(limit)
+        end = data.rfind(b"\n") + 1
+        self.offset += end or (len(data) if len(data) == limit else 0)
+        for line in data[:end].splitlines():
+            if len(line) < 1 << 20:  # an event that starts a step is short
+                with contextlib.suppress(ValueError, LookupError, AttributeError, TypeError):
+                    for name in steps(json.loads(line)):
+                        self.counts[STEPS.get(name, "other steps")] += 1
+
+
+def minutes(seconds):
+    return f"{round(seconds / 60, 1):g}m"
 
 
 def serve_relay(server, connect):
@@ -697,7 +764,7 @@ def start_claude(run, meta, job):
     command = [str(claude), "-p", "--safe-mode", "--model", meta["model"], "--effort", meta["effort"],
                "--tools", ",".join(CLAUDE_TOOLS), "--allowedTools", ",".join(CLAUDE_TOOLS),
                "--disallowedTools", ",".join(denied), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-               "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", json.dumps(job.schema)]
+               "--permission-mode", "dontAsk", "--output-format", "stream-json", "--verbose", "--json-schema", json.dumps(job.schema)]
     folders = [path if path.is_dir() else path.parent for path in job.readable]
     for folder in dict.fromkeys([*folders, job.brief.parent]):
         command += ["--add-dir", str(folder)]
@@ -742,11 +809,17 @@ def claude_sandbox(run, job, program):
             "--chdir", str(job.cwd), "--"]
 
 
+def whole_log(run):
+    """Every event of a finished harness. A torn or foreign line raises, since it could hide a later failure."""
+    events = [json.loads(line) for line in (run / "events.jsonl").read_bytes().splitlines() if line.strip()]
+    if not all(isinstance(event, dict) for event in events):
+        raise ValueError("an event is not a JSON object")
+    return events
+
+
 def check_claude(run, meta, checks, issues, _schema):
-    output = json.loads((run / "events.jsonl").read_bytes() or b"null")
-    if isinstance(output, list):  # a verbose setting prints every event
-        output = next((event for event in reversed(output) if event.get("type") == "result"), None)
-    if not isinstance(output, dict):
+    output = next((event for event in reversed(whole_log(run)) if event.get("type") == "result"), None)
+    if output is None:
         issues.append("Claude printed no result")
         return None
     if output.get("is_error") is not False:
@@ -823,7 +896,7 @@ def start_agy(run, meta, job):
                 "agentMode": "", "toolPermission": "request-review" if network else "proceed-in-sandbox",
                 "allowNonWorkspaceAccess": False}
     command = ["agy", "--agent", "agent-run-worker" if job.worktree else "agent-run-consult", "--model", meta["model"],
-               *([] if network else ["--sandbox"]), "--settings", json.dumps(settings), "--output-format", "json",
+               *([] if network else ["--sandbox"]), "--settings", json.dumps(settings), "--output-format", "stream-json",
                "--json-schema", json.dumps(job.schema), "-p", prompt]
     env = child_env(scratch)
     if network:
@@ -852,7 +925,8 @@ def protect_checkout(run, job):
 
 
 def check_agy(run, meta, checks, issues, _schema):
-    output = json.loads((run / "events.jsonl").read_bytes() or b"null")
+    log = whole_log(run)
+    output = log[-1].get("result") if log and [event.get("event") for event in log].count("result") == 1 else None
     if not isinstance(output, dict):
         issues.append("agy printed no result")
         return None
@@ -1108,7 +1182,8 @@ def take_slot(pool, wait):
     """A held slot lock, or None. Codex keeps its first lock name."""
     folder = state_home() / ".slots"
     folder.mkdir(parents=True, exist_ok=True)
-    end, queued = time.monotonic() + wait, False
+    began = time.monotonic()
+    end, queued, due = began + wait, False, began + PROGRESS_EVERY
     while True:
         for index in range(SLOTS[pool]):
             if slot := lock(folder / f"{'cloud' if pool == 'codex' else pool}-{index}.lock"):
@@ -1119,6 +1194,9 @@ def take_slot(pool, wait):
             print(f"agent-run: queued for a {pool} slot ({SLOTS[pool]} in use), up to {wait:g}s", file=sys.stderr,
                   flush=True)
             queued = True
+        if time.monotonic() >= due:
+            due += PROGRESS_EVERY
+            say(f"[{minutes(time.monotonic() - began)}] still queued for a {pool} slot")
         time.sleep(min(1, left))
 
 
@@ -1337,7 +1415,7 @@ def execute(run, meta, job, pool, allowance, stop, locks):
     command, cwd, env, options = start(run, meta, job)
     write_json(run / "meta.json", meta)
     code, reason = supervise(command, cwd=cwd, env=env, stdin=run / "prompt.md", stdout=run / "events.jsonl",
-                             stderr=run / "stderr.log", stop=stop, locks=locks, **options)
+                             stderr=run / "stderr.log", stop=stop, locks=locks, tick=Progress(run), **options)
     meta["exit_code"] = code
     if job.worktree:
         capture_worker(run, meta)

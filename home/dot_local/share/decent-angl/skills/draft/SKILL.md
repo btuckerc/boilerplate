@@ -61,6 +61,8 @@ instruction and explicit worker model and effort inside the copyable prompt.
   high stakes or a failed Neon check. The lane fixes the effort. Default OMP uses
   its `task` agent (Luna medium). An explicit user model or effort request goes
   into the handoff verbatim and overrides these defaults.
+- Low effort is for read-only exploration. Reassign that worker at medium or
+  higher before it edits or makes substantive design decisions.
 - Give workers complete outcomes with owned files/resources or read-only scope,
   relevant raw evidence, acceptance checks, and an integration owner. Scale
   concurrency to independent work and available resources.

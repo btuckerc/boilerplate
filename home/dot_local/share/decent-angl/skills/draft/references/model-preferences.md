@@ -39,7 +39,9 @@ Use this compact contract when workers are appropriate:
 > relevant evidence and acceptance checks. Return a compact recommendation with
 > artifacts, decisive evidence and remaining gaps. The lead owns integration and
 > targeted acceptance review, and can revise the division of work or work
-> directly where useful. If the route or effort is unavailable, report it; do not
+> directly where useful. Use low effort only for read-only exploration, and
+> reassign that worker at medium or higher before it edits or makes substantive
+> design decisions. If the route or effort is unavailable, report it; do not
 > silently lower it.
 
 Adapt to the actual receiving tool schema:

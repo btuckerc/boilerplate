@@ -84,7 +84,7 @@ item is evidenced. BLOCK when you can state a blocker or major counterexample at
 file:line. UNVERIFIED when mandatory evidence is absent from both the packet and
 read-only inspection; name it in missing_evidence (raw test output already
 recorded in the packet satisfies fixture-dependent checks that cannot run in a
-read-only sandbox). Severity matches agent-discover's impact scale: blocker =
+read-only sandbox). Severity: blocker =
 breaks the contract in normal use, or puts security, data, money or live output
 at risk (in normal use, or from an untrusted party: one the packet's
 Threat-Model line names, or one you show controls an input it omits); major = plausible in normal use

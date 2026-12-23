@@ -1602,22 +1602,22 @@ def test_non_claude_prompts_keep_expected_acceptance_contract(repo, environment,
     assert "no shell or process execution" not in prompts[0]
 
 
-def test_audit_receipt_matches_publish_jq_predicate(repo, environment):
-    env, _ = environment
+def test_audit_pass_records_what_the_publish_gate_reads(repo, environment):
+    env, packet = environment
+    base = git(repo, "rev-parse", "HEAD").decode().strip()
+    git(repo, "commit", "--allow-empty", "-qm", "candidate")
     candidate = git(repo, "rev-parse", "HEAD").decode().strip()
-    packet = repo.parent / "packet.md"
-    packet.write_text(f"Audited-Range: {candidate}..{candidate}\nThreat-Model: the served model is untrusted\nContract and synthetic evidence\n")
-    p = invoke(environment, "audit", "--model", "astra", "--packet", packet, "--candidate", candidate, "--repo", repo)
+    packet.write_text(f"Audited-Range: {base}..{candidate}\nThreat-Model: synthetic audit\n")
+    p = invoke(environment, "audit", "--packet", packet, "--candidate", candidate, "--repo", repo)
     assert p.returncode == 0, p.stdout + p.stderr
     run, meta = last_run(environment)
-    source = (BIN / "executable_decent-angl-sync").read_text()
-    predicate = re.search(r"jq -e '(type == \"object\" and \.accepted.*?packet_sha256.*?)'", source, re.S).group(1)
-    checked = subprocess.run(["jq", "-e", predicate, str(run / "result.json")], capture_output=True, text=True)
-    assert checked.returncode == 0, checked.stderr
+    gate = re.search(r"jq -r '(\.meta .*?)'", (BIN / "executable_decent-angl-sync").read_text()).group(1)
+    shown = invoke(environment, "show", "--json", run.name)
+    record = subprocess.run(["jq", "-r", gate], input=shown.stdout, capture_output=True, text=True, check=True).stdout
+    assert record.split() == ["audit", "ok", "gpt-6.3-astra", candidate, base]
     result = json.loads((run / "result.json").read_text())
     assert result["packet_sha256"] == runner.hashlib.sha256(packet.read_bytes()).hexdigest()
     assert result["candidate"] == candidate and result["release"] is True
-    assert result["model"] == meta["model"] == "gpt-6.3-astra"
     assert meta["verification"]["sandbox_ok"] is True
     called = json.loads(Path(env["FAKE_CALLED"]).read_text())
     assert not called["keep_mode"] & 0o222
@@ -2064,7 +2064,7 @@ def test_audit_astra_model_and_help(repo, environment):
     assert meta["verification"]["model_ok"] is True
     assert meta["verification"]["effort_ok"] is True
     assert meta["verification"]["sandbox_ok"] is True
-    assert result["model"] == "gpt-6.3-astra" and result["accepted"] is True and result["verdict"] == "PASS"
+    assert result["accepted"] is True and result["verdict"] == "PASS"
     args = json.loads(Path(env["FAKE_CALLED"]).read_text())["args"]
     assert args[args.index("-m") + 1] == "gpt-6.3-astra"
     assert 'model_reasoning_effort="high"' in args

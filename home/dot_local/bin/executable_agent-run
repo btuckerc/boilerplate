@@ -5592,6 +5592,7 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
     become_subreaper()
     if lane == "audit":
         meta["repo_identity"] = args.repo_identity
+        meta["audit_base"] = args.audit_base
         if args.prior_audit is not None:
             meta["prior_audit"] = args.prior_audit
             meta["prior_candidate"] = args.prior_candidate
@@ -6099,7 +6100,6 @@ def launch_locked(args, root, slot, runs, *, repo, pool, queued_seconds):
                     result = {"verdict": "UNVERIFIED", "release": True, "candidate": args.candidate,
                               "packet_sha256": meta.get("packet_sha256"), "run": run_id, "findings": [],
                               "missing_evidence": ["no audit result"], "summary": "Audit failed"}
-                result["model"] = meta["model"]
                 if meta["state"] not in {"ok", "blockers"}:
                     result.update(accepted=False, verdict="UNVERIFIED")
                 atomic_json(run / "result.json", result)
@@ -7749,7 +7749,8 @@ LANE_HELP = {
            "/tmp or /run; may run commands in its sandbox: no network but the model, cleared environment (small "
            "allowlist), Linux systemd scope of 8 GiB/no swap/512 tasks, 128 MiB output; its receipt evidence is "
            "command-writable, not independent attestation)",
-    "audit": "release audit of one exact commit (strict PASS/BLOCK/UNVERIFIED); result.json is the publish receipt",
+    "audit": "release audit of one exact commit (strict PASS/BLOCK/UNVERIFIED); "
+             "`decent-angl-sync publish --audit RUN` requires its PASS",
     "list": "recent runs and their states", "show": "one run's receipt and result path",
     "cancel": "stop a run",
     "gc": "remove a finished run's worktree and temporary files (receipts stay); "

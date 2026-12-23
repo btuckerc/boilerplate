@@ -100,8 +100,7 @@ the final reply.
 
 Report product readiness and release status separately. Council is advisory.
 Only an accepted Astra 6.3 `agent-run audit` PASS on the exact candidate can
-clear the release gate. Council supplies no `DECENT_ANGL_PUBLISH_RECEIPT`
-and never overrides BLOCK or UNVERIFIED.
+clear the release gate. Council never overrides BLOCK or UNVERIFIED.
 
 Take proposed roster, model and effort changes through `model-eval` for
 Tucker to decide.

@@ -31,6 +31,7 @@ LIVE_APPLIED="$STATE_DIR/config-live-applied-commit"
 VALIDATION_ROOT="${DECENT_ANGL_VALIDATION_ROOT:-$HOME/src/boilerplate-work}"
 GUARD_MODE=false
 WITH_SCRIPTS=false
+AUDIT_RUN=""
 # Explicit chezmoi targets for a partial apply; empty means every target.
 APPLY_TARGETS=()
 DEFER_REASON=""
@@ -49,6 +50,8 @@ Usage: decent-angl-sync <status|validate|publish|adopt-source|reconcile|guard|ca
   capture TARGET...      Explicitly add live targets to the canonical source.
   install-guard          Install the 15-minute launchd/systemd user guard.
   --with-scripts         Allow chezmoi scripts during a manual reconcile.
+  --audit RUN            Publish or reconcile only if RUN, an accepted Astra `agent-run audit`
+                         PASS, covers every outgoing commit.
 
 Publish validates an exported commit snapshot, so unrelated edits may stay dirty.
 Guard never pushes, stashes, resets, or merges divergent history. Working edits
@@ -761,63 +764,26 @@ fetch_branch() {
   git -C "$REPO_ROOT" fetch "$REMOTE" "refs/heads/$BRANCH:$TRACKING" || return 1
 }
 
-receipt_refusal() {
-  echo "Receipt gate: $1; not publishing." >&2
-  return 1
-}
-
-# With DECENT_ANGL_PUBLISH_RECEIPT set (even empty), publication requires the
-# release audit's result.json (`agent-run audit` or `omp-audit`) to be an
-# accepted release PASS whose candidate is the exact outgoing commit (its id
-# binds the whole history; a tree would not), and
-# DECENT_ANGL_PUBLISH_PACKET to be its audited packet (packet_sha256) whose one
-# `Audited-Range: BASE..COMMIT` line starts at or before the remote base, so the
-# audit covered every outgoing commit.
-check_publish_receipt() {
-  local revision="$1" base="$2" receipt packet candidate expected digest ranges first meta
-  [[ ${DECENT_ANGL_PUBLISH_RECEIPT+x} ]] || return 0
-  receipt="$DECENT_ANGL_PUBLISH_RECEIPT"
-  packet="${DECENT_ANGL_PUBLISH_PACKET-}"
-  [[ -n "$receipt" && -f "$receipt" && -r "$receipt" ]] || receipt_refusal "receipt '$receipt' is empty or unreadable" || return 1
-  [[ -n "$packet" && -f "$packet" && -r "$packet" ]] || receipt_refusal "packet '$packet' is empty or unreadable" || return 1
-  jq -e 'type == "object" and .accepted == true and .verdict == "PASS" and .release == true
-      and (.candidate | type == "string" and test("^[0-9a-f]{40}$"))
-      and (.packet_sha256 | type == "string" and test("^[0-9a-f]{64}$"))' "$receipt" >/dev/null 2>&1 ||
-    receipt_refusal "receipt is not an accepted release PASS with candidate and packet_sha256" || return 1
-  # Only Sol or Astra audits clear the gate, and the receipt itself must say which: agent-run writes .model;
-  # omp-audit records its serving models under .identity. Older agent-run receipts name none: re-audit.
-  jq -e '([.model // empty] + (.identity.serving_models // [] | if type == "array" then . else [0] end)) as $models
-      | ($models | length) > 0
-      and all($models[]; type == "string"
-          and test("\\A(gpt-[0-9.]+-(sol|astra)|openai-codex/gpt-[0-9.]+-(sol|astra))\\z"))' "$receipt" >/dev/null ||
-    receipt_refusal "receipt does not name a Sol or Astra auditor (receipts from before 2026-12-01 need a fresh audit)" || return 1
-  # An agent-run receipt sits beside its run's meta.json: it must be that finished audit run, not a consult's output.
-  meta="$(dirname "$(realpath "$receipt")")/meta.json"
-  if [[ -e "$meta" ]]; then
-    jq -e --slurpfile receipt "$receipt" '.lane == "audit" and .state == "ok" and (.run | type == "string")
-        and .run == $receipt[0].run' \
-      "$meta" >/dev/null 2>&1 || receipt_refusal "$meta is not this receipt's finished audit run" || return 1
-  fi
-  candidate="$(jq -r .candidate "$receipt")" || return 1
-  expected="$(jq -r .packet_sha256 "$receipt")" || return 1
-  [[ "$candidate" == "$revision" ]] ||
-    receipt_refusal "candidate $candidate is not the outgoing commit $revision" || return 1
-  if command -v sha256sum >/dev/null; then
-    digest="$(sha256sum <"$packet")" || return 1
-  else
-    digest="$("${SHA256[@]}" <"$packet")" || return 1
-  fi
-  [[ "${digest%% *}" == "$expected" ]] || receipt_refusal "packet digest differs from packet_sha256" || return 1
-  ranges="$(grep -E '^Audited-Range: ' "$packet" | tr -d '\r' || true)"
-  [[ "$ranges" =~ ^Audited-Range:\ ([0-9a-f]{40})\.\.([0-9a-f]{40})$ ]] ||
-    receipt_refusal "packet needs exactly one 'Audited-Range: BASE..COMMIT' line of full ids" || return 1
-  first="${BASH_REMATCH[1]}"
-  [[ "${BASH_REMATCH[2]}" == "$candidate" ]] || receipt_refusal "audited range ends at ${BASH_REMATCH[2]}, not the candidate" || return 1
-  git -C "$REPO_ROOT" cat-file -e "$first^{commit}" 2>/dev/null &&
-    git -C "$REPO_ROOT" merge-base --is-ancestor "$first" "$base" &&
-    git -C "$REPO_ROOT" merge-base --is-ancestor "$first" "$revision" ||
-    receipt_refusal "audited range $first..$candidate does not cover $base..$revision" || return 1
-  printf 'RECEIPT PASS %s covers %s..%s\n' "$candidate" "$base" "$revision"
+# --audit RUN: publish only what that agent-run audit accepted. agent-run owns the verdict: an audit
+# ends in state ok only on an accepted, attested PASS, so this only matches the run to the push.
+check_audit() {
+  local revision="$1" base="$2" record lane state model candidate first
+  [[ -z "${DECENT_ANGL_PUBLISH_RECEIPT+x}${DECENT_ANGL_PUBLISH_PACKET+x}" ]] || {
+    echo "Audit gate: DECENT_ANGL_PUBLISH_* is retired, use --audit RUN; not publishing." >&2; return 1;
+  }
+  [[ -n "$AUDIT_RUN" ]] || return 0
+  record="$("$HOME/.local/bin/agent-run" show --json "$AUDIT_RUN" |
+    jq -r '.meta | "\(.lane) \(.state) \(.model) \(.base) \(.audit_base)"')" || {
+    echo "Audit gate: cannot read run $AUDIT_RUN; not publishing." >&2; return 1;
+  }
+  read -r lane state model candidate first <<<"$record"
+  [[ "$lane $state $model $candidate" == "audit ok "gpt-*-astra" $revision" ]] || {
+    echo "Audit gate: need an accepted Astra PASS (audit ok) on $revision;" \
+      "run $AUDIT_RUN is $lane $state by $model on $candidate; not publishing." >&2; return 1;
+  }
+  git -C "$REPO_ROOT" merge-base --is-ancestor "$first" "$base" 2>/dev/null || {
+    echo "Audit gate: the range of run $AUDIT_RUN starts at $first, not at or before the remote head $base; not publishing." >&2; return 1;
+  }
 }
 
 publish_fetched() {
@@ -839,13 +805,12 @@ publish_fetched() {
     echo "Refusing to publish from a shallow or grafted repository." >&2; return 1;
   }
   tree="$(git -C "$REPO_ROOT" rev-parse "$revision^{tree}")" || return 1
-  check_publish_receipt "$revision" "$base" || return 1
+  check_audit "$revision" "$base" || return 1
   validate_commit "$revision" "$base" publish || return 1
   [[ "$(git -C "$REPO_ROOT" rev-parse HEAD)" == "$revision" ]] || {
     echo "HEAD changed during validation; run publish again." >&2; return 1;
   }
-  printf 'PUBLISH revision %s tree %s range %s..%s receipt %s\n' "$revision" "$tree" "$base" "$revision" \
-    "${DECENT_ANGL_PUBLISH_RECEIPT-none}"
+  printf 'PUBLISH revision %s tree %s range %s..%s audit %s\n' "$revision" "$tree" "$base" "$revision" "${AUDIT_RUN:-none}"
   # Push the exact validated commit and nothing else: no followed tags, no submodules, and no pre-push
   # hooks (git-lfs's would upload content the scanned pointer blobs only name). A concurrent remote
   # update rejects normally.
@@ -1085,10 +1050,16 @@ main() {
   while [[ "$#" -gt 0 && "$1" == --* ]]; do
     case "$1" in
       --with-scripts) WITH_SCRIPTS=true; shift ;;
+      --audit)
+        AUDIT_RUN="${2:-}"
+        [[ -n "$AUDIT_RUN" ]] || { echo "--audit needs an agent-run audit id." >&2; return 2; }
+        shift 2 ;;
       -h|--help) usage; return ;;
       *) break ;;
     esac
   done
+  # Only capture takes operands; a mistyped --audit must not publish ungated.
+  [[ "$#" == 0 || "$command" == capture ]] || { echo "Unexpected argument: $1" >&2; return 2; }
   case "$command" in
     status) status ;;
     validate) validate ;;

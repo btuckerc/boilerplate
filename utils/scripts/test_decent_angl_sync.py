@@ -39,7 +39,9 @@ class SyncTest(unittest.TestCase):
                         DECENT_ANGL_REPO_ROOT=str(self.repo), DECENT_ANGL_SOURCE_LINK=str(self.root / "source"),
                         DECENT_ANGL_VALIDATION_ROOT=str(self.root / "validation"),
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
-        self.env.pop("DECENT_ANGL_SYNC_LOCK_HELD", None)
+        for key in ("DECENT_ANGL_SYNC_LOCK_HELD", "AGENT_RUN_CHILD", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"):
+            self.env.pop(key, None)
+        self.env["AGENT_RUN_HOME"] = str(self.root / "runs")
         self.executable(self.bin / "rg", f'#!/bin/sh\nexec "{real_rg()}" "$@"\n')
         self.command("git", "init", "--bare", "-b", "master", str(self.remote))
         self.command("git", "init", "-b", "master", str(self.repo))
@@ -89,6 +91,7 @@ case "$cmd" in
 esac
 ''')
         self.executable(self.user / ".local/bin/decent-angl-skills", "#!/bin/sh\nexit 0\n")
+        (self.user / ".local/bin/agent-run").symlink_to(SCRIPT.with_name("executable_agent-run"))
         # The deployed omp-baseline: apply installs pins and validates once per revision.
         self.executable(self.user / ".local/bin/omp-baseline", '''#!/bin/sh
 [ "$1" = apply ] && [ "$OMP_BASELINE_SOURCE_APPLIED" = 1 ] || exit 17
@@ -234,7 +237,7 @@ echo apply >>"$HOME/live-apply.log"
         self.write("home/untracked", "untracked\n")
         before = self.worktree_state()
         result = self.run_sync("publish")
-        self.assertIn("receipt none", result.stdout)
+        self.assertIn("audit none", result.stdout)
         self.assertEqual(self.remote_head(), self.git("rev-parse", "HEAD").stdout.strip())
         self.assertEqual(self.worktree_state(), before)
         runs = self.check_source_runs()
@@ -411,174 +414,62 @@ exec "{real_git}" "$@"
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.remote_head())
         self.assertEqual(len(self.check_source_runs()), 1)
 
-    def receipt(self, candidate, start=None, end=None, extra="", **fields):
-        import hashlib
-        import json
-        packet = self.root / "packet.md"
-        packet.write_text(f"# packet\nAudited-Range: {start or self.initial}..{end or candidate}\n{extra}")
-        data = {"accepted": True, "verdict": "PASS", "release": True, "candidate": candidate,
-                "packet_sha256": hashlib.sha256(packet.read_bytes()).hexdigest(), "model": "gpt-6.2-sol"}
-        data.update(fields)
-        result = self.root / "result.json"
-        result.write_text(json.dumps(data))
-        self.env.update(DECENT_ANGL_PUBLISH_RECEIPT=str(result), DECENT_ANGL_PUBLISH_PACKET=str(packet))
-        return result, packet
+    def audit_run(self, run, commit, **fields):
+        """A finished agent-run receipt, read back through the real `agent-run show`."""
+        path = self.root / "runs" / run
+        path.mkdir(parents=True)
+        (path / "meta.json").write_text(json.dumps({"run": run, "lane": "audit", "state": "ok", "model": "gpt-6.3-astra",
+                                                    "base": commit, "audit_base": self.initial, **fields}))
 
-    def test_receipt_gate_accepts_the_audited_commit(self):
-        self.write("home/example", "reviewed\n")
-        self.commit("reviewed")
-        revision = self.git("rev-parse", "HEAD").stdout.strip()
-        result, _ = self.receipt(revision)
-        self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
-        self.assertEqual(self.remote_head(), revision)
+    def publish(self, *args, action="publish"):
+        return self.command("bash", str(SCRIPT), action, *args, check=False)
 
-    def test_receipt_gate_accepts_a_sol_receipt_beside_its_run(self):
-        self.write("home/example", "reviewed\n")
-        self.commit("reviewed")
-        revision = self.git("rev-parse", "HEAD").stdout.strip()
-        (self.root / "meta.json").write_text('{"model": "gpt-6.2-sol", "state": "ok", "lane": "audit", "run": "r1"}')
-        result, _ = self.receipt(revision, model="gpt-6.2-sol", run="r1")
-        self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
-        self.assertEqual(self.remote_head(), revision)
+    def test_audit_gate_publishes_the_audited_commit(self):
+        for action in ("publish", "reconcile"):
+            with self.subTest(action):
+                self.write("home/example", action)
+                self.commit(action)
+                revision = self.git("rev-parse", "HEAD").stdout.strip()
+                self.audit_run(action, revision)
+                result = self.publish("--audit", action, action=action)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"audit {action}\n", result.stdout)
+                self.assertEqual(self.remote_head(), revision)
 
-    def test_receipt_gate_accepts_a_crlf_packet(self):
-        import hashlib
-        self.write("home/example", "reviewed\n")
-        self.commit("reviewed")
-        revision = self.git("rev-parse", "HEAD").stdout.strip()
-        result, packet = self.receipt(revision)
-        packet.write_bytes(packet.read_bytes().replace(b"\n", b"\r\n"))
-        data = json.loads(result.read_text())
-        data["packet_sha256"] = hashlib.sha256(packet.read_bytes()).hexdigest()
-        result.write_text(json.dumps(data))
-        self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
-
-    def test_receipt_gate_reads_meta_json_beside_a_symlinked_receipt_target(self):
-        self.write("home/example", "reviewed\n")
-        self.commit("reviewed")
-        revision = self.git("rev-parse", "HEAD").stdout.strip()
-        result, _ = self.receipt(revision, model=None)
-        (self.root / "meta.json").write_text('{"model": "DaisyRose-27B-Quark-MXFP4", "state": "ok", "lane": "audit"}')
-        elsewhere = self.root / "elsewhere"
-        elsewhere.mkdir()
-        (elsewhere / "result.json").symlink_to(result)
-        self.env["DECENT_ANGL_PUBLISH_RECEIPT"] = str(elsewhere / "result.json")
-        self.assertIn("Sol or Astra auditor", self.run_sync("publish", success=False).stderr)
-        self.assertEqual(self.remote_head(), self.initial)
-
-    def test_receipt_gate_accepts_an_omp_audit_receipt(self):
-        self.write("home/example", "reviewed\n")
-        self.commit("reviewed")
-        revision = self.git("rev-parse", "HEAD").stdout.strip()
-        result, _ = self.receipt(revision, model=None, identity={"serving_models": ["openai-codex/gpt-6.1-sol"]})
-        self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
-
-    def test_receipt_gate_accepts_an_astra_audit_receipt(self):
-        self.write("home/example", "reviewed\n")
-        self.commit("reviewed")
-        revision = self.git("rev-parse", "HEAD").stdout.strip()
-        result, _ = self.receipt(revision, model="gpt-6.2-astra")
-        self.assertIn(f"receipt {result}", self.run_sync("publish").stdout)
-
-    def test_receipt_gate_refuses_a_luna_audit_receipt(self):
-        self.write("home/example", "reviewed\n")
-        self.commit("reviewed")
-        revision = self.git("rev-parse", "HEAD").stdout.strip()
-        self.receipt(revision, model="gpt-6-luna")
-        self.assertIn("Sol or Astra auditor", self.run_sync("publish", success=False).stderr)
-        self.assertEqual(self.remote_head(), self.initial)
-
-    def test_receipt_gate_reads_meta_json_for_a_bare_receipt_name(self):
-        self.write("home/example", "reviewed\n")
-        self.commit("reviewed")
-        revision = self.git("rev-parse", "HEAD").stdout.strip()
-        self.receipt(revision, model=None)
-        (self.root / "meta.json").write_text('{"model": "DaisyRose-27B-Quark-MXFP4", "state": "ok", "lane": "audit"}')
-        self.env["DECENT_ANGL_PUBLISH_RECEIPT"] = "result.json"
-        result = self.command("bash", str(SCRIPT), "publish", check=False, cwd=self.root)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Sol or Astra auditor", result.stderr)
-        self.assertEqual(self.remote_head(), self.initial)
-
-    def test_receipt_gate_binds_the_outgoing_history(self):
-        # Audit B..C with final tree T, then rebuild the unpublished history as
-        # B -> U (unreviewed) -> R (restores T): same tree, different commits.
-        self.write("home/example", "reviewed\n")
-        self.commit("reviewed")
-        audited = self.git("rev-parse", "HEAD").stdout.strip()
-        tree = self.git("rev-parse", "HEAD^{tree}").stdout.strip()
-        self.git("reset", "-q", "--hard", self.initial)
-        self.write("home/example", "unreviewed hook change\n")
-        self.commit("unreviewed")
-        self.write("home/example", "reviewed\n")
-        self.commit("restore")
-        self.assertEqual(self.git("rev-parse", "HEAD^{tree}").stdout.strip(), tree)
-        for candidate, end in ((audited, audited), (tree, tree)):
-            with self.subTest(candidate=candidate):
-                self.receipt(candidate, end=end)
-                self.assertIn("is not the outgoing commit", self.run_sync("publish", success=False).stderr)
-                self.assertEqual(self.remote_head(), self.initial)
-        self.assertEqual(self.check_source_runs(), [])
-
-    def test_receipt_gate_refuses_and_publishes_nothing(self):
-        self.outgoing()
+    def test_audit_gate_refuses_and_publishes_nothing(self):
+        # Same final tree, but its history restores an unaudited commit's change.
+        self.write("home/example", "unaudited\n")
+        self.commit("first")
         first = self.git("rev-parse", "HEAD").stdout.strip()
-        self.write("home/example", "second\n")
+        self.write("home/example", "initial\n")
         self.commit("second")
         revision = self.git("rev-parse", "HEAD").stdout.strip()
-        cases = {
-            "BLOCK": lambda: self.receipt(revision, verdict="BLOCK"),
-            "UNVERIFIED": lambda: self.receipt(revision, verdict="UNVERIFIED"),
-            "not accepted": lambda: self.receipt(revision, accepted=False),
-            "string boolean": lambda: self.receipt(revision, accepted="true"),
-            "not release": lambda: self.receipt(revision, release=False),
-            "missing release": lambda: self.receipt(revision, release=None),
-            "other candidate": lambda: self.receipt(first),
-            "ref name": lambda: self.receipt("master", end=revision),
-            "range of the last phase only": lambda: self.receipt(revision, start=first),
-            "range end differs": lambda: self.receipt(revision, end=first),
-            "two ranges": lambda: self.receipt(revision, extra=f"Audited-Range: {self.initial}..{revision}\n"),
-            "local model": lambda: self.receipt(revision, model="DaisyRose-27B-Quark-MXFP4"),
-            "no model": lambda: self.receipt(revision, model=None),
-            "blank model": lambda: self.receipt(revision, model=" \t"),
-            "gpt-named local model": lambda: self.receipt(revision, model="gpt-oss-20b"),
-            "opus model": lambda: self.receipt(revision, model="claude-opus-5-5"),
-            "model plus a local serving model": lambda: self.receipt(
-                revision, identity={"serving_models": ["vllm/DaisyRose"]}),
-            "meta.json without run ids": lambda: (self.receipt(revision), (self.root / "meta.json").write_text(
-                '{"lane": "audit", "state": "ok"}')),
-            "hidden second model": lambda: self.receipt(
-                revision, model=None, identity={"serving_models": ["openai-codex/gpt-6.1-sol\n", "vllm/gpt-oss-20b"]}),
-            "model with a newline": lambda: self.receipt(revision, model="gpt-6.2-sol\nDaisyRose"),
-            "omp-audit local serving model": lambda: self.receipt(
-                revision, model=None, identity={"serving_models": ["openai-codex/gpt-6.1-sol", "vllm/DaisyRose"]}),
-            "local model in meta.json": lambda: (self.receipt(revision, model=None), (self.root / "meta.json").write_text(
-                '{"model": "DaisyRose-27B-Quark-MXFP4", "state": "ok", "lane": "audit"}')),
-            "consult output beside an ask run": lambda: (self.receipt(revision, run="r1"), (self.root / "meta.json").write_text(
-                '{"lane": "ask", "state": "ok", "run": "r1"}')),
-            "cancelled audit run": lambda: (self.receipt(revision, run="r1"), (self.root / "meta.json").write_text(
-                '{"lane": "audit", "state": "cancelled", "run": "r1"}')),
-            "another run's meta.json": lambda: (self.receipt(revision, run="r1"), (self.root / "meta.json").write_text(
-                '{"model": "gpt-6.2-sol", "state": "ok", "lane": "audit", "run": "r2"}')),
-        }
-        for name, make in cases.items():
-            with self.subTest(name):
-                make()
-                self.assertIn("Receipt gate:", self.run_sync("publish", success=False).stderr)
+        need = "Audit gate: need an accepted Astra PASS"
+        for run, commit, fields, message in (
+            ("block", revision, {"state": "blockers"}, need),
+            ("unaccepted", revision, {"state": "unverified"}, need),
+            ("cancelled", revision, {"state": "cancelled"}, need),
+            ("other-commit", first, {}, need),
+            ("same-tree", self.initial, {}, need),
+            ("other-model", revision, {"model": "gpt-6.2-sol"}, need),
+            ("ask", None, {"lane": "ask"}, need),
+            ("late-range", revision, {"audit_base": first}, "not at or before the remote head"),
+            ("unrecorded-range", revision, {"audit_base": None}, "not at or before the remote head"),
+        ):
+            with self.subTest(run):
+                self.audit_run(run, commit, **fields)
+                self.assertIn(message, self.publish("--audit", run).stderr)
                 self.assertEqual(self.remote_head(), self.initial)
-        (self.root / "meta.json").unlink(missing_ok=True)
-        _, packet = self.receipt(revision)
-        packet.write_text(packet.read_text() + "edited after the audit\n")
-        self.assertIn("digest", self.run_sync("publish", success=False).stderr)
-        self.receipt(revision)
-        (self.root / "result.json").write_text("{not json")
-        self.run_sync("publish", success=False)
-        self.receipt(revision)
-        self.env["DECENT_ANGL_PUBLISH_RECEIPT"] = ""
-        self.assertIn("empty or unreadable", self.run_sync("publish", success=False).stderr)
-        self.receipt(revision)
-        del self.env["DECENT_ANGL_PUBLISH_PACKET"]
-        self.assertIn("packet", self.run_sync("publish", success=False).stderr)
+        for args, message in ((("--audit", "unknown"), "cannot read run unknown"), (("--audit", ""), "needs an agent-run"),
+                              (("--audit",), "needs an agent-run"), (("--audit=late-range",), "Unexpected argument"),
+                              (("late-range",), "Unexpected argument")):
+            with self.subTest(args):
+                result = self.publish(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.remote_head(), self.initial)
+        self.env["DECENT_ANGL_PUBLISH_RECEIPT"] = "result.json"
+        self.assertIn("is retired, use --audit RUN", self.publish().stderr)
         self.assertEqual(self.remote_head(), self.initial)
         self.assertEqual(self.check_source_runs(), [])
 

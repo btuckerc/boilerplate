@@ -31,72 +31,50 @@ neither audits nor tests grant commit or publish authority.
 
 ## 2. Packet and audit
 
-`packet.md` holds one `Threat-Model:` line naming who is untrusted and which
-inputs they control (Tucker, the director and their arguments, config, paths
-and environment are trusted; if discovery ran, carry its `Threat-Model:` line
-unchanged); contract items stated as outcomes (not mechanisms); the checks
-with raw output from the exact candidate; and any known minors.
+The candidate is the final commit. An auditor sees only the packet and the
+candidate's files, and every outgoing commit is published, so `packet.md` holds:
 
-For publication (and any `agent-run audit`), the candidate is the final commit:
-also include one `Audited-Range: BASE..COMMIT` line, where BASE is at or before
-the published remote head so the range covers every outgoing commit, and paste
-`git log -p --cc BASE..COMMIT` (merge resolutions included) into the packet
-(an auditor sees only the packet and the candidate's files, not its history,
-and every outgoing commit is published, not just the final tree). Then:
+- one `Threat-Model:` line naming who is untrusted and which inputs they
+  control (Tucker, the director and their arguments, config, paths,
+  environment and local `agent-run` state are trusted; carry a discovery `Threat-Model:` line unchanged)
+- one `Audited-Range: BASE..COMMIT` line of full ids, BASE at or before the
+  published remote head, and the output of `git log -p --cc BASE..COMMIT`
+- contract items stated as outcomes, not mechanisms
+- the checks with raw output from the exact candidate, and any known minors
 
 ```
 agent-run audit --repo REPO --packet packet.md --candidate COMMIT
 ```
 
-Its `result.json` is the publish receipt. Publish with it enforced: for
-boilerplate, `DECENT_ANGL_PUBLISH_RECEIPT=<run>/result.json
-DECENT_ANGL_PUBLISH_PACKET=packet.md decent-angl-sync reconcile` (without the
-variables the receipt is not checked). If a provider's filter refuses the
-audit, reword the packet in neutral terms once. Audits run on Astra 6.3 (the
-default `--model astra`, `gpt-6.3-astra`); Tucker does not use Sol. Only an
-Astra audit clears the gate; if Astra refuses again, hold the change and ask
-Tucker.
+Publish with the run id of the PASS. For boilerplate, `decent-angl-sync
+reconcile --audit RUN` refuses unless RUN covers every outgoing commit; without
+`--audit` nothing is checked. If a provider's filter refuses the audit, reword
+the packet in neutral terms once. Only an Astra audit clears the gate; if Astra
+refuses again, hold the change and ask Tucker.
 
 ## 3. After a BLOCK
 
 - Check each finding. A finding you disprove goes into the next packet as
   evidence, not into code.
-- Repair an accepted BLOCK with the smallest change, preferring a smaller
-  surface (an allowlist, a refusal, deleted code, or taking the item out of the
-  change).
-- Re-audit with a fresh section 2 packet (same Audited-Range base, the new
-  COMMIT, fresh checks and `git log -p`) plus a
-  `Prior-Audit: <run id of the BLOCK>` line and each prior blocker or major's
-  repair or disproof. Repair with new commits on top; when only the
-  evidence changed, re-audit the same COMMIT. agent-run computes the repair
-  diff from the prior candidate. When the blocked commit is no longer in the
-  candidate's history (an amend or rebase of it), audit without
-  `Prior-Audit:` and put the prior findings and their dispositions in the
-  packet. A re-auditor blocks on any blocker, and on a major only when it is a
-  prior one that still reproduces or the repair introduced it; it reports
-  other majors as minors prefixed `Non-blocking major:`. Fix a verified one
-  and re-audit, naming the last BLOCK in `Prior-Audit:` even after a PASS; a
-  disproved one needs nothing more on a PASS and otherwise goes into the next
-  packet as evidence. A contract item you narrow is a scope change, not
-  evidence: name it to Tucker when you report the release.
-- Repair and re-audit after every BLOCK. When a prior counterexample survives
-  a second repair, stop and ask Tucker with the receipts.
+- Repair with the smallest new commit on top, preferring a smaller surface (an
+  allowlist, a refusal, deleted code, or taking the item out of the change).
+- Re-audit with a fresh section 2 packet (same BASE), the `Prior-Audit:` line
+  the BLOCK printed, and each prior blocker or major's repair or disproof. When
+  only the evidence changed, re-audit the same COMMIT. After an amend or rebase
+  of the blocked commit, leave out `Prior-Audit:` and put the prior findings
+  and their dispositions in the packet.
+- A PASS ends the audit. Fix a verified `Non-blocking major:` in a later change.
+- When a second audit blocks on the same code, whether or not the finding is
+  new, stop patching it: redesign it smaller, remove it or take it out of the
+  change. If the redesign also blocks, stop and ask Tucker with the run ids.
+- A contract item you narrow is a scope change, not evidence: name it to Tucker
+  when you report the release.
 
 ## Native OMP /review of an uncommitted tree
 
-When Tucker explicitly requests a native OMP `/review` of an uncommitted tree,
-follow this short path instead of sections 1-3; it never clears a publication
-gate (publication always uses the commit-based path above). Identify the exact
-files (a Git tree ID via `git write-tree` with a temporary index, or the sha256
-of the exact content set), export them into a frozen snapshot directory, and run
-the repo's checks there without reusing earlier output. Write a section 2
-`packet.md` (without `Audited-Range` or commit history) with the snapshot's
-absolute path and digest, the diff, file hashes, and raw check output. Apply
-the same quota hold `/review` uses (`omp-quota < /dev/null`; hold below 10% or
-unknown quota) before dispatching through `omp-audit` directly, then dispatch
-through `/review` or `omp-audit NAME PACKET CANDIDATE` with that tree or
-content digest. After a BLOCK, repair accepted findings (or record disproofs as
-evidence), make a fresh snapshot and digest, rerun checks there, and re-audit
-through `/review` or `omp-audit` with a fresh packet carrying the new snapshot
-path and digest plus the prior findings and their dispositions. If the same
-counterexample survives a second repair, stop and report.
+Only when Tucker explicitly requests it; it never clears a publication gate.
+Follow the `/review` prompt instead of sections 1-3, with these additions: export
+the exact files into a frozen snapshot directory, run the repo's checks there,
+and put its absolute path and digest in the packet. After a BLOCK, repeat with a
+fresh snapshot and the prior findings and their dispositions; the stop rule
+above applies.

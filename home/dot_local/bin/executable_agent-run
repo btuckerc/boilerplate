@@ -487,7 +487,7 @@ def steps(event):
 def say(line):
     """A line on stderr, dropped when nobody reads it: a full or closed pipe must not hold up or fail a run."""
     with contextlib.suppress(OSError, ValueError):
-        if select.select([], [2], [], 0)[1]:
+        if sys.stderr and select.select([], [2], [], 0)[1]:  # without stderr, 2 is some other file
             os.write(2, f"{line}\n".encode(errors="replace"))
 
 
@@ -496,8 +496,8 @@ class Progress:
 
     def __init__(self, run):
         self.log, self.offset, self.counts = run / "events.jsonl", 0, dict.fromkeys([*STEPS.values(), "other steps"], 0)
-        self.began = self.moved = time.monotonic()
-        self.due = self.began + PROGRESS_EVERY
+        self.step, self.began = None, time.monotonic()
+        self.moved, self.due = self.began, self.began + PROGRESS_EVERY
         say(f"agent-run: {run.name} started; events: {self.log}")
 
     def __call__(self):
@@ -520,8 +520,13 @@ class Progress:
         self.offset += end or (len(data) if len(data) == limit else 0)
         for line in data[:end].splitlines():
             if len(line) < 1 << 20:  # an event that starts a step is short
-                with contextlib.suppress(ValueError, LookupError, AttributeError, TypeError):
-                    for name in steps(json.loads(line)):
+                with contextlib.suppress(Exception):  # whatever a line holds, the run goes on
+                    event = json.loads(line)
+                    index = (event.get("step_update") or {}).get("step_index")  # agy repeats a step's updates
+                    if index is not None and index == self.step:
+                        continue
+                    for name in steps(event):
+                        self.step = index
                         self.counts[STEPS.get(name, "other steps")] += 1
 
 
@@ -925,8 +930,8 @@ def protect_checkout(run, job):
 
 
 def check_agy(run, meta, checks, issues, _schema):
-    log = whole_log(run)
-    output = log[-1].get("result") if log and [event.get("event") for event in log].count("result") == 1 else None
+    log = whole_log(run)  # only a result in last place counts
+    output = log[-1].get("result") if log and log[-1].get("event") == "result" else None
     if not isinstance(output, dict):
         issues.append("agy printed no result")
         return None

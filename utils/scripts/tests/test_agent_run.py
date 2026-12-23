@@ -47,7 +47,7 @@ if "daemon" in plan:  # leaves its session and its parent, and ignores SIGTERM
     code = "import os,signal,sys,time\nos.setsid()\nif os.fork(): os._exit(0)\nsignal.signal(15,signal.SIG_IGN)\ntime.sleep(300)"
     subprocess.Popen([sys.executable, "-c", code, plan["daemon"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait()
 for step in plan.get("steps", []):
-    print(json.dumps(step), flush=True)
+    print("[" * 40000 + "]" * 40000 if step == "DEEP" else json.dumps(step), flush=True)
 if "started" in plan:
     Path(plan["started"]).write_text("")
 time.sleep(plan.get("sleep", 0))
@@ -369,6 +369,18 @@ def test_an_unread_stderr_cannot_hold_up_or_fail_a_run(world, fast, closed):
     done = subprocess.run([sys.executable, str(PROGRAM), *map(str, world.arguments("ask astra", {"sleep": 1.2}))],
                           env=world.env, cwd=world.repo, stdout=subprocess.PIPE, stderr=writer, timeout=30)
     assert done.returncode == 0 and world.last()[1]["state"] == "ok"
+
+
+def test_repeated_agy_updates_count_once_and_only_a_last_result_counts(world, fast):
+    step = STARTS["ask neon"]("search_web")
+    step["step_update"]["step_index"] = 4
+    done = world.launch("ask neon", {"steps": [step, step], "sleep": 0.8, "after": '{"event": "x", "result": {"status": "SUCCESS"}}'})
+    assert "] 1 searches\n" in done.stderr and done.meta["state"] == "unverified" and "agy printed no result" in done.stdout
+
+
+def test_a_line_no_parser_can_read_does_not_stop_the_harness(world, fast):
+    done = world.launch("ask astra", {"steps": ["DEEP", STARTS["ask astra"]("web_search")], "sleep": 1.4})
+    assert "] 1 searches; no new step for" in done.stderr and done.meta["exit_code"] == 0
 
 
 @pytest.mark.parametrize("lane", [pytest.param("ask opus", marks=needs_bwrap), "ask neon"])

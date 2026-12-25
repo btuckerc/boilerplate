@@ -209,3 +209,20 @@ def test_remote_inference_preserves_coverage_and_uses_cache(setup, outcome, caps
     cache.write_text(json.dumps(state))
     assert main(["--check"]) == code
     assert collect.call_count == 2
+
+
+def test_refresh_mails_low_disks_only(setup, monkeypatch, capsys):
+    low = "/srv/models below 135 GiB free"
+    monkeypatch.setitem(env, "local_checks", lambda now, bad, missing: bad.extend([low, "/ unmounted", "llama.service inactive"]))
+    monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=100 * 2**30))
+    run = Mock()
+    monkeypatch.setattr(env["subprocess"], "run", run)
+    assert main(["--check"]) == 1
+    run.assert_not_called()
+    assert main(["--refresh"]) == 1
+    assert run.call_count == 1
+    assert run.call_args.args[0][1:] == ["--once-per", "disk-low-srv-models:1d", "nous disk low: " + low]
+    assert "100 GiB" in run.call_args.kwargs["input"]
+    run.side_effect = OSError
+    assert main(["--refresh"]) == 1
+    assert "disk alert not sent" in capsys.readouterr().err

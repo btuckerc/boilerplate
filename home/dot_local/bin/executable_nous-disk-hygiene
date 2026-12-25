@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Daily root-filesystem hygiene for nous (agent scratch, council trees, uv cache).
+"""Daily disk hygiene for nous (agent scratch, council trees, idle Cargo output, uv cache).
 
 Runs independent cleanup steps with --dry-run support, skip-if-open protection
 (via /proc/*/fd, /proc/*/cwd, /proc/*/exe, /proc/*/root, and /proc/*/maps),
@@ -13,6 +13,7 @@ import argparse
 import contextlib
 from dataclasses import dataclass, field
 import datetime as dt
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,12 @@ import time
 
 DAY = 86400
 COUNCIL_TREE_MAX_AGE_DAYS = 3
+BUILD_MAX_IDLE_DAYS = 3
+# Shared by many threads, so idle time says little about who needs them next.
+BUILD_KEEP = {"repo-target", "release-target"}
+# Fingerprints go first: an interrupted cleanup then costs a rebuild, not a broken one.
+BUILD_PARTS = (".fingerprint", "incremental", "build", "deps")
+CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 WEEKLY_DAYS = 7
 SUBPROCESS_TIMEOUT_SEC = 600
 AGENT_RUN_GC_TIMEOUT_SEC: float | None = None
@@ -441,6 +448,70 @@ def step_council(council_dir: Path, now: float, in_use: InUseIndex, dry_run: boo
     return res
 
 
+def _clear_profile(
+    path: Path, target_fd: int, profile: str, dev: int, cutoff: float,
+    in_use: InUseIndex, dry_run: bool, res: StepResult,
+) -> None:
+    """Remove rebuildable parts of one idle debug/ or release/ folder. Built programs stay."""
+    newest, _, cross_dev = tree_stats_fd(target_fd, profile, dev)
+    if cross_dev or not newest or newest >= cutoff:
+        return
+    fd = os.open(profile, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=target_fd)
+    locks: list[int] = []
+    try:
+        parts = [(part, tree_stats_fd(fd, part, dev)) for part in BUILD_PARTS]
+        parts = [(part, size) for part, (seen, size, _) in parts if seen]
+        if not parts:
+            return
+        for name in CARGO_LOCKS:
+            try:
+                locks.append(os.open(name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=fd))
+            except FileNotFoundError:
+                continue
+            try:
+                fcntl.flock(locks[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                res.skipped_open += 1
+                return
+        # Our own lock descriptors sit in the profile folder, so check only what would go.
+        if in_use.any_in_use_live(*(path / part for part, _ in parts)):
+            res.skipped_open += 1
+            return
+        for part, size in parts:
+            if not dry_run:
+                shutil.rmtree(part, dir_fd=fd)
+            record_item(res, str(path / part), size, dry_run)
+    finally:
+        for lock in locks:
+            os.close(lock)
+        os.close(fd)
+
+
+def step_builds(root: Path | None, now: float, in_use: InUseIndex, dry_run: bool) -> StepResult:
+    """Clear idle Cargo target folders directly under root. A .keep file opts a folder out."""
+    res = StepResult("builds")
+    if root is None or not root.is_dir():
+        res.note = "skipped (no build dir)"
+        return res
+    cutoff = now - BUILD_MAX_IDLE_DAYS * DAY
+    for name in sorted(os.listdir(root)):
+        if name in BUILD_KEEP:
+            continue
+        try:
+            with open_dir_nofollow(root, (name,)) as (fd, dev):
+                entries = set(os.listdir(fd))
+                if not entries & {"CACHEDIR.TAG", ".rustc_info.json"} or entries & {".keep", ".git"}:
+                    continue
+                for profile in sorted(entries & {"debug", "release"}):
+                    _clear_profile(root / name / profile, fd, profile, dev, cutoff, in_use, dry_run, res)
+        except NotADirectoryError:
+            continue
+        except OSError as exc:
+            res.failed = True
+            print(f"[builds] failed on {root / name}: {exc}", file=sys.stderr)
+    return res
+
+
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -547,10 +618,13 @@ def run_all(
     cache_home = Path(os.environ.get("XDG_CACHE_HOME") or (home / ".cache")).expanduser()
     council_dir = state_home / "council"
     stamp_dir = state_home / "nous-disk-hygiene"
+    # Set only by the systemd unit, so a test or a stray run never reaches the real folder.
+    builds = os.environ.get("NOUS_DISK_HYGIENE_BUILDS")
 
     steps = [
         ("agent-run-gc", lambda: step_agent_run_gc(dry_run)),
         ("council", lambda: step_council(council_dir, now, InUseIndex.scan(proc_root), dry_run)),
+        ("builds", lambda: step_builds(Path(builds) if builds else None, now, InUseIndex.scan(proc_root), dry_run)),
         ("uv-cache", lambda: step_uv_cache(home, cache_home, stamp_dir, now, dry_run)),
     ]
 

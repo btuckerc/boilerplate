@@ -217,9 +217,17 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
        scratch >1 d; verified run-owned child transcripts >7 d)
     2. `~/.local/state/council/*/tree-r*`: export dirs >3 d (put renders/media
        in `/srv/workspaces/media`, not council state)
-    3. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
+    3. `/srv/models/.kinfolio-build/*`: Cargo target folders idle >3 d lose
+       `debug|release/{.fingerprint,incremental,build,deps}`. Built programs,
+       checkouts, `repo-target`, `release-target` and any folder holding a
+       `.keep` file stay. Undo is the next `cargo build`.
+    4. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
        stamp in `~/.local/state/nous-disk-hygiene/`; skips without stamping if
        the cache lock is busy so it retries next day)
+  - Low space: hourly `nous-fleet-health --refresh` mails once a day per part
+    below its limit (`/` 15, `/srv/models` 135, `/srv/workspaces` 60 GiB).
+  - Cold folders: `nous-cold put|get|list` (host-local) keeps encrypted copies
+    in the private R2 bucket `nous-cold`. A `MOVED-TO-R2.md` marks each one.
   - journald (`/etc/systemd/journald.conf.d/99-nous-disk-guard.conf`):
     `SystemMaxUse=1G`, `SystemKeepFree=10G`, `MaxRetentionSec=30day`.
   - apt (`/etc/apt/apt.conf.d/90-nous-disk-guard.conf`):

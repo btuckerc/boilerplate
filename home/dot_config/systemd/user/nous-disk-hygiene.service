@@ -1,10 +1,11 @@
 [Unit]
-Description=Daily root-filesystem hygiene on nous (agent scratch, council trees, uv cache)
+Description=Daily disk hygiene on nous (agent scratch, council trees, idle Cargo output, uv cache)
 
 [Service]
 Type=oneshot
 TimeoutStartSec=infinity
 ExecStart=%h/.local/bin/nous-disk-hygiene
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+Environment=NOUS_DISK_HYGIENE_BUILDS=/srv/models/.kinfolio-build
 Nice=19
 IOSchedulingClass=idle

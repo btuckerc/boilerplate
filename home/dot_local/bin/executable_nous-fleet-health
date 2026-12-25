@@ -221,6 +221,22 @@ def local_checks(now, faults, unknown):
         unknown.append("inference service or model inventory unavailable")
 
 
+def alert(faults):
+    """Email each full disk at most once a day while it stays full."""
+    for fault in faults:
+        if not re.fullmatch(r"/\S* below \d+ GiB free", fault):
+            continue
+        mount = fault.split()[0]
+        try:
+            free = shutil.disk_usage(mount).free / 2**30
+            subprocess.run([Path.home() / ".local/bin/alert-mail", "--once-per", f"disk-low{mount.replace('/', '-')}:1d",
+                            f"nous disk low: {fault}"], text=True, check=True, timeout=40, capture_output=True,
+                           input=f"{mount} has {free:.0f} GiB free.\nWhat was cleared before, and what can go next: "
+                                 "~/hearth/inbox/2026-12-25-nous-disk-space.md\n")
+        except ERRORS as exc:
+            print(f"disk alert not sent: {type(exc).__name__}", file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -252,6 +268,8 @@ def main(argv=None):
     except ERRORS:
         unknown.append("fleet probe unavailable or invalid")
     local_checks(time.time(), faults, unknown)
+    if args.refresh:
+        alert(faults)
     for group, title in ((faults, "FAULT"), (unknown, "UNKNOWN"), ([] if quiet else notes, "INFO")):
         for entry in group:
             print(title, "".join(c if c.isprintable() else " " for c in entry)[:500])

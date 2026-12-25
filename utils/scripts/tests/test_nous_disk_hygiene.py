@@ -117,7 +117,7 @@ def test_shebang_is_system_python3_and_removed_steps_are_absent(tmp_path, monkey
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     results = mod.run_all(dry_run=False, home=home, now=NOW, proc_root=proc)
-    assert [r.name for r in results] == ["agent-run-gc", "council", "uv-cache"]
+    assert [r.name for r in results] == ["agent-run-gc", "council", "builds", "uv-cache"]
     assert omp_old.exists() and omp_blob.exists() and codex_old.exists() and claude_old.exists()
 
 
@@ -551,7 +551,7 @@ print("gc --scratch-only: 0 runs, 0 B freed")
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
 
     results = {r.name: r for r in mod.run_all(dry_run=False, home=home, now=NOW, proc_root=proc)}
-    assert set(results) == {"agent-run-gc", "council", "uv-cache"}
+    assert set(results) == {"agent-run-gc", "council", "builds", "uv-cache"}
     assert not any(r.failed for r in results.values())
     assert council_r1.exists() and council_r2.exists()
     assert results["council"].skipped_open == 2 and results["council"].removed == 0
@@ -795,3 +795,56 @@ if mode == "other_error":
         assert not res.failed
         assert res.note == "skipped (cache in use by another uv process)"
         assert not (real_stamps / "uv-cache-prune.stamp").exists()
+
+
+def make_target(root: Path, name: str, age_days: float, tag: str = ".rustc_info.json") -> Path:
+    target = root / name
+    touch(target / tag)
+    for part in (".fingerprint", "incremental", "build", "deps"):
+        touch(target / "debug" / part / "x", b"x" * 100)
+    touch(target / "debug/kinfolio", b"program")
+    touch(target / "debug/.cargo-lock", b"")
+    set_dir_age(target, age_days)
+    return target
+
+
+def test_builds_clears_only_idle_cargo_output(tmp_path):
+    mod = load_module()
+    root = tmp_path / "builds"
+    idle = make_target(root, "idle", 4)
+    kept = [
+        make_target(root, "recent", 2),
+        make_target(root, "repo-target", 9),
+        make_target(root, "release-target", 9),
+        make_target(root, "not-cargo", 9, tag="notes.txt"),
+        make_target(root, "checkout", 9),
+        make_target(root, "wanted", 9),
+        make_target(root, "building", 9),
+        make_target(root, "open", 9),
+        make_target(tmp_path, "outside", 9),
+    ]
+    (root / "checkout/.git").mkdir()
+    touch(root / "wanted/.keep")
+    (root / "link").symlink_to(tmp_path / "outside")
+    touch(root / "loose.patch")
+    proc = tmp_path / "proc"
+    (proc / "7/fd").mkdir(parents=True)
+    (proc / "7/fd/3").symlink_to(root / "open/debug/deps/x")
+    in_use = mod.InUseIndex.scan(proc)
+
+    with open(root / "building/debug/.cargo-lock", "r+") as lock:
+        mod.fcntl.flock(lock, mod.fcntl.LOCK_EX)
+        dry = mod.step_builds(root, NOW, in_use, dry_run=True)
+        assert (idle / "debug/deps/x").exists() and dry.removed == 4
+        res = mod.step_builds(root, NOW, in_use, dry_run=False)
+
+    assert not res.failed and res.removed == 4 and res.freed_bytes == 400 and res.skipped_open == 2
+    assert sorted(p.name for p in (idle / "debug").iterdir()) == [".cargo-lock", "kinfolio"]
+    for target in kept:
+        assert (target / "debug/deps/x").exists(), target
+
+
+def test_builds_does_nothing_without_a_configured_folder():
+    mod = load_module()
+    assert mod.step_builds(None, NOW, mod.InUseIndex(set()), dry_run=False).removed == 0
+    assert "NOUS_DISK_HYGIENE_BUILDS=/srv/models/.kinfolio-build" in SERVICE.read_text()

@@ -870,11 +870,11 @@ def test_builds_list_only_removes_nothing(tmp_path, monkeypatch, capsys):
     results = {r.name: r for r in mod.run_all(home=tmp_path / "home", now=NOW, proc_root=proc)}
     assert results["builds"].removed == 4 and results["builds"].items[0].startswith("would remove")
     assert (idle / "debug/deps/x").exists()
+    logged = capsys.readouterr().out
+    assert "[builds] would remove 4" in logged and "[summary] 0 item(s)" in logged
 
 
 def test_builds_does_nothing_without_a_configured_folder():
     mod = load_module()
     assert mod.step_builds(None, NOW, mod.InUseIndex(set()), False, Path("/none")).removed == 0
     assert "NOUS_DISK_HYGIENE_BUILDS=/srv/models/.kinfolio-build" in SERVICE.read_text()
-    logged = capsys.readouterr().out
-    assert "[builds] would remove 4" in logged and "[summary] 0 item(s)" in logged

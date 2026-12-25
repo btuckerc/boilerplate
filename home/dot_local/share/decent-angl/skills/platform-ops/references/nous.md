@@ -217,21 +217,25 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
        scratch >1 d; verified run-owned child transcripts >7 d)
     2. `~/.local/state/council/*/tree-r*`: export dirs >3 d (put renders/media
        in `/srv/workspaces/media`, not council state)
-    3. `/srv/models/.kinfolio-build/*`: Cargo target folders idle >3 d lose
+    3. `/srv/models/.kinfolio-build`: Cargo target folders (with Cargo's own
+       `CACHEDIR.TAG`) where nothing was written for 2 h lose
        `debug|release/{.fingerprint,incremental,build,deps}`. Built programs,
-       checkouts, `repo-target`, `release-target`, `product`, `aside`,
-       `side`, `spread` and any folder holding a `.keep` file stay. Stops while a Kinfolio check or
-       release holds its lock. Undo is the next `cargo build`.
-       Never a target whose checkout a process works in or a job waits for
+       release folders (`next*`, `release-target`, `repo-target`, `product`,
+       `aside`, `side`), `spread` and any folder holding a `.keep` file stay.
+       Never a target that a process has open, builds into
+       (`CARGO_TARGET_DIR`) or works beside, or that a job waits for
        (`NOUS_DISK_HYGIENE_QUEUE`). Linked, shared targets are resolved first.
+       Stops while a Kinfolio check or release holds its lock. `CLEARED.txt` is
+       left in each cleared folder. Undo is the next `cargo build`.
     4. The same for target folders idle >1 d in agent scratch (`/tmp/claude-1000`)
-       and `~/.t3/worktrees`. `CLEARED.txt` is left in each cleared folder.
+       and `~/.t3/worktrees`.
     5. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
        stamp in `~/.local/state/nous-disk-hygiene/`; skips without stamping if
        the cache lock is busy so it retries next day)
   - Low space: hourly `nous-fleet-health --refresh` mails once a day per part
     below its limit (`/` 25, `/srv/models` 135, `/srv/workspaces` 60 GiB).
-    Under 25 GiB on `/` it also starts `nous-disk-hygiene` at once.
+    Under 25 GiB on `/` or 100 on `/srv/models` it also starts
+    `nous-disk-hygiene` at once.
   - Agent session records (grow up to 20 GB a day, screenshots are stored as
     text): `~/.claude/projects` is a bind mount (fstab) of
     `/srv/workspaces/home-tux/.claude/projects`, zstd-compressed.

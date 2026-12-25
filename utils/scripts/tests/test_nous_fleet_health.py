@@ -235,3 +235,13 @@ def test_low_main_disk_starts_the_cleanup(setup, monkeypatch):
     main(["--refresh"])
     assert run.call_args_list[0].args[0] == ["systemctl", "--user", "start", "--no-block", "nous-disk-hygiene.service"]
     assert "disk-low-:1d" in run.call_args_list[1].args[0]
+
+
+@pytest.mark.parametrize("free, starts", [(99, True), (110, False)])
+def test_models_disk_starts_the_cleanup_below_100(setup, monkeypatch, free, starts):
+    monkeypatch.setitem(env, "local_checks", lambda now, bad, missing: bad.append("/srv/models below 135 GiB free"))
+    monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=free * 2**30))
+    run = Mock()
+    monkeypatch.setattr(env["subprocess"], "run", run)
+    main(["--refresh"])
+    assert (run.call_args_list[0].args[0][0] == "systemctl") is starts

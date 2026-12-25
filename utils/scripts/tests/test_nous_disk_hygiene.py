@@ -797,7 +797,7 @@ if mode == "other_error":
         assert not (real_stamps / "uv-cache-prune.stamp").exists()
 
 
-def make_target(root: Path, name: str, age_days: float, tag: str = ".rustc_info.json") -> Path:
+def make_target(root: Path, name: str, age_days: float, tag: str = "CACHEDIR.TAG") -> Path:
     target = root / name
     touch(target / tag)
     for part in (".fingerprint", "incremental", "build", "deps"):
@@ -819,6 +819,9 @@ def test_builds_clears_only_idle_cargo_output(tmp_path, capsys):
         make_target(root, "product", 9),
         make_target(root, "aside", 9),
         make_target(root, "linked-part", 9),
+        make_target(root, "someone/next24b/target", 9),
+        make_target(root, "next22", 9),
+        make_target(root, "no-tag", 9, tag=".rustc_info.json"),
         make_target(root, "not-cargo", 9, tag="notes.txt"),
         make_target(root, "checkout", 9),
         make_target(root, "wanted", 9),
@@ -839,20 +842,20 @@ def test_builds_clears_only_idle_cargo_output(tmp_path, capsys):
 
     with open(root / "building/debug/.cargo-lock", "r+") as lock:
         mod.fcntl.flock(lock, mod.fcntl.LOCK_EX)
-        dry = mod.step_builds(root, NOW, in_use, dry_run=True, release_lock=lock_file, busy=set())
+        dry = mod.step_builds("builds", [root], NOW - 3 * DAY, in_use, True, lock_file, set)
         assert (idle / "debug/deps/x").exists() and dry.removed == 4
         with open(lock_file, "w") as busy:
             mod.fcntl.flock(busy, mod.fcntl.LOCK_EX)
-            held = mod.step_builds(root, NOW, in_use, dry_run=False, release_lock=lock_file, busy=set())
+            held = mod.step_builds("builds", [root], NOW - 3 * DAY, in_use, False, lock_file, set)
             assert held.removed == 0 and "running" in held.note
-        res = mod.step_builds(root, NOW, in_use, dry_run=False, release_lock=lock_file, busy=set())
+        res = mod.step_builds("builds", [root], NOW - 3 * DAY, in_use, False, lock_file, set)
 
     assert not res.failed and res.removed == 4 and res.freed_bytes == 400 and res.skipped_open == 2
     assert sorted(p.name for p in (idle / "debug").iterdir()) == [".cargo-lock", "CLEARED.txt", "kinfolio"]
     for target in kept:
         assert (target / "debug/deps/x").exists(), target
     logged = capsys.readouterr().out
-    assert "link: it is a link" in logged and "linked-part: release is a link" in logged
+    assert "linked-part: release is a link" in logged
 
 
 def test_builds_list_only_removes_nothing(tmp_path, monkeypatch, capsys):
@@ -876,7 +879,7 @@ def test_builds_list_only_removes_nothing(tmp_path, monkeypatch, capsys):
 
 def test_builds_does_nothing_without_a_configured_folder():
     mod = load_module()
-    assert mod.step_builds(None, NOW, mod.InUseIndex(set()), False, Path("/none"), set()).removed == 0
+    assert mod.step_builds("builds", [], NOW, mod.InUseIndex(set()), False, Path("/none"), set).removed == 0
     assert "NOUS_DISK_HYGIENE_BUILDS=/srv/models/.kinfolio-build" in SERVICE.read_text()
 
 
@@ -888,6 +891,7 @@ def test_scratch_builds_respects_links_waiting_jobs_and_running_work(tmp_path):
         "recent": make_target(root, "recent/target", 0.5),
         "waiting": make_target(root, "shared", 2),
         "running": make_target(root, "running/target", 2),
+        "building": make_target(root, "building", 2),
         "outside": make_target(tmp_path, "outside", 2),
     }
     waiting = tmp_path / "checkout"  # its target is a link to the shared folder
@@ -901,9 +905,12 @@ def test_scratch_builds_respects_links_waiting_jobs_and_running_work(tmp_path):
     (proc / "9").mkdir(parents=True)
     (proc / "9/cwd").symlink_to(root / "running/tests")
 
-    busy = mod.busy_targets(proc, queue)
-    res = mod.step_scratch_builds([root], NOW, mod.InUseIndex.scan(proc), False, busy)
-    assert not res.failed and res.removed == 4 and res.skipped_open == 2
+    (proc / "10").mkdir()
+    (proc / "10/environ").write_bytes(b"A=1\0CARGO_TARGET_DIR=" + os.fsencode(root / "building") + b"\0")
+
+    res = mod.step_builds("scratch-builds", [root], NOW - DAY, mod.InUseIndex.scan(proc), False,
+                          tmp_path / "no-lock", lambda: mod.busy_targets(proc, queue))
+    assert not res.failed and res.removed == 4 and res.skipped_open == 3
     assert not (idle / "debug/deps").exists() and (idle / "debug/kinfolio").exists()
     assert "cargo build" in (idle / "debug/CLEARED.txt").read_text()
     for name, target in kept.items():

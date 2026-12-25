@@ -27,7 +27,7 @@ DAY = 86400
 COUNCIL_TREE_MAX_AGE_DAYS = 3
 BUILD_MAX_IDLE_DAYS = 3
 # Shared by many threads, so idle time says little about who needs them next.
-BUILD_KEEP = {"repo-target", "release-target"}
+BUILD_KEEP = {"repo-target", "release-target", "product", "aside"}
 # Fingerprints go first: an interrupted cleanup then costs a rebuild, not a broken one.
 BUILD_PARTS = (".fingerprint", "incremental", "build", "deps")
 CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
@@ -487,7 +487,24 @@ def _clear_profile(
         os.close(fd)
 
 
-def step_builds(root: Path | None, now: float, in_use: InUseIndex, dry_run: bool) -> StepResult:
+def release_running(lock: Path) -> bool:
+    """True while a Kinfolio check or release holds its lock. Never keeps the lock itself."""
+    try:
+        fd = os.open(lock, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def step_builds(
+    root: Path | None, now: float, in_use: InUseIndex, dry_run: bool, release_lock: Path,
+) -> StepResult:
     """Clear idle Cargo target folders directly under root. A .keep file opts a folder out."""
     res = StepResult("builds")
     if root is None or not root.is_dir():
@@ -497,12 +514,24 @@ def step_builds(root: Path | None, now: float, in_use: InUseIndex, dry_run: bool
     for name in sorted(os.listdir(root)):
         if name in BUILD_KEEP:
             continue
+        if release_running(release_lock):
+            res.note = "stopped (a check or release is running)"
+            return res
+        if (root / name).is_symlink():
+            print(f"[builds] skipped {root / name}: it is a link")
+            continue
         try:
             with open_dir_nofollow(root, (name,)) as (fd, dev):
                 entries = set(os.listdir(fd))
                 if not entries & {"CACHEDIR.TAG", ".rustc_info.json"} or entries & {".keep", ".git"}:
                     continue
-                for profile in sorted(entries & {"debug", "release"}):
+                profiles = sorted(entries & {"debug", "release"})
+                odd = [p for q in profiles for p in (Path(q), *(Path(q) / part for part in BUILD_PARTS))
+                       if (root / name / p).is_symlink()]
+                if odd:
+                    print(f"[builds] skipped {root / name}: {odd[0]} is a link")
+                    continue
+                for profile in profiles:
                     _clear_profile(root / name / profile, fd, profile, dev, cutoff, in_use, dry_run, res)
         except NotADirectoryError:
             continue
@@ -620,11 +649,14 @@ def run_all(
     stamp_dir = state_home / "nous-disk-hygiene"
     # Set only by the systemd unit, so a test or a stray run never reaches the real folder.
     builds = os.environ.get("NOUS_DISK_HYGIENE_BUILDS")
+    builds_dry = dry_run or os.environ.get("NOUS_DISK_HYGIENE_BUILDS_LIST_ONLY") == "1"
+    release_lock = home / ".cache/kinfolio-release/lock"
 
     steps = [
         ("agent-run-gc", lambda: step_agent_run_gc(dry_run)),
         ("council", lambda: step_council(council_dir, now, InUseIndex.scan(proc_root), dry_run)),
-        ("builds", lambda: step_builds(Path(builds) if builds else None, now, InUseIndex.scan(proc_root), dry_run)),
+        ("builds", lambda: step_builds(
+            Path(builds) if builds else None, now, InUseIndex.scan(proc_root), builds_dry, release_lock)),
         ("uv-cache", lambda: step_uv_cache(home, cache_home, stamp_dir, now, dry_run)),
     ]
 
@@ -634,11 +666,14 @@ def run_all(
             res = fn()
         except Exception as exc:
             res = StepResult(name=name, failed=True, note=f"unexpected error: {exc}")
-        log_step(res, dry_run)
+        listed = builds_dry if name == "builds" else dry_run
+        log_step(res, listed)
+        if listed and not dry_run:
+            res.note = "list only"
         results.append(res)
 
-    total_freed = sum(r.freed_bytes for r in results)
-    total_removed = sum(r.removed for r in results)
+    total_freed = sum(r.freed_bytes for r in results if r.note != "list only")
+    total_removed = sum(r.removed for r in results if r.note != "list only")
     failed = [r.name for r in results if r.failed]
     suffix = " (dry-run)" if dry_run else ""
     fail_note = f", failed: {', '.join(failed)}" if failed else ""

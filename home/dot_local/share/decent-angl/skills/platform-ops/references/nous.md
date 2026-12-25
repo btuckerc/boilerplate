@@ -219,8 +219,9 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
        in `/srv/workspaces/media`, not council state)
     3. `/srv/models/.kinfolio-build/*`: Cargo target folders idle >3 d lose
        `debug|release/{.fingerprint,incremental,build,deps}`. Built programs,
-       checkouts, `repo-target`, `release-target` and any folder holding a
-       `.keep` file stay. Undo is the next `cargo build`.
+       checkouts, `repo-target`, `release-target`, `product`, `aside` and any
+       folder holding a `.keep` file stay. Stops while a Kinfolio check or
+       release holds its lock. Undo is the next `cargo build`.
     4. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
        stamp in `~/.local/state/nous-disk-hygiene/`; skips without stamping if
        the cache lock is busy so it retries next day)

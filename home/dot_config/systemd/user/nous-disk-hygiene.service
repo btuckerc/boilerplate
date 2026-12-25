@@ -7,5 +7,7 @@ TimeoutStartSec=infinity
 ExecStart=%h/.local/bin/nous-disk-hygiene
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
 Environment=NOUS_DISK_HYGIENE_BUILDS=/srv/models/.kinfolio-build
+# Remove this line once the first real list has been read.
+Environment=NOUS_DISK_HYGIENE_BUILDS_LIST_ONLY=1
 Nice=19
 IOSchedulingClass=idle

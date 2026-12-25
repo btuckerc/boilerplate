@@ -808,7 +808,7 @@ def make_target(root: Path, name: str, age_days: float, tag: str = ".rustc_info.
     return target
 
 
-def test_builds_clears_only_idle_cargo_output(tmp_path):
+def test_builds_clears_only_idle_cargo_output(tmp_path, capsys):
     mod = load_module()
     root = tmp_path / "builds"
     idle = make_target(root, "idle", 4)
@@ -816,6 +816,9 @@ def test_builds_clears_only_idle_cargo_output(tmp_path):
         make_target(root, "recent", 2),
         make_target(root, "repo-target", 9),
         make_target(root, "release-target", 9),
+        make_target(root, "product", 9),
+        make_target(root, "aside", 9),
+        make_target(root, "linked-part", 9),
         make_target(root, "not-cargo", 9, tag="notes.txt"),
         make_target(root, "checkout", 9),
         make_target(root, "wanted", 9),
@@ -827,6 +830,8 @@ def test_builds_clears_only_idle_cargo_output(tmp_path):
     touch(root / "wanted/.keep")
     (root / "link").symlink_to(tmp_path / "outside")
     touch(root / "loose.patch")
+    (root / "linked-part/release").symlink_to(tmp_path / "outside/debug")
+    lock_file = tmp_path / "release.lock"
     proc = tmp_path / "proc"
     (proc / "7/fd").mkdir(parents=True)
     (proc / "7/fd/3").symlink_to(root / "open/debug/deps/x")
@@ -834,17 +839,42 @@ def test_builds_clears_only_idle_cargo_output(tmp_path):
 
     with open(root / "building/debug/.cargo-lock", "r+") as lock:
         mod.fcntl.flock(lock, mod.fcntl.LOCK_EX)
-        dry = mod.step_builds(root, NOW, in_use, dry_run=True)
+        dry = mod.step_builds(root, NOW, in_use, dry_run=True, release_lock=lock_file)
         assert (idle / "debug/deps/x").exists() and dry.removed == 4
-        res = mod.step_builds(root, NOW, in_use, dry_run=False)
+        with open(lock_file, "w") as busy:
+            mod.fcntl.flock(busy, mod.fcntl.LOCK_EX)
+            held = mod.step_builds(root, NOW, in_use, dry_run=False, release_lock=lock_file)
+            assert held.removed == 0 and "running" in held.note
+        res = mod.step_builds(root, NOW, in_use, dry_run=False, release_lock=lock_file)
 
     assert not res.failed and res.removed == 4 and res.freed_bytes == 400 and res.skipped_open == 2
     assert sorted(p.name for p in (idle / "debug").iterdir()) == [".cargo-lock", "kinfolio"]
     for target in kept:
         assert (target / "debug/deps/x").exists(), target
+    logged = capsys.readouterr().out
+    assert "link: it is a link" in logged and "linked-part: release is a link" in logged
+
+
+def test_builds_list_only_removes_nothing(tmp_path, monkeypatch, capsys):
+    mod = load_module()
+    idle = make_target(tmp_path / "builds", "idle", 4)
+    bin_dir, proc = tmp_path / "bin", tmp_path / "proc"
+    make_stub(bin_dir, "agent-run", "")
+    make_stub(bin_dir, "uv", "")
+    for key, value in make_env(tmp_path, bin_dir, proc).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("NOUS_DISK_HYGIENE_BUILDS", str(tmp_path / "builds"))
+    monkeypatch.setenv("NOUS_DISK_HYGIENE_BUILDS_LIST_ONLY", "1")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    results = {r.name: r for r in mod.run_all(home=tmp_path / "home", now=NOW, proc_root=proc)}
+    assert results["builds"].removed == 4 and results["builds"].items[0].startswith("would remove")
+    assert (idle / "debug/deps/x").exists()
 
 
 def test_builds_does_nothing_without_a_configured_folder():
     mod = load_module()
-    assert mod.step_builds(None, NOW, mod.InUseIndex(set()), dry_run=False).removed == 0
+    assert mod.step_builds(None, NOW, mod.InUseIndex(set()), False, Path("/none")).removed == 0
     assert "NOUS_DISK_HYGIENE_BUILDS=/srv/models/.kinfolio-build" in SERVICE.read_text()
+    logged = capsys.readouterr().out
+    assert "[builds] would remove 4" in logged and "[summary] 0 item(s)" in logged

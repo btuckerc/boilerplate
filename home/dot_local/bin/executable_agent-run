@@ -122,10 +122,14 @@ MODELS = {
 }
 AUDIT_MODELS = ("astra",)
 WORKER_LANES = ("astra", "neon", "local")  # each returns result.patch from its own worktree
-SLOTS = {"codex": 3, "claude": 6, "agy": 10, "local": 4}
-DEFAULT_TIMEOUT, AUDIT_TIMEOUT, DEFAULT_WAIT = 1800, 3600, 1200
+# Memory is all that bounds cloud jobs here: one took 0.35 GiB (nous, 2026-12-25), and at 1 GiB each the three pools
+# together fill at most half the machine. The most ever wanted at once was 11 Claude, 18 agy and 9 Codex.
+CLOUD_SLOTS = max(10, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (6 << 30))
+# The local model's cache holds four 84K prompts at once (docs/nous-inference.md).
+SLOTS = {"codex": CLOUD_SLOTS, "claude": CLOUD_SLOTS, "agy": CLOUD_SLOTS, "local": 4}
 CLAUDE_BUDGET = 7000  # Claude Code can stop a background Bash call at 7200 s
-QUOTA_LIMIT = 90
+DEFAULT_TIMEOUT = 3600  # for a hung job; the older 1800 cut off ten working Neon jobs by 2026-12-25
+QUOTA_LIMIT = 95  # Tucker's choice, 2026-12-25; one value for every provider
 TRANSCRIPT_DAYS = 7
 ANSWERED = ("ok", "blockers")
 RUN_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -1366,6 +1370,8 @@ def launch(args):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", name):
         raise ValueError("name must be 1-128 letters, digits, underscores or hyphens")
     parent, started = parent_identity(), time.monotonic()
+    if args.wait is None:
+        args.wait = max(0, CLAUDE_BUDGET - args.timeout)
     if parent["harness"] == "claude" and args.timeout + args.wait > CLAUDE_BUDGET:
         raise UsageError(f"--timeout {args.timeout:g} + --wait {args.wait:g} exceeds {CLAUDE_BUDGET} s; Claude Code can "
                          "stop background Bash at 7200 s")
@@ -1955,8 +1961,8 @@ LANE_HELP = {
 }
 EPILOG = f"""Launch one worker per background tool call. Claude Code can stop background Bash at 7200 s, so
 under it --timeout + --wait may not exceed {CLAUDE_BUDGET} s.
-Omit --timeout: the defaults ({DEFAULT_TIMEOUT} s, audit {AUDIT_TIMEOUT} s) fit over 99% of recorded runs; set it only for
-a step measured to need longer. The default --wait is {DEFAULT_WAIT} s.
+Omit --timeout: the default ({DEFAULT_TIMEOUT} s) fits over 99% of recorded runs; set it only for a step measured to need
+longer. --wait defaults to what --timeout leaves of {CLAUDE_BUDGET} s.
 Shared slots by provider ({", ".join(f"{pool} {size}" for pool, size in SLOTS.items())}).
 Cloud lanes can search and fetch public sources. Codex and Neon commands have web access by default.
 Local lanes reach only the model relay.
@@ -1990,10 +1996,10 @@ def parse(argv):
         add[lane] = lanes_parser.add_argument
     for lane in ("astra", "neon", "local", "ask", "audit"):
         add[lane]("--repo", required=lane != "ask", help="default: the current directory" if lane == "ask" else None)
-        add[lane]("--timeout", type=positive, default=AUDIT_TIMEOUT if lane == "audit" else DEFAULT_TIMEOUT,
+        add[lane]("--timeout", type=positive, default=DEFAULT_TIMEOUT,
                   help="time limit in seconds (default: %(default)s)")
-        add[lane]("--wait", type=seconds, default=DEFAULT_WAIT,
-                  help="seconds to queue for a free slot before exit 75 (0: fail at once)")
+        add[lane]("--wait", type=seconds, default=None,
+                  help=f"seconds to queue for a free slot before exit 75 (0: fail at once; default: {CLAUDE_BUDGET} less --timeout)")
         add[lane]("--first", action="store_true", help="take the next free slot ahead of the queue (release reviews only)")
         if lane != "local":
             add[lane]("--ignore-quota", action="store_true", help="skip the cloud quota check")
@@ -2026,7 +2032,7 @@ def parse(argv):
     add["accept"]("run", metavar="ID")
     add["accept"]("--into", metavar="DIR", help="target Git worktree (default: the recorded repository)")
     add["accept"]("--no-check", action="store_true", help="skip repo-check")
-    add["accept"]("--check-timeout", type=positive, default=900, metavar="SECONDS", help="default: 900")
+    add["accept"]("--check-timeout", type=positive, default=DEFAULT_TIMEOUT, metavar="SECONDS", help="default: %(default)s")
     add["accept"]("--keep", action="store_true", help="keep the worker's worktree after success")
     args = parser.parse_args(argv)
     if args.lane == "ask" and args.net and args.model != "neon":

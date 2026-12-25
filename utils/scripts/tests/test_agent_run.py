@@ -316,6 +316,7 @@ def test_codex_must_have_run_under_the_requested_sandbox(world, plan):
 
 @pytest.mark.parametrize("lane, plan, error", [
     ("ask astra", {"fails": "usage limit reached", "exit": 1, "only": None}, "usage limit reached"),
+    ("ask opus", {"fails": "usage limit reached", "exit": 1}, "usage limit reached"),
     ("ask neon", {"fails": "interrupted", "exit": 1}, "interrupted"),
     ("ask astra", {"raw": "", "stderr": "boom: no such profile", "exit": 2}, "boom: no such profile"),
     ("ask neon", {"raw": "", "exit": 3}, "the harness exited 3")])
@@ -323,6 +324,11 @@ def test_a_failed_harness_says_why(world, lane, plan, error):
     done = world.launch(lane, plan)
     assert done.returncode == 1 and done.meta["state"] == "failed" and error in done.meta["error"]
     assert f"error: {done.meta['error']}" in done.stdout
+
+
+def test_a_job_the_plan_cut_short_is_never_clean(world):
+    done = world.launch("ask opus", {"fails": "usage limit reached"})  # with an answer and a clean exit
+    assert done.returncode == 1 and done.meta["state"] == "unverified" and "result:" not in done.stdout
 
 
 def test_blockers_are_reported_and_are_not_success(world):
@@ -533,6 +539,9 @@ def test_a_killed_guard_leaves_no_process(world):
 
 # Admission
 
+CLOUD_SLOTS = max(10, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (6 << 30))
+
+
 def hold(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     file = open(path, "w")
@@ -540,8 +549,8 @@ def hold(path):
     return file
 
 
-@pytest.mark.parametrize("lane, names", [("ask luna", [f"cloud-{i}" for i in range(3)]),
-                                         ("ask opus", [f"claude-{i}" for i in range(6)]), ("neon", [f"agy-{i}" for i in range(10)])])
+@pytest.mark.parametrize("lane, names", [("ask luna", [f"cloud-{i}" for i in range(CLOUD_SLOTS)]),
+                                         ("ask opus", [f"claude-{i}" for i in range(CLOUD_SLOTS)]), ("neon", [f"agy-{i}" for i in range(CLOUD_SLOTS)])])
 def test_each_provider_has_its_slots(world, lane, names):
     held = [hold(world.runs / ".slots" / f"{name}.lock") for name in names]
     done = world.launch(lane, {}, "--wait", "0")
@@ -552,7 +561,7 @@ def test_each_provider_has_its_slots(world, lane, names):
 
 
 def test_a_launch_waits_for_a_slot(world):
-    held = [hold(world.runs / f".slots/cloud-{index}.lock") for index in range(3)]
+    held = [hold(world.runs / f".slots/cloud-{index}.lock") for index in range(CLOUD_SLOTS)]
     threading.Timer(0.7, held[1].close).start()
     done = world.launch("ask luna", {}, "--wait", "30")
     assert done.returncode == 0 and "queued for a codex slot" in done.stderr
@@ -570,8 +579,8 @@ def test_a_release_review_goes_ahead_of_the_queue(world):
 
 def test_quota(world):
     later = time.time() + 3600
-    spent = {"FAKE_QUOTA": json.dumps({"codex": {"seven_day": 95, "seven_day_resets_at": later}, "agy": {
-        "gemini": {"seven_day": 5, "five_hour": 91, "five_hour_resets_at": later}}})}
+    spent = {"FAKE_QUOTA": json.dumps({"codex": {"seven_day": 95.1, "seven_day_resets_at": later}, "agy": {
+        "gemini": {"seven_day": 5, "five_hour": 96, "five_hour_resets_at": later}}})}
     for lane in ("ask luna", "neon"):
         done = world.launch(lane, {}, **spent)
         assert done.returncode == 77 and done.meta is None and "--ignore-quota" in done.stderr
@@ -580,7 +589,7 @@ def test_quota(world):
     for unknown in ("", "[]", '{"codex": {"seven_day": 99, "stale": true}}', '{"codex": {"seven_day": 99, "seven_day_resets_at": 5}}'):
         done = world.launch("ask luna", {}, FAKE_QUOTA=unknown)
         assert done.returncode == 0 and "quota is unknown for codex" in done.stderr
-    assert world.launch("ask luna", {}, FAKE_QUOTA='{"codex": {"seven_day": 90}}').returncode == 0
+    assert world.launch("ask luna", {}, FAKE_QUOTA='{"codex": {"seven_day": 95}}').returncode == 0
 
 
 def test_agy_without_a_sign_in_fails_before_quota(world):
@@ -595,7 +604,7 @@ def test_agy_without_a_sign_in_fails_before_quota(world):
     (["ask", "--model", "opus", "--brief", "b"], {"AGENT_LOCAL_ONLY": "1"}, 3, "refuses cloud"),
     (["ask", "--model", "astra", "--net", "--brief", "b"], {}, 2, "requires --model neon"),
     (["ask", "--model", "sol", "--brief", "b"], {}, 2, "invalid choice"),
-    (["ask", "--model", "luna", "--brief", "b", "--timeout", "6000"], {"CLAUDE_CODE_SESSION_ID": "s"}, 2, "exceeds 7000"),
+    (["ask", "--model", "luna", "--brief", "b", "--timeout", "6000", "--wait", "1200"], {"CLAUDE_CODE_SESSION_ID": "s"}, 2, "exceeds 7000"),
     (["ask", "--model", "luna", "--brief", "missing"], {}, 1, "missing"),
     (["ask", "--model", "luna", "--brief", "b", "--name", "a/b"], {}, 1, "name must be"),
     (["neon", "--repo", ".", "--brief", "b", "--timeout", "0"], {}, 2, "more than zero"),

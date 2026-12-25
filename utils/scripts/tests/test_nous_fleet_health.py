@@ -226,3 +226,12 @@ def test_refresh_mails_low_disks_only(setup, monkeypatch, capsys):
     run.side_effect = OSError
     assert main(["--refresh"]) == 1
     assert "disk alert not sent" in capsys.readouterr().err
+
+
+def test_low_main_disk_starts_the_cleanup(setup, monkeypatch):
+    monkeypatch.setitem(env, "local_checks", lambda now, bad, missing: bad.append("/ below 25 GiB free"))
+    run = Mock()
+    monkeypatch.setattr(env["subprocess"], "run", run)
+    main(["--refresh"])
+    assert run.call_args_list[0].args[0] == ["systemctl", "--user", "start", "--no-block", "nous-disk-hygiene.service"]
+    assert "disk-low-:1d" in run.call_args_list[1].args[0]

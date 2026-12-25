@@ -9,5 +9,7 @@ Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bi
 Environment=NOUS_DISK_HYGIENE_BUILDS=/srv/models/.kinfolio-build
 # Remove this line once the first real list has been read.
 Environment=NOUS_DISK_HYGIENE_BUILDS_LIST_ONLY=1
+Environment=NOUS_DISK_HYGIENE_SCRATCH=/tmp/claude-1000:%h/.t3/worktrees
+Environment=NOUS_DISK_HYGIENE_QUEUE=/srv/workspaces/media/kinfolio/oversight/.suite
 Nice=19
 IOSchedulingClass=idle

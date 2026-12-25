@@ -219,14 +219,23 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
        in `/srv/workspaces/media`, not council state)
     3. `/srv/models/.kinfolio-build/*`: Cargo target folders idle >3 d lose
        `debug|release/{.fingerprint,incremental,build,deps}`. Built programs,
-       checkouts, `repo-target`, `release-target`, `product`, `aside` and any
-       folder holding a `.keep` file stay. Stops while a Kinfolio check or
+       checkouts, `repo-target`, `release-target`, `product`, `aside`,
+       `side`, `spread` and any folder holding a `.keep` file stay. Stops while a Kinfolio check or
        release holds its lock. Undo is the next `cargo build`.
-    4. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
+       Never a target whose checkout a process works in or a job waits for
+       (`NOUS_DISK_HYGIENE_QUEUE`). Linked, shared targets are resolved first.
+    4. The same for target folders idle >1 d in agent scratch (`/tmp/claude-1000`)
+       and `~/.t3/worktrees`. `CLEARED.txt` is left in each cleared folder.
+    5. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
        stamp in `~/.local/state/nous-disk-hygiene/`; skips without stamping if
        the cache lock is busy so it retries next day)
   - Low space: hourly `nous-fleet-health --refresh` mails once a day per part
-    below its limit (`/` 15, `/srv/models` 135, `/srv/workspaces` 60 GiB).
+    below its limit (`/` 25, `/srv/models` 135, `/srv/workspaces` 60 GiB).
+    Under 25 GiB on `/` it also starts `nous-disk-hygiene` at once.
+  - Agent session records (grow up to 20 GB a day, screenshots are stored as
+    text): `~/.claude/projects` is a bind mount (fstab) of
+    `/srv/workspaces/home-tux/.claude/projects`, zstd-compressed.
+    `~/.omp/agent/sessions` is a link to the same place.
   - Cold folders: `nous-cold put|get|list` (host-local) keeps encrypted copies
     in the private R2 bucket `nous-cold`. A `MOVED-TO-R2.md` marks each one.
   - journald (`/etc/systemd/journald.conf.d/99-nous-disk-guard.conf`):

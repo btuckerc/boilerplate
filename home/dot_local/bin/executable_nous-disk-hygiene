@@ -26,8 +26,9 @@ import time
 DAY = 86400
 COUNCIL_TREE_MAX_AGE_DAYS = 3
 BUILD_MAX_IDLE_DAYS = 3
+SCRATCH_BUILD_MAX_IDLE_DAYS = 1
 # Shared by many threads, so idle time says little about who needs them next.
-BUILD_KEEP = {"repo-target", "release-target", "product", "aside"}
+BUILD_KEEP = {"repo-target", "release-target", "product", "aside", "side", "spread"}
 # Fingerprints go first: an interrupted cleanup then costs a rebuild, not a broken one.
 BUILD_PARTS = (".fingerprint", "incremental", "build", "deps")
 CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
@@ -481,6 +482,10 @@ def _clear_profile(
             if not dry_run:
                 shutil.rmtree(part, dir_fd=fd)
             record_item(res, str(path / part), size, dry_run)
+        if not dry_run:
+            note = os.open("CLEARED.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+            with os.fdopen(note, "w") as out:
+                out.write("nous-disk-hygiene cleared the compiler files here. Run cargo build before using this folder.\n")
     finally:
         for lock in locks:
             os.close(lock)
@@ -502,15 +507,63 @@ def release_running(lock: Path) -> bool:
         os.close(fd)
 
 
+def busy_targets(proc_root: Path | str, queue: Path | None) -> set[str]:
+    """Real target folders of every checkout a process works in or a Kinfolio job waits for.
+
+    Several checkouts can link to one target, so each is resolved. An unreadable queue raises:
+    then nobody knows which folders are waiting, and nothing may be cleared.
+    """
+    places: set[str] = set()
+    for pid in os.listdir(proc_root):
+        if pid.isdigit():
+            with contextlib.suppress(OSError):
+                places.add(os.readlink(os.path.join(proc_root, pid, "cwd")))
+    if queue is not None:
+        for name in os.listdir(queue / "away/wait"):
+            with contextlib.suppress(FileNotFoundError):
+                text = (queue / "away/wait" / name).read_text(encoding="utf-8", errors="surrogateescape")
+                places.add(text.split(" -- ", 1)[0].strip())
+    checkouts = {str(p) for place in places if place.startswith("/") for p in (Path(place), *Path(place).parents)}
+    return {os.path.realpath(p) for c in checkouts for p in (c, os.path.join(c, "target"))} - {"/"}
+
+
+def _clear_target(
+    root: Path, parts: tuple[str, ...], cutoff: float, in_use: InUseIndex, busy: set[str],
+    dry_run: bool, res: StepResult,
+) -> None:
+    """Clear one idle Cargo target folder below root. A .keep file opts it out."""
+    target = root.joinpath(*parts)
+    try:
+        with open_dir_nofollow(root, parts) as (fd, dev):
+            entries = set(os.listdir(fd))
+            if not entries & {"CACHEDIR.TAG", ".rustc_info.json"} or entries & {".keep", ".git"}:
+                return
+            if os.path.realpath(target) in busy:
+                res.skipped_open += 1
+                return
+            profiles = sorted(entries & {"debug", "release"})
+            odd = [p for q in profiles for p in (Path(q), *(Path(q) / part for part in BUILD_PARTS))
+                   if (target / p).is_symlink()]
+            if odd:
+                print(f"[{res.name}] skipped {target}: {odd[0]} is a link")
+                return
+            for profile in profiles:
+                _clear_profile(target / profile, fd, profile, dev, cutoff, in_use, dry_run, res)
+    except NotADirectoryError:
+        return
+    except OSError as exc:
+        res.failed = True
+        print(f"[{res.name}] failed on {target}: {exc}", file=sys.stderr)
+
+
 def step_builds(
-    root: Path | None, now: float, in_use: InUseIndex, dry_run: bool, release_lock: Path,
+    root: Path | None, now: float, in_use: InUseIndex, dry_run: bool, release_lock: Path, busy: set[str],
 ) -> StepResult:
-    """Clear idle Cargo target folders directly under root. A .keep file opts a folder out."""
+    """Clear idle Cargo target folders directly under root."""
     res = StepResult("builds")
     if root is None or not root.is_dir():
         res.note = "skipped (no build dir)"
         return res
-    cutoff = now - BUILD_MAX_IDLE_DAYS * DAY
     for name in sorted(os.listdir(root)):
         if name in BUILD_KEEP:
             continue
@@ -520,24 +573,23 @@ def step_builds(
         if (root / name).is_symlink():
             print(f"[builds] skipped {root / name}: it is a link")
             continue
-        try:
-            with open_dir_nofollow(root, (name,)) as (fd, dev):
-                entries = set(os.listdir(fd))
-                if not entries & {"CACHEDIR.TAG", ".rustc_info.json"} or entries & {".keep", ".git"}:
-                    continue
-                profiles = sorted(entries & {"debug", "release"})
-                odd = [p for q in profiles for p in (Path(q), *(Path(q) / part for part in BUILD_PARTS))
-                       if (root / name / p).is_symlink()]
-                if odd:
-                    print(f"[builds] skipped {root / name}: {odd[0]} is a link")
-                    continue
-                for profile in profiles:
-                    _clear_profile(root / name / profile, fd, profile, dev, cutoff, in_use, dry_run, res)
-        except NotADirectoryError:
-            continue
-        except OSError as exc:
-            res.failed = True
-            print(f"[builds] failed on {root / name}: {exc}", file=sys.stderr)
+        _clear_target(root, (name,), now - BUILD_MAX_IDLE_DAYS * DAY, in_use, busy, dry_run, res)
+    return res
+
+
+def step_scratch_builds(
+    roots: list[Path], now: float, in_use: InUseIndex, dry_run: bool, busy: set[str],
+) -> StepResult:
+    """Clear idle Cargo target folders anywhere below roots (agent scratch and checkouts). Never follows links."""
+    res = StepResult("scratch-builds")
+    for root in roots:
+        for here, dirs, files in os.walk(root):
+            if ".rustc_info.json" in files:
+                dirs[:] = []
+                _clear_target(root, Path(here).relative_to(root).parts, now - SCRATCH_BUILD_MAX_IDLE_DAYS * DAY,
+                              in_use, busy, dry_run, res)
+            else:
+                dirs[:] = [d for d in dirs if d not in (".git", "node_modules")]
     return res
 
 
@@ -651,12 +703,19 @@ def run_all(
     builds = os.environ.get("NOUS_DISK_HYGIENE_BUILDS")
     builds_dry = dry_run or os.environ.get("NOUS_DISK_HYGIENE_BUILDS_LIST_ONLY") == "1"
     release_lock = home / ".cache/kinfolio-release/lock"
+    scratch = [Path(p) for p in os.environ.get("NOUS_DISK_HYGIENE_SCRATCH", "").split(":") if p]
+    queue = os.environ.get("NOUS_DISK_HYGIENE_QUEUE")
+
+    def busy() -> set[str]:
+        return busy_targets(proc_root, Path(queue) if queue else None)
+
 
     steps = [
         ("agent-run-gc", lambda: step_agent_run_gc(dry_run)),
         ("council", lambda: step_council(council_dir, now, InUseIndex.scan(proc_root), dry_run)),
         ("builds", lambda: step_builds(
-            Path(builds) if builds else None, now, InUseIndex.scan(proc_root), builds_dry, release_lock)),
+            Path(builds) if builds else None, now, InUseIndex.scan(proc_root), builds_dry, release_lock, busy())),
+        ("scratch-builds", lambda: step_scratch_builds(scratch, now, InUseIndex.scan(proc_root), dry_run, busy())),
         ("uv-cache", lambda: step_uv_cache(home, cache_home, stamp_dir, now, dry_run)),
     ]
 

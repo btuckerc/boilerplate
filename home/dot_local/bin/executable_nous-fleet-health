@@ -185,7 +185,7 @@ def job_checks(records, now, faults, unknown):
 
 
 def local_checks(now, faults, unknown):
-    for mount, limit in (("/", 15), ("/srv/models", 135), ("/srv/workspaces", 60)):
+    for mount, limit in (("/", 25), ("/srv/models", 135), ("/srv/workspaces", 60)):
         try:
             if not os.path.ismount(mount):
                 faults.append(f"{mount} unmounted")
@@ -228,6 +228,9 @@ def alert(faults):
             continue
         mount = fault.split()[0]
         try:
+            if mount == "/":  # Clean up now, not at 03:30. Releases stop at 10 GiB.
+                subprocess.run(["systemctl", "--user", "start", "--no-block", "nous-disk-hygiene.service"],
+                               check=True, timeout=10, capture_output=True)
             free = shutil.disk_usage(mount).free / 2**30
             subprocess.run([Path.home() / ".local/bin/alert-mail", "--once-per", f"disk-low{mount.replace('/', '-')}:1d",
                             f"nous disk low: {fault}"], text=True, check=True, timeout=40, capture_output=True,

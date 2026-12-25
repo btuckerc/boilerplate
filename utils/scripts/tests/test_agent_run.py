@@ -541,7 +541,7 @@ def hold(path):
 
 
 @pytest.mark.parametrize("lane, names", [("ask luna", [f"cloud-{i}" for i in range(3)]),
-                                         ("ask opus", ["claude-0", "claude-1"]), ("neon", [f"agy-{i}" for i in range(10)])])
+                                         ("ask opus", [f"claude-{i}" for i in range(6)]), ("neon", [f"agy-{i}" for i in range(10)])])
 def test_each_provider_has_its_slots(world, lane, names):
     held = [hold(world.runs / ".slots" / f"{name}.lock") for name in names]
     done = world.launch(lane, {}, "--wait", "0")
@@ -556,6 +556,16 @@ def test_a_launch_waits_for_a_slot(world):
     threading.Timer(0.7, held[1].close).start()
     done = world.launch("ask luna", {}, "--wait", "30")
     assert done.returncode == 0 and "queued for a codex slot" in done.stderr
+
+
+def test_a_release_review_goes_ahead_of_the_queue(world):
+    slots = world.runs / ".slots"
+    waiting = hold(slots / "codex-first-1.lock")  # a live --first launch in the queue
+    assert world.launch("ask luna", {}, "--wait", "0").returncode == 75
+    assert world.launch("ask luna", {}, "--wait", "0", "--first").returncode == 0
+    waiting.close()  # that launch ended without tidying up
+    assert world.launch("ask luna", {}, "--wait", "0").returncode == 0
+    assert not list(slots.glob("*-first-*"))
 
 
 def test_quota(world):

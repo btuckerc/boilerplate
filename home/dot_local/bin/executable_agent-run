@@ -122,7 +122,7 @@ MODELS = {
 }
 AUDIT_MODELS = ("astra",)
 WORKER_LANES = ("astra", "neon", "local")  # each returns result.patch from its own worktree
-SLOTS = {"codex": 3, "claude": 2, "agy": 10, "local": 4}
+SLOTS = {"codex": 3, "claude": 6, "agy": 10, "local": 4}
 DEFAULT_TIMEOUT, AUDIT_TIMEOUT, DEFAULT_WAIT = 1800, 3600, 1200
 CLAUDE_BUDGET = 7000  # Claude Code can stop a background Bash call at 7200 s
 QUOTA_LIMIT = 90
@@ -1189,14 +1189,33 @@ def load_run(name, *, persist=True):
     return run, settle_abandoned(run, read_json(run / "meta.json"), persist=persist)
 
 
-def take_slot(pool, wait):
-    """A held slot lock, or None. Codex keeps its first lock name."""
+def first_waits(folder, pool):
+    """Whether a live --first launch is queued. A marker nobody holds was left by one that ended."""
+    for path in folder.glob(f"{pool}-first-*.lock"):
+        if not (left := lock(path)):
+            return True
+        path.unlink(missing_ok=True)
+        left.close()
+    return False
+
+
+def take_slot(pool, wait, first=False):
+    """A held slot lock, or None. Codex keeps its first lock name. Others stand back while a --first launch waits."""
     folder = state_home() / ".slots"
     folder.mkdir(parents=True, exist_ok=True)
+    marker = lock(folder / f"{pool}-first-{os.getpid()}.lock") if first else None
+    try:
+        return queue_slot(folder, pool, wait, first)
+    finally:
+        if marker:
+            marker.close()
+
+
+def queue_slot(folder, pool, wait, first):
     began = time.monotonic()
     end, queued, due = began + wait, False, began + PROGRESS_EVERY
     while True:
-        for index in range(SLOTS[pool]):
+        for index in range(SLOTS[pool]) if first or not first_waits(folder, pool) else ():
             if slot := lock(folder / f"{'cloud' if pool == 'codex' else pool}-{index}.lock"):
                 return slot
         if (left := end - time.monotonic()) <= 0:
@@ -1357,7 +1376,7 @@ def launch(args):
     if ask_quota and quota_spent(pool):
         return 77
     queued = time.monotonic()
-    slot = take_slot(pool, args.wait)
+    slot = take_slot(pool, args.wait, args.first)
     if slot is None:
         print(f"agent-run: all {pool} slots busy ({SLOTS[pool]} in use)", file=sys.stderr)
         return 75
@@ -1975,6 +1994,7 @@ def parse(argv):
                   help="time limit in seconds (default: %(default)s)")
         add[lane]("--wait", type=seconds, default=DEFAULT_WAIT,
                   help="seconds to queue for a free slot before exit 75 (0: fail at once)")
+        add[lane]("--first", action="store_true", help="take the next free slot ahead of the queue (release reviews only)")
         if lane != "local":
             add[lane]("--ignore-quota", action="store_true", help="skip the cloud quota check")
         if lane != "audit":

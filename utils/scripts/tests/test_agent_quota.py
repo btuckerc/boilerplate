@@ -65,6 +65,28 @@ def test_quota_missing_stale_and_reset(tmp_path):
     assert snapshot["seven_day"] == 12 and snapshot["stale"] is True
 
 
+def test_claude_usage_comes_from_the_newest_job_or_status_line(tmp_path):
+    now = 2_000_000_000
+    def job(name, share, at, **window):
+        run = tmp_path / "runs" / name
+        run.mkdir(parents=True)
+        (run / "events.jsonl").write_text('{"type":"system"}\ntorn "rate_limit_event"\n' + json.dumps(
+            {"type": "rate_limit_event", "written_at": quota.iso(at), "rate_limit_info": {"unifiedWindows": {
+                "seven_day": {"utilization": share, "resetsAt": now + 60, **window}}}}) + "\n")
+    snapshot = lambda: quota.claude_snapshot(tmp_path, now, tmp_path / "runs")
+    assert snapshot()["seven_day"] is None
+    job("20330518T010000-ask-a", 0.45, now - 100)
+    job("20330518T020000-ask-b", 0.44, now - 200)
+    job("20330518T030000-ask-c", "none", now - 1)
+    (tmp_path / "claude.json").write_text(json.dumps({"captured_at": now - 9999, "rate_limits": {
+        "seven_day": {"used_percentage": 3, "resets_at": now + 60}}}))
+    found = snapshot()
+    assert found["seven_day"] == 45 and not found["stale"] and found["seven_day_resets_at"] == quota.iso(now + 60)
+    (tmp_path / "claude.json").write_text(json.dumps({"captured_at": now - 1, "rate_limits": {
+        "seven_day": {"used_percentage": 46, "resets_at": now + 60}}}))
+    assert snapshot()["seven_day"] == 46
+
+
 def test_quota_reset_times_and_threshold_rounding(tmp_path, monkeypatch, capsys):
     now = 2_000_000_000
     assert quota.used(90.04) == 90.1 and quota.used(90) == 90 and quota.used(46) == 46

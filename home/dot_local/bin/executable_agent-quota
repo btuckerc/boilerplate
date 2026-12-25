@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Subscription quota used, in percent (as Claude Code and Codex show it). Claude and Codex come
-from local receipts only; Antigravity reports its Gemini pool through agy's print-mode /usage
-command (never with its token directly), which is skipped under AGENT_LOCAL_ONLY=1."""
+from local receipts only (Claude's from its status line or agent-run's transcripts, whichever is
+newer). Antigravity reports its Gemini pool through agy's print-mode /usage command (never with its
+token directly), which is skipped under AGENT_LOCAL_ONLY=1."""
 import argparse
 import datetime as dt
 import heapq
@@ -50,10 +51,44 @@ def stale(captured_at, resets_at=None, now=None):
     return captured is None or now - captured > 6 * 3600 or (resets is not None and now >= resets)
 
 
-def claude_snapshot(home, now):
+def claude_run_reading(runs):
+    """The newest weekly figure Claude Code reported to an agent-run job, in the status line's shape."""
+    best = {}
+    names = heapq.nlargest(20, (p.name for p in Path(runs).glob("*-ask-*")))  # names start with the launch time
+    for path in (Path(runs, name, "events.jsonl") for name in names):
+        try:
+            with path.open("rb") as src:
+                for line in src:
+                    if b'"rate_limit_event"' not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                        if event.get("type") != "rate_limit_event":
+                            continue
+                        window = event["rate_limit_info"]["unifiedWindows"]["seven_day"]
+                        share, captured = window["utilization"], event["written_at"]
+                        if used(share * 100) is None or timestamp(captured) is None:
+                            continue
+                    except (ValueError, TypeError, LookupError, AttributeError, RecursionError):
+                        continue
+                    if not best or timestamp(captured) > timestamp(best["captured_at"]):
+                        best = {"captured_at": captured, "rate_limits": {"seven_day": {
+                            "used_percentage": share * 100, "resets_at": window.get("resetsAt")}}}
+        except OSError:
+            continue
+    return best
+
+
+def claude_snapshot(home, now, runs=None):
     out = {"seven_day": None, "seven_day_resets_at": None, "stale": False, "captured_at": None}
     try:
         data = json.loads((Path(home) / "claude.json").read_text())
+    except (OSError, ValueError):
+        data = {}
+    try:
+        reading = claude_run_reading(runs) if runs else {}
+        if reading and timestamp(reading["captured_at"]) > (timestamp(data.get("captured_at")) or 0):
+            data = reading
         out["captured_at"] = data.get("captured_at")
         window = (data.get("rate_limits") or {}).get("seven_day") or {}
         out["seven_day"] = used(window.get("used_percentage"))
@@ -220,7 +255,8 @@ def main(argv=None):
     data = {}
     quota_home = Path(os.environ.get("AGENT_QUOTA_HOME", "~/.local/state/agent-quota")).expanduser()
     if args.pool in (None, "claude"):
-        data["claude"] = claude_snapshot(quota_home, now)
+        data["claude"] = claude_snapshot(
+            quota_home, now, Path(os.environ.get("AGENT_RUN_HOME") or "~/.local/state/agent-runs").expanduser())
     if args.pool in (None, "codex"):
         codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
         data["codex"] = codex_snapshot(codex_home, now, quota_home / "codex-readings-v1.json")

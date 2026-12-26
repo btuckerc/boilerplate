@@ -185,7 +185,7 @@ def job_checks(records, now, faults, unknown):
 
 
 def local_checks(now, faults, unknown):
-    for mount, limit in (("/", 25), ("/srv/models", 135), ("/srv/workspaces", 60)):
+    for mount, limit in (("/", 25), ("/srv/models", 110), ("/srv/workspaces", 60)):
         try:
             if not os.path.ismount(mount):
                 faults.append(f"{mount} unmounted")

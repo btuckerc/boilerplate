@@ -150,7 +150,7 @@ def test_local_probes_and_thresholds(tmp_path, monkeypatch):
     source.write_text(stamp(27))
     monkeypatch.setitem(env, "VISION", tmp_path)
     monkeypatch.setattr(env["os"].path, "ismount", lambda p: True)
-    monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=135 * 2**30))
+    monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=110 * 2**30))
     state = SimpleNamespace(stdout="active\ninactive\ninactive\n")
     monkeypatch.setattr(env["subprocess"], "run", lambda *a, **kw: state)
     def fetch(url, timeout):
@@ -163,7 +163,7 @@ def test_local_probes_and_thresholds(tmp_path, monkeypatch):
     assert not bad and not missing
     source.write_text(stamp(28))
     monkeypatch.setattr(env["os"].path, "ismount", lambda p: p != "/srv/workspaces")
-    monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=134 * 2**30))
+    monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=109 * 2**30))
     state.stdout = "inactive\nactive\ninactive\n"
     fetch = Mock(side_effect=OSError)
     monkeypatch.setitem(env, "urlopen", fetch)
@@ -212,7 +212,7 @@ def test_remote_inference_preserves_coverage_and_uses_cache(setup, outcome, caps
 
 
 def test_refresh_mails_low_disks_only(setup, monkeypatch, capsys):
-    low = "/srv/models below 135 GiB free"
+    low = "/srv/models below 110 GiB free"
     monkeypatch.setitem(env, "local_checks", lambda now, bad, missing: bad.extend([low, "/ unmounted", "llama.service inactive"]))
     monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=100 * 2**30))
     run = Mock()
@@ -239,7 +239,7 @@ def test_low_main_disk_starts_the_cleanup(setup, monkeypatch):
 
 @pytest.mark.parametrize("free, starts", [(99, True), (110, False)])
 def test_models_disk_starts_the_cleanup_below_100(setup, monkeypatch, free, starts):
-    monkeypatch.setitem(env, "local_checks", lambda now, bad, missing: bad.append("/srv/models below 135 GiB free"))
+    monkeypatch.setitem(env, "local_checks", lambda now, bad, missing: bad.append("/srv/models below 110 GiB free"))
     monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=free * 2**30))
     run = Mock()
     monkeypatch.setattr(env["subprocess"], "run", run)

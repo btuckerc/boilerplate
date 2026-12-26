@@ -233,7 +233,7 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
        stamp in `~/.local/state/nous-disk-hygiene/`; skips without stamping if
        the cache lock is busy so it retries next day)
   - Low space: hourly `nous-fleet-health --refresh` mails once a day per part
-    below its limit (`/` 25, `/srv/models` 135, `/srv/workspaces` 60 GiB).
+    below its limit (`/` 25, `/srv/models` 110, `/srv/workspaces` 60 GiB).
     Under 25 GiB on `/` or 100 on `/srv/models` it also starts
     `nous-disk-hygiene` at once.
   - Agent session records (grow up to 20 GB a day, screenshots are stored as

@@ -3,6 +3,10 @@
 
 The scanner deliberately consumes only token metadata and never emits session
 or message contents.  It is tolerant of a log currently being appended to.
+
+For files of at least 1 MiB, try ~/.local/bin/hearth-transcripts and fall
+back to Python on failure. Set HEARTH_TRANSCRIPTS to an absolute executable
+path to override the reader, or to an empty string to disable it.
 """
 from __future__ import annotations
 
@@ -10,9 +14,11 @@ import argparse
 import datetime as _dt
 import json
 import math
+import os
 from pathlib import Path
+import subprocess
 import sys
-from typing import Any, Iterable
+from typing import Any, Iterable, TextIO
 
 
 def _number(value: Any) -> int:
@@ -87,6 +93,79 @@ def _session_files(homes: Iterable[Path]) -> list[Path]:
     return sorted(found)
 
 
+_AUDIT_MODE = "codex-audit-v2"
+_MIN_READER_BYTES = 1024 * 1024
+
+
+def _parse(line: str) -> dict[str, Any] | None:
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return None  # counted separately from valid non-object JSON
+    return record if isinstance(record, dict) else {}
+
+
+def _projected_rows(stream: TextIO, binary: str, size: int) -> list:
+    """Validate the whole projection before it can affect cross-file deduplication."""
+    raw = subprocess.check_output(
+        [binary], stdin=stream, stderr=subprocess.DEVNULL, env={"HEARTH_REPORT": _AUDIT_MODE},
+    )
+    if os.lseek(stream.fileno(), 0, os.SEEK_CUR) != size:
+        raise ValueError("reader did not consume the complete log")
+    document = json.loads(raw)
+    if not isinstance(document, dict) or document.keys() != {_AUDIT_MODE}:
+        raise ValueError("unexpected transcript protocol")
+    rows = document[_AUDIT_MODE]
+    if not isinstance(rows, list):
+        raise ValueError("expected transcript rows")
+    last = -1
+    for row in rows:
+        if isinstance(row, dict) and row.keys() == {"check"}:
+            # The helper leaves uncommon schemas and malformed lines to Python.
+            offset = row["check"]
+            if type(offset) is not int or not last < offset < size:
+                raise ValueError("invalid transcript offset")
+            if offset and os.pread(stream.fileno(), 1, offset - 1) != b"\n":
+                raise ValueError("offset inside a record")
+            last = offset
+            continue
+        if (not isinstance(row, list) or len(row) != 7
+                or not isinstance(row[0], str) or not isinstance(row[1], str)
+                or any(x is not None and not isinstance(x, str) for x in row[2:6])):
+            raise ValueError("invalid transcript metadata")
+        usage = row[6]
+        if usage is not None and (not isinstance(usage, list) or len(usage) != 4
+                                  or any(type(x) is not int or not 0 <= x < 2**64 for x in usage)):
+            raise ValueError("invalid token counts")
+    if os.fstat(stream.fileno()).st_size != size:
+        raise ValueError("log changed while projecting")
+    return rows
+
+
+def _records(stream: TextIO, binary: str | None) -> Iterable[dict[str, Any] | None]:
+    size = os.fstat(stream.fileno()).st_size
+    if binary and size >= _MIN_READER_BYTES:
+        try:
+            rows = _projected_rows(stream, binary, size)
+        except (OSError, subprocess.CalledProcessError, ValueError, RecursionError):
+            stream.seek(0)
+        else:
+            for row in rows:
+                if isinstance(row, dict):
+                    # Keep only offsets in memory, even for large tool results.
+                    stream.seek(row["check"])
+                    yield _parse(stream.readline())
+                    continue
+                stamp, kind, subtype, rid, model, effort, counts = row
+                payload = {"type": subtype, "response_id": rid, "model": model, "effort": effort}
+                if counts is not None:
+                    payload["usage"] = dict(zip(("input", "cached", "output", "reasoning"), counts))
+                yield {"timestamp": stamp, "type": kind, "payload": payload}
+            return
+    for line in stream:
+        yield _parse(line)
+
+
 def scan(homes: Iterable[Path], days: int = 14, now: _dt.datetime | None = None) -> dict[str, Any]:
     now = now or _dt.datetime.now(_dt.timezone.utc)
     cutoff = now - _dt.timedelta(days=max(0, days))
@@ -99,6 +178,9 @@ def scan(homes: Iterable[Path], days: int = 14, now: _dt.datetime | None = None)
     legacy_files: set[Path] = set()
     usage_files: set[Path] = set()
 
+    binary = os.environ.get("HEARTH_TRANSCRIPTS", str(Path.home() / ".local/bin/hearth-transcripts"))
+    if not (os.path.isabs(binary) and os.access(binary, os.X_OK)):
+        binary = None
     for filename in _session_files(homes):
         source_files += 1
         context: dict[str, Any] = {}
@@ -107,13 +189,9 @@ def scan(homes: Iterable[Path], days: int = 14, now: _dt.datetime | None = None)
         except OSError:
             continue
         with stream:
-            for line in stream:
-                try:
-                    record = json.loads(line)
-                except (json.JSONDecodeError, UnicodeDecodeError):
+            for record in _records(stream, binary):
+                if record is None:
                     malformed += 1
-                    continue
-                if not isinstance(record, dict):
                     continue
                 timestamp = _timestamp(record.get("timestamp") or record.get("created_at") or _payload(record).get("timestamp"))
                 if timestamp is None or timestamp > now:

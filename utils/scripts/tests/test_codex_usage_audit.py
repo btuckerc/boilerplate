@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -110,3 +111,102 @@ def test_model_source_ambiguity_is_reported(tmp_path):
     report = audit.scan([_write(tmp_path, records)], now=now)
     assert report["source_counts"]["model"] == {"unknown": 1}
     assert report["models"]["unknown"]["effort_counts"] == {"unknown": 1}
+
+
+def test_projection_preserves_context_forks_coverage_and_partial_tail(tmp_path, monkeypatch):
+    now = datetime(2026, 9, 19, tzinfo=timezone.utc)
+    stamp = now.isoformat()
+    old = (now - timedelta(days=18)).isoformat()
+    records = [
+        _record("turn_context", old, model="example", effort="high"),
+        _record("response_item", stamp, "absent"),
+        _record("token_usage_record", stamp, "r1", usage={"input": 12, "cached": 3, "output": 9, "reasoning": 2}),
+        _record("token_usage_record", stamp, "r1", usage={"input": 999}),
+        _record("event_msg", stamp, type="token_count"),
+        _record("event_msg", stamp, event_type="compaction"),
+    ]
+    lines = [json.dumps(record) + "\r\n" for record in records]
+    data = "".join(lines).encode()
+    home = tmp_path / "home"
+    (home / "sessions").mkdir(parents=True)
+    path = home / "sessions/log.jsonl"
+    path.write_bytes(data + b'{"partial":')
+    monkeypatch.setenv("HEARTH_TRANSCRIPTS", "")
+    expected = audit.scan([home], now=now)
+    assert expected["malformed_lines"] == expected["compaction_events"] == 1
+    assert expected["models"]["example"]["input_tokens"] == 12
+
+    rows = [
+        [old, "turn_context", None, None, "example", "high", None],
+        [stamp, "response_item", None, "absent", None, None, None],
+        [stamp, "token_usage_record", None, "r1", None, None, [12, 3, 9, 2]],
+        [stamp, "token_usage_record", None, "r1", None, None, [999, 0, 0, 0]],
+        [stamp, "event_msg", "token_count", None, None, None, None],
+        {"check": len(data) - len(lines[-1])},
+        {"check": len(data)},
+    ]
+    calls = []
+
+    def read(args, *, stdin, env, **kwargs):
+        calls.append(args)
+        assert env["HEARTH_REPORT"] == "codex-audit-v2"
+        assert stdin.buffer.read() == data + b'{"partial":'
+        return json.dumps({"codex-audit-v2": rows}).encode()
+
+    monkeypatch.setenv("HEARTH_TRANSCRIPTS", str(MODULE_PATH.parent / "missing"))
+    monkeypatch.setattr(audit, "_MIN_READER_BYTES", 0)
+    assert audit.scan([home], now=now) == expected
+    monkeypatch.setenv("HEARTH_TRANSCRIPTS", sys.executable)
+    monkeypatch.setattr(audit.subprocess, "check_output", read)
+    with path.open() as stream:
+        assert audit._projected_rows(stream, sys.executable, path.stat().st_size) == rows
+    assert audit.scan([home], now=now) == expected
+    assert calls == [[sys.executable], [sys.executable]]
+
+
+def test_failed_projection_discards_all_rows_and_rewinds(tmp_path, monkeypatch):
+    now = datetime(2026, 9, 19, tzinfo=timezone.utc)
+    stamp = now.isoformat()
+    _write(tmp_path, [_record("token_usage_record", stamp, "r1", usage={"input": 11})])
+    monkeypatch.setenv("HEARTH_TRANSCRIPTS", sys.executable)
+    calls = []
+
+    def reader(args, *, stdin, **kwargs):
+        calls.append(stdin.read())
+        if result is None:
+            raise audit.subprocess.CalledProcessError(1, args)
+        return result
+
+    monkeypatch.setattr(audit.subprocess, "check_output", reader)
+    expected = audit.scan([tmp_path], now=now)
+    assert not calls  # avoid process startup for small logs
+    monkeypatch.setattr(audit, "_MIN_READER_BYTES", 0)
+    wrong = [stamp, "token_usage_record", None, "r1", None, None, [999, 0, 0, 0]]
+    failures = [None, b'{"codex-audit-v2":[', b'{"wrong-version":[]}', b'{"codex-audit-v2":null}']
+    for bad in ([], {"check": -1}, {"check": 1}, {"check": True},
+                wrong[:-1] + [[0, False, 1, 2]], wrong[:-1] + [[2**64, 0, 0, 0]]):
+        failures.append(json.dumps({"codex-audit-v2": [wrong, bad]}).encode())
+    for result in failures:
+        assert audit.scan([tmp_path], now=now) == expected
+    assert len(calls) == len(failures) and all(calls)
+
+    monkeypatch.setattr(audit.subprocess, "check_output", lambda *a, **kw: b'{"codex-audit-v2":[]}')
+    assert audit.scan([tmp_path], now=now) == expected
+
+
+def test_append_during_projection_replays_file(tmp_path, monkeypatch):
+    now = datetime(2026, 9, 19, tzinfo=timezone.utc)
+    _write(tmp_path, [_record("token_usage_record", now.isoformat(), "r1", usage={"input": 11})])
+
+    def reader(args, *, stdin, **kwargs):
+        stdin.read()
+        with open(stdin.name, "a") as log:
+            log.write('{"partial":')
+        return b'{"codex-audit-v2":[]}'
+
+    monkeypatch.setenv("HEARTH_TRANSCRIPTS", sys.executable)
+    monkeypatch.setattr(audit, "_MIN_READER_BYTES", 0)
+    monkeypatch.setattr(audit.subprocess, "check_output", reader)
+    report = audit.scan([tmp_path], now=now)
+    assert report["malformed_lines"] == 1
+    assert report["models"]["unknown"]["input_tokens"] == 11

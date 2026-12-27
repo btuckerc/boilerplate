@@ -54,13 +54,10 @@ according to the work. Do not add workers to a trivial task. When delegation is
 requested or appropriate under the receiving harness's rules, put the delegation
 instruction and explicit worker model and effort inside the copyable prompt.
 
-- For native Codex handoffs default to `gpt-6.3-astra` at `high` for the lead
-  and `medium` for its Astra subagents. Use `high` for difficult investigations
-  and substantive reviews. Honor explicit user choices.
-- Claude or agy leads delegate through `agent-run neon`, or `agent-run astra` for
-  high stakes or a failed Neon check. The lane fixes the effort. Default OMP uses
-  its `task` agent (Luna medium). An explicit user model or effort request goes
-  into the handoff verbatim and overrides these defaults.
+- Default to one pass. Use `gpt-6.3-astra` at `high` for native Codex leads and
+  workers. For delegated builds Claude and agy use `agent-run astra`. Default
+  OMP can use that lane for authorized isolated builds and `task` (Luna medium)
+  for native research. Preserve explicit model and effort requests verbatim.
 - Low effort is for read-only exploration. Reassign that worker at medium or
   higher before it edits or makes substantive design decisions.
 - Give workers complete outcomes with owned files/resources or read-only scope,

@@ -1942,9 +1942,9 @@ def gc_one(name, args):
 # Command line
 
 LANE_HELP = {
-    "astra": "gpt-6.3-astra (high), the strongest implementer, works in its own worktree and returns result.patch: for "
-             "substantial or design-heavy work, or a failed Neon check",
-    "neon": "gemini-4-neon-high, the default implementer, works in its own worktree in agy's native harness, runs the "
+    "astra": "gpt-6.3-astra (high), the default for delegated implementation, works in its own worktree and returns "
+             "result.patch",
+    "neon": "gemini-4-neon-high works in its own worktree in agy's native harness, runs the "
             "acceptance check itself and returns result.patch",
     "local": "the nous model implements in its own worktree (no process execution) and returns result.patch: zero-cloud "
              "work only (low success record). Its evidence is worker-writable, not independent attestation",

@@ -8,8 +8,9 @@ rewriting the drafting workflow. User choices override these defaults.
 
 | Candidate | Useful starting role | Effort guidance |
 | --- | --- | --- |
-| Neon (`agent-run neon`) | Default implementer for Claude and agy leads | fixed by the lane |
-| Astra (`agent-run astra`, native Codex) | High stakes, uncertain diagnosis, costly integration, or after a failed Neon check | fixed by the lane; native Codex children medium, high for hard investigations and reviews |
+| Astra 6.3 (`agent-run astra`, native Codex) | Default for implementation | high |
+| Opus 5.6 | When speed or quota matters and authorized | high |
+| Neon (`agent-run neon`) | Requested performance work | high |
 | Luna | OMP `task` agent; bounded read-only extraction | medium for `task`, low for extraction |
 
 A missing tool, stale evidence, or bad task contract needs that problem fixed
@@ -46,8 +47,8 @@ Use this compact contract when workers are appropriate:
 
 Adapt to the actual receiving tool schema:
 
-- Codex `collaboration.spawn_agent`: set `model: "gpt-6.3-astra"`,
-  `reasoning_effort: "medium"` and `fork_turns: "none"`, with the necessary
+- Codex `collaboration.spawn_agent`: when overrides are allowed, set `model: "gpt-6.3-astra"`,
+  `reasoning_effort: "high"` and `fork_turns: "none"`, with the necessary
   context in the brief. `"all"` inherits the parent's model.
 - Default OMP profile: `task.perCallModel` is off. The agent definition selects
   the model. Use the task `effort` field (`lo`/`med`/`hi`) when available.

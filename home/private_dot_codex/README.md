@@ -15,7 +15,7 @@ workflow).
 ## Astra policy across accounts
 
 The shared model policy is `home/.chezmoitemplates/codex/model-policy.toml.tmpl`.
-It selects `gpt-6.3-astra` at high for the parent and medium for native subagents with
+It selects `gpt-6.3-astra` at high for both parent and native subagents with
 four concurrent spawned threads, pins `service_tier = "default"` (Fast off),
 uses stable context management, and leaves context and compaction limits
 to the model. Interactive homes run allow-all with live web search
@@ -90,11 +90,11 @@ service_tier = "default"
 [agents]
 max_concurrent_threads_per_session = 4
 default_subagent_model = "gpt-6.3-astra"
-default_subagent_reasoning_effort = "medium"
+default_subagent_reasoning_effort = "high"
 ```
 
-Use high for difficult investigations and independent reviews. Keep Standard
-speed across concurrent project panes. Fast can consume more plan allowance.
+Start with one agent. Use `relay` for open choices and stalled work. Keep
+Standard speed across concurrent project panes. Fast can consume more plan allowance.
 Explicit overrides and full-history forks can differ.
 
 The cap is spawned threads per session, excluding the primary. Use
@@ -194,7 +194,7 @@ pattern (`CODEX_HOME` + `CODEX_ELECTRON_USER_DATA_PATH` + `--user-data-dir`):
 
 - Desktop `CODEX_HOME`: `~/.codex-gui/second`
 - Electron user data: `~/Library/Application Support/Codex-second/user-data`
-- Sign in as the active Pro account, choose Codex, model `gpt-6-astra`
+- Sign in as the active Pro account, choose Codex, model `gpt-6.3-astra` at high
 - Enable Plugins > Computer Use in that window
 
 Never copy `~/.codex` or the primary `Application Support/Codex` tree into
@@ -224,7 +224,7 @@ T3 instance fields:
 - CODEX_HOME path: `~/.codex`
 - Shadow home path: `~/.codex-t3/second`
 - Launch arguments: empty
-- Model: `gpt-6-astra`
+- Model: `gpt-6.3-astra` at high
 
 CLI for this account is `codex-t3-second`. Login and status:
 `codex-t3-second login` then `codex-t3-second login status`.
@@ -264,7 +264,7 @@ T3's local provider entry is named `last`, with instance ID `codex_last`:
 - CODEX_HOME path: `~/.codex`
 - Shadow home path: `~/.codex-t3/last`
 - Launch arguments: empty
-- Model: `gpt-6-astra`
+- Model: `gpt-6.3-astra` at high
 
 T3 maintains its shadow links. Never copy the primary Codex home into this path.
 For terminal login use `codex-t3-last login`, then `codex-t3-last login status`.

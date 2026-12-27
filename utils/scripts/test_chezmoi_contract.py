@@ -216,9 +216,11 @@ trust_level = "trusted"
             self.assertNotIn("model_auto_compact_token_limit", parsed, rel)
 
             fresh = tomllib.loads(render(rel, ""))
+            self.assertEqual(fresh["model"], "gpt-6.3-astra", rel)
+            self.assertEqual(fresh["model_reasoning_effort"], "high", rel)
             for config in (parsed, fresh):
                 self.assertEqual(config["agents"]["default_subagent_model"], "gpt-6.3-astra", rel)
-                self.assertEqual(config["agents"]["default_subagent_reasoning_effort"], "medium", rel)
+                self.assertEqual(config["agents"]["default_subagent_reasoning_effort"], "high", rel)
                 self.assertEqual(config["agents"]["max_concurrent_threads_per_session"], 4, rel)
                 self.assertEqual(config["service_tier"], "default", rel)
             self.assertEqual(fresh["approval_policy"], "never", rel)
@@ -363,6 +365,8 @@ plugins."local@test".enabled = false
             self.assertIn("`release-gate`", body)
             self.assertIn("`agent-run accept ID`", body)
             self.assertIn("Never Sol", body)
+            self.assertIn("Use `relay`", body)
+            self.assertIn("`agent-run astra --repo DIR --brief FILE`", body)
             # Compare rendered bytes on every host without downloading a tokenizer.
             self.assertLessEqual(len(rendered.encode()), 3600, rel)
             if skill_line:

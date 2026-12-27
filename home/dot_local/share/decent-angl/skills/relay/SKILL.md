@@ -5,23 +5,21 @@ description: Open-ended feature, tooling and performance work, including 'find r
 
 # Relay
 
-Use the project’s own skill, checks and delivery rules where available. Respect the requested scope. Research can end with a recommendation. For clear fixes start with the reproduction and nearest check. Keep private data out of searches and briefs.
+Follow project guidance, privacy and delivery gates. Stop at the requested deliverable. For clear fixes start with reproduction and the nearest check.
 
-**Find references.** Try the task with synthetic inputs. Check nearby behavior, tests and prior decisions. For requested research or unresolved choices, compare primary examples, including one that challenges the obvious approach. Say what transfers and where the comparison breaks down. Cite decisive sources.
+**Find references.** Try the current path. Read the closest test, code and prior decision. For research or unresolved choices compare primary examples, including contrary evidence. Cite what transfers and where it breaks down.
 
-**Design.** Name an observable outcome, a counterexample and the strongest reason to leave things alone. Try removing a step or reusing what exists. If both cases already pass, show the evidence and stop.
+**Design.** Name a visible success and a counterexample. Try reuse or removal first. If both cases pass already, show why and stop.
 
-**Implement.** Parallelize only independent questions. Give each behavior and its tests one writer. Make the smallest complete change. Run project checks and exercise both cases on the actual target after integration. Report evidence and gaps.
+**Implement.** Keep one writer per behavior and its tests. Make the smallest complete change. Verify both cases on the integrated target. Report evidence and gaps.
 
-**When performance matters**, set a threshold before editing. Compare baseline and final results under matching conditions on representative and larger workloads. When requested, use Neon high on the design and integrated result. Reuse existing checkpoints, including Studio. A Neon high director can check directly unless independent review is required.
+**Performance.** When it matters, compare like workloads before and after, including a slow case. Preserve quality. When requested, use Neon high at design and integration. Reuse existing checks, including Studio or a Neon high director unless independent review is required.
 
-## Fresh handoff
+## When to hand off
 
-This skill grants no delegation. Follow the active harness and project rules. Honor requested roles, models, counts and zero-cloud limits. Keep independent reviews read-only and release gates intact.
+Respect delegation limits, requested roles and zero-cloud rules. This skill grants no extra authority. Keep independent reviews read-only and release audits separate.
 
-For an explicit relay or when attempts stop improving a repeatable check, default to one handoff. Unless requested, skip handoffs while progressing or when a restart costs more than it can save. Start a fresh agent without inherited history on a clean copy of the best verified candidate. Pass only the goal, scope, invariants, budget, target, measured result and exact check. Omit transcripts, theories and scratch tools.
-
-- For `agent-run`, set `--base` to the exact verified commit. Staged edits stay behind. Review the patch before `agent-run accept ID --into DIR` in a clean checkout at that commit. Failed checks leave edits staged. Acceptance never commits.
-- A T3 worktree starts at the parent commit. For uncommitted work, supply the base ID and a scoped patch including new files. Have the worker apply it there and verify the resulting tree against the expected ID before editing.
-
-Never commit just to hand off without permission. If the exact candidate cannot be verified, skip the handoff and explain why. Rerun the unchanged check and a counterexample yourself. Reject altered workloads, metrics or checks. Keep only reproducible gains beyond noise without regressions. Stop at the target, plateau or budget limit.
+- Keep a productive worker. Give it a failing example first. Split only independent questions that can change the decision. Reuse verified results. Avoid duplicate reads and long tool output.
+- For an explicit relay or a plateau on a cheap repeatable check, default to one fresh worker in a clean workspace. Pass the best verified artifact, goal, constraints, check, baseline, target and remaining budget. Omit chat, theories and scratch tools.
+- Use the exact commit for `agent-run --base`. Acceptance stages edits even if checks fail. T3 worktrees start at the parent commit. For pending edits supply a scoped patch including new files and have the worker apply it and verify the expected tree ID first. Never commit without permission. Skip and report an unverifiable handoff.
+- Rerun the unchanged check and counterexample yourself. Keep only reproducible gains without regressions. Stop at target, plateau or budget. Compare strategies on matched tasks by time and total tokens per verified result, including retries. Separate cache reads.

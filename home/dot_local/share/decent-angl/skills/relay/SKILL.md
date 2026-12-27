@@ -13,15 +13,15 @@ Use the project’s own skill, checks and delivery rules where available. Respec
 
 **Implement.** Parallelize only independent questions. Give each behavior and its tests one writer. Make the smallest complete change. Run project checks and exercise both cases on the actual target after integration. Report evidence and gaps.
 
-**When performance matters**, set a threshold before editing. Compare baseline and final results under matching conditions on representative and larger workloads. For material performance risks, involve Neon high when requested or authorized, early on the design and again on the integrated candidate.
+**When performance matters**, set a threshold before editing. Compare baseline and final results under matching conditions on representative and larger workloads. When requested, use Neon high on the design and integrated result. Reuse existing checkpoints, including Studio. A Neon high director can check directly unless independent review is required.
 
 ## Fresh handoff
 
-Delegate only with authorization. Honor requested roles, models, counts and zero-cloud limits. Keep independent reviews read-only and release gates intact.
+This skill grants no delegation. Follow the active harness and project rules. Honor requested roles, models, counts and zero-cloud limits. Keep independent reviews read-only and release gates intact.
 
 For an explicit relay or when attempts stop improving a repeatable check, default to one handoff. Unless requested, skip handoffs while progressing or when a restart costs more than it can save. Start a fresh agent without inherited history on a clean copy of the best verified candidate. Pass only the goal, scope, invariants, budget, target, measured result and exact check. Omit transcripts, theories and scratch tools.
 
-- For `agent-run` workers, set `--base` to an authorized commit. Review the patch before `agent-run accept ID --into DIR` in a clean checkout at that commit. Failed checks leave edits staged. Acceptance never commits.
-- T3 worktrees omit uncommitted edits. Start from the exact parent commit or apply only the authorized delta to its matching base in isolation.
+- For `agent-run`, set `--base` to the exact verified commit. Staged edits stay behind. Review the patch before `agent-run accept ID --into DIR` in a clean checkout at that commit. Failed checks leave edits staged. Acceptance never commits.
+- A T3 worktree starts at the parent commit. For uncommitted work, supply the base ID and a scoped patch including new files. Have the worker apply it there and verify the resulting tree against the expected ID before editing.
 
-Verify the starting tree or skip the handoff and explain the gap. Rerun the unchanged check and a counterexample yourself. Reject altered workloads, metrics or checks. Keep only reproducible gains beyond noise without regressions. Stop at the target, plateau or budget limit.
+Never commit just to hand off without permission. If the exact candidate cannot be verified, skip the handoff and explain why. Rerun the unchanged check and a counterexample yourself. Reject altered workloads, metrics or checks. Keep only reproducible gains beyond noise without regressions. Stop at the target, plateau or budget limit.

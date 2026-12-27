@@ -46,6 +46,13 @@ pins install through `decent-angl-sync reconcile` and each host's guard.
 
 ## Agents and Herdr
 
+[Relay](home/dot_local/share/decent-angl/skills/relay/SKILL.md) covers open
+work across projects. Find references, design a check and verify the smallest
+change. Start clear fixes at reproduction. For a stalled, measurable task,
+ask for a relay to give a fresh worker the best verified candidate.
+The [Council archive](https://github.com/btuckerc/boilerplate/tree/archive/council)
+includes its skill, review formats and accounting tool.
+
 Claude Code (`claude`, Opus 5.6 high on Tucker's Claude login) and Antigravity
 CLI (`agy`, Gemini 4 Neon on Tucker's personal Google login, pinned via
 `http:antigravity` and launched through the `agy` wrapper) are the peer
@@ -119,7 +126,7 @@ Runtime sessions and saved SSH-machine profiles remain machine-local.
 Reverting the director commit returns `.claude` to the global ignore list, so
 chezmoi stops managing it but leaves deployed files behind. After the revert
 reconciles, on each agent host remove `~/.claude/CLAUDE.md` and
-`~/.local/bin/{agent-run,agent-quota,claude-statusline,council-yield}`, drop the
+`~/.local/bin/{agent-run,agent-quota,claude-statusline}`, drop the
 skill links with
 `find ~/.claude/skills -maxdepth 1 -type l -lname "$HOME/.local/share/decent-angl/*" -delete`,
 and strip the owned settings keys:

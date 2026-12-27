@@ -17,7 +17,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / "home/dot_local/bin/executable_nous-disk-hygiene"
 SERVICE = REPO_ROOT / "home/dot_config/systemd/user/nous-disk-hygiene.service"
 TIMER = REPO_ROOT / "home/dot_config/systemd/user/nous-disk-hygiene.timer"
-COUNCIL_SKILL = REPO_ROOT / "home/dot_local/share/decent-angl/skills/council/SKILL.md"
 
 DAY = 86400
 NOW = 1_800_000_000.0
@@ -442,7 +441,7 @@ def test_dry_run_writes_nothing_and_idempotency(tmp_path):
     assert "[summary] 0 item(s), freed 0 B" in r_again.stdout
 
 
-def test_systemd_units_council_skill_and_chezmoi_allowlist(tmp_path):
+def test_systemd_units_and_chezmoi_allowlist(tmp_path):
     service_text = SERVICE.read_text(encoding="utf-8")
     assert "Type=oneshot" in service_text
     assert "TimeoutStartSec=infinity" in service_text
@@ -455,8 +454,6 @@ def test_systemd_units_council_skill_and_chezmoi_allowlist(tmp_path):
     assert "Persistent=true" in timer_text
     assert "RandomizedDelaySec=" in timer_text
     assert "WantedBy=timers.target" in timer_text
-
-    assert "/srv/workspaces/media" in COUNCIL_SKILL.read_text(encoding="utf-8")
 
     # Verify chezmoi deploys the 3 files on agent-host (nous) and ignores them on non-agent-host.
     binary = os.environ.get("CHEZMOI_TEST_BIN")

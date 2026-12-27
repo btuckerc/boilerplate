@@ -1,6 +1,6 @@
 ---
 name: astra
-description: Astra read-only consultation for high-consequence design or lifecycle questions; also a council seat.
+description: Astra read-only consultation for high-consequence design or lifecycle questions.
 tools: [read, grep, glob, web_search, yield]
 model: ["@astra"]
 thinkingLevel: high

@@ -128,7 +128,7 @@ and keep independent work moving while a resource is occupied.
 
 Before returning, compare the handoff with the request: no omitted side requests,
 lost constraints, invented authorization, gates or review steps the user did not ask
-for (relay a requested audit or council as a verbatim quote attributed to the user; the
+for (pass on a requested audit or agent relay as a verbatim quote attributed to the user; the
 receiving agent's own rules already apply), stale campaign assumptions, unspecified
 implementation-worker effort, or generic “improve everything” without a first
 decision and observable outcome. For delegated work, check that workers can

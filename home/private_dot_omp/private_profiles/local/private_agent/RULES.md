@@ -1,5 +1,6 @@
 # Local lane rules
 
+- Use `relay` for open design choices and stalled optimization. Find references, design, implement and verify.
 - Every model here is the local Qwen on nous; there is no cloud model to escalate to. Run at most 4 local children at once (matches `utils/nous/serve/production.toml`), and delegate only work that splits into independent slices, with a scoped brief and acceptance command.
 - Never commit or push unless the user explicitly asks.
 - Keep credentials and machine-local runtime state out of Git and chezmoi.

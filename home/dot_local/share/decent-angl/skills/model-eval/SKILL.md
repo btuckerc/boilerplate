@@ -19,7 +19,6 @@ skill produces the decision and its evidence.
 | Consults | `agent-run ask --model <by question>` | per model | Astra 6.3 first, Neon for validation and input, Opus or Fable only by request |
 | Release audit | `agent-run audit` | Codex | GPT-6.3 Astra high |
 | Extraction | `agent-run ask --model luna` | Codex | Luna low |
-| Council seats | `agent-run ask --model astra/neon` | per seat | Astra 6.3 high and Neon high. Other seats only by name or Local under `AGENT_LOCAL_ONLY`. Never Sol. |
 | Local worker | `agent-run local`, `ask --model local`, `omp-local` | nous GPU, no quota | Qwen4-35B-A3B (vllm-rdna4; llama.cpp and DaisyRose-27B archived) |
 | Legacy OMP roles | `config.yml` roles | Codex | GPT-6.1 Sol high (OMP cannot discover Astra 6.3 yet), Luna `task`/`vision` |
 
@@ -29,14 +28,14 @@ escalation, because it spreads load.
 
 ## Steps
 
-1. **Discover.** `agent-run` Codex lanes and council seats use the pinned Codex
+1. **Discover.** `agent-run` Codex lanes use the pinned Codex
    CLI's catalog (`~/.codex/models_cache.json`, refreshed by any `codex exec`).
-   The Neon seat uses `agy models` (slugs such as `gemini-4-neon-high`).
+   Neon uses `agy models` (slugs such as `gemini-4-neon-high`).
    OMP roles use `omp models` after `omp-baseline check-upstream`. The Codex
    backend hides new models from older `client_version`s, and OMP sends a
    hardcoded one, so OMP can lag the Codex CLI by a release or more; an OMP
    gap holds only the OMP roles. A model absent from discovery needs a pin,
-   auth, or `enabledModels` change first. The local lanes and Local seat use
+   auth, or `enabledModels` change first. The local lanes use
    whatever nous serves: `/models` at the local OMP profile's vLLM `baseUrl`
    (on nous, `curl http://127.0.0.1:8080/v1/models`); candidates come through
    `nous-eval` (below), not a catalog.
@@ -65,7 +64,7 @@ escalation, because it spreads load.
    `~/.local/state/model-eval/` (latest: `2026-12-launch/kit`, README there)
    has `make-candidate.sh`, a calibrated seeded/clean pair, a worker task with a
    hidden check, a known-answer consult and incumbent baselines; for an OMP
-   role, a scratch profile. The local lanes and Local seat have no model-map entry: once
+   role, a scratch profile. The local lanes have no model-map entry: once
    `nous-eval` promotes a model and the local OMP profile names it, run
    `agent-run ask --model local` against a scratch `AGENT_RUN_HOME`.
    The receipt must show the candidate served with no verification
@@ -77,31 +76,15 @@ escalation, because it spreads load.
    seeded defect (for example a dropped validation branch in a real diff)
    must come back BLOCK with its file:line, and the same packet without the
    defect must not come back BLOCK.
-   For a council seat candidate, give the scratch seat and the incumbent the
-   same realistic seeded/clean packet pair with the council's round-1 brief:
-   the seeded defect must come back as a blocker or should with its file:line,
-   the clean packet must draw no blocker or should, and you verify every
-   finding. Compare verified findings, false positives and usage with the
-   incumbent. Use `council-yield summary` as a starting point. Check the
-   actual `yield.tsv` rows against each run's `receipts.jsonl` and `ledger.md`.
-   Match task type, scope, roster, phase, served version and effort. Separate
-   older aliases and harnesses (including pre-December `gemini-4-neon:inherit`).
-   Compare unique verified material findings, decisions changed, decline rate
-   and director verification work against active time and attributable quota.
-   Account for clean work, overlapping reports and failed attempts. Keep
-   unknown usage explicit. Propose removal to Tucker only on repeated evidence
-   of lower added value on comparable work. Sparse samples or a streak with
-   no solo findings are inconclusive.
 6. **Decide.** Write a one-line verdict per lane (adopt / trial / reject) with
    the deciding number. Then adopt: an `agent-run` lane is its entry
-   in `executable_agent-run`: `MODELS` (workers, asks and council seats) or
+   in `executable_agent-run`: `MODELS` (workers and asks) or
    `AUDIT_MODELS` (pass audit admission and get Tucker's approval before
    changing it, then audit that commit with the incumbent), plus the
    lane text in `director-rules.md` (rendered to `~/.claude/CLAUDE.md` and
-   `~/.gemini/GEMINI.md`) and the council skill's
-   [Choose independent questions](../council/SKILL.md#choose-independent-questions) section. Confirm with
-   one `agent-run ask` whose receipt shows no verification issue. The Local
-   seat has no model-map entry: it follows the model nous serves. The
+   `~/.gemini/GEMINI.md`). Confirm with
+   one `agent-run ask` whose receipt shows no verification issue. The local
+   worker has no model-map entry: it follows the model nous serves. The
    Claude director is `model` and `modelSettings` in the Claude `modify_settings.json`.
    Legacy OMP roles go through `omp-config`: change the IDs in `config.yml`
    roles/`enabledModels` and run `omp-baseline validate`.

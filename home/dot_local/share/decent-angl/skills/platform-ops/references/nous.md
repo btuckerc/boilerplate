@@ -206,8 +206,7 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     own harness transcripts (Codex rollout, Claude `<uuid>.jsonl` + `<uuid>/`,
     Antigravity `conversations/<uuid>.db*` + `brain/<uuid>`), recording
     `transcripts_pruned_at` in `meta.json`. A run is alive exactly while its
-    `runner.lock` is held; `gc` skips those. `events.jsonl` is kept
-    (`council-yield` reads cost from it).
+    `runner.lock` is held; `gc` skips those. `events.jsonl` is kept.
   - `nous-disk-hygiene.timer` (chezmoi user timer on `agent-host`, daily `03:30`
     + up to 30 min jitter, `Persistent=true`, `TimeoutStartSec=infinity`,
     `Nice=19`, `IOSchedulingClass=idle`; `~/.local/bin/nous-disk-hygiene`,

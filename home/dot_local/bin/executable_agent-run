@@ -580,7 +580,7 @@ def relay_inside(path, *command):
 # Answers
 
 def validate(value, schema, path="$"):
-    """Check value against the JSON Schema keywords briefs and the council use. A cloud harness enforces any others."""
+    """Check value against the JSON Schema keywords briefs use. A cloud harness enforces any others."""
     if schema is False:
         raise ValueError(f"{path}: not allowed")
     schema = {} if schema is True else schema

@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 
-AGY_BUCKETS = {"gemini-weekly": "seven_day", "gemini-5h": "five_hour"}  # councils seat only Neon (Gemini)
+AGY_BUCKETS = {"gemini-weekly": "seven_day", "gemini-5h": "five_hour"}
 
 
 def timestamp(value):

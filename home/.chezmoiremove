@@ -21,8 +21,10 @@
 # Retired 2026-11-07: legacy OMP cloud inference is Codex-only.
 .omp/agent/agents/fable.md
 .omp/agent/agents/opus.md
-# Retired 2026-11-08: council seats run through agent-run; council-yield reads its receipts.
+# Retired Council tools and skill (Git tag archive/council).
 .local/bin/omp-council-yield
+.local/bin/council-yield
+.local/share/decent-angl/skills/council
 # Retired 2026-11-08: omp-triage became agent-triage (labels are agent-run lanes).
 .local/bin/omp-triage
 # Retired 2026-11-10: Omarchy ships openrouter and codex collectors (codex counts omp

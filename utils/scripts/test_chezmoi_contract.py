@@ -234,15 +234,16 @@ trust_level = "trusted"
         return [self.base[0], "--source", str(repo_root), "--destination", str(self.dest),
                 "--config", str(agent_cfg), "--persistent-state", str(self.root / "nous-state.db")]
 
-    def test_agent_host_removes_retired_acp_helper_and_ignores_gemini_runtime_state(self):
+    def test_agent_host_removes_retired_tools_and_ignores_gemini_runtime_state(self):
         cmd = self.agent_host_command()
-        # Seed retired helper and sensitive Antigravity runtime files.
-        retired = self.dest / ".local/bin/agent-run-acp"
-        retired.parent.mkdir(parents=True, exist_ok=True)
-        retired.write_text("#!/usr/bin/env python3\n")
-        retired.chmod(0o755)
-        rootfs = self.dest / ".local/bin/agent-run-local-rootfs"
-        rootfs.write_text("#!/usr/bin/env bash\n")
+        retired = (".local/bin/agent-run-acp", ".local/bin/agent-run-local-rootfs",
+                   ".local/bin/council-yield", ".local/share/decent-angl/skills/council")
+        for rel in retired:
+            path = self.dest / rel
+            if rel.startswith(".local/share/"):
+                path /= "SKILL.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("old")
         token = self.dest / ".gemini/antigravity-cli/antigravity-oauth-token"
         token.parent.mkdir(parents=True, exist_ok=True)
         token.write_text("secret-token\n")
@@ -256,7 +257,7 @@ trust_level = "trusted"
         self.assertNotIn(".bashrc", managed)
         for expected in (".gemini/GEMINI.md", ".gemini/antigravity-cli/settings.json",
                          ".gemini/config/hooks.json", ".gemini/config/skills.json",
-                         ".local/bin/agent-run"):
+                         ".local/bin/agent-run", ".local/share/decent-angl/skills/relay/SKILL.md"):
             self.assertIn(expected, managed)
         unmanaged = set(subprocess.run([*cmd, "unmanaged", str(self.dest / ".gemini")], stdin=subprocess.DEVNULL,
                                        capture_output=True, text=True, check=True).stdout.splitlines())
@@ -265,12 +266,13 @@ trust_level = "trusted"
         # 2) Retired helpers are scheduled for removal under agent-host role and removed on apply.
         removable = set(subprocess.run([*cmd, "managed", "--include=remove"], stdin=subprocess.DEVNULL,
                                        capture_output=True, text=True, check=True).stdout.splitlines())
-        self.assertIn(".local/bin/agent-run-acp", removable)
-        self.assertIn(".local/bin/agent-run-local-rootfs", removable)
-        applied = subprocess.run([*cmd, "apply", "--no-tty", "--exclude", "scripts,dirs",
-                                  str(retired), str(rootfs)], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertTrue(set(retired) <= removable, set(retired) - removable)
+        targets = [self.dest / rel for rel in retired]
+        applied = subprocess.run([*cmd, "apply", "--no-tty", "--exclude", "scripts,dirs", *targets],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
         self.assertEqual(applied.returncode, 0, applied.stderr)
-        self.assertFalse(retired.exists() or rootfs.exists())
+        for path in targets:
+            self.assertFalse(path.exists(), path)
 
     def test_agent_host_manages_only_codex_config_and_ignores_runtime_state(self):
         import tomllib

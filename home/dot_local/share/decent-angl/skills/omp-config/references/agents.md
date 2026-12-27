@@ -10,7 +10,7 @@
   version does not discover Astra 6.2 or 6.3. Move these pins only once
   `omp models openai-codex` discovers their replacements. Escalation
   delegates to a child without switching the parent model. See `RULES.md` for
-  routing and `council` for seat lifecycle.
+  routing.
 
 - Cloud inference is Codex-only; `cycleOrder` is default → task. Do not restore
   retired cloud providers or removed agents.

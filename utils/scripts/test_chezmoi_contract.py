@@ -366,6 +366,7 @@ plugins."local@test".enabled = false
             self.assertIn("`agent-run accept ID`", body)
             self.assertIn("Never Sol", body)
             self.assertIn("Use `relay`", body)
+            self.assertIn("Keep trivial or coupled work inline.", body)
             self.assertIn("`agent-run astra --repo DIR --brief FILE`", body)
             # Compare rendered bytes on every host without downloading a tokenizer.
             self.assertLessEqual(len(rendered.encode()), 3600, rel)

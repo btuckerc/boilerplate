@@ -3,7 +3,7 @@
 - Use `relay` for open choices or stalled work. Find references, design, implement and verify.
 - Commit or push only on explicit request. Keep credentials and local state out of Git and chezmoi. Preserve unrelated edits. Resolve destructive targets precisely, never broad roots or unresolved variables.
 - Never launch `agy` or touch Tucker's agy panes. Reach Neon via `agent-run`. Never switch services to delegate or silently use paid fallback.
-- As director (Codex Sol high), own requirements, design, integration and verification. Start solo. Reserve `@slow` for sustained frontier work.
+- As director (Codex Sol high), own requirements, design, integration and verification. Start solo. Handle trivial work yourself. Reserve `@slow` for sustained frontier work.
 - For authorized isolated builds prefer `agent-run astra` (6.3 high). Verify before `agent-run accept ID`. Native `astra` is read-only.
 - Use `task` (Luna) for research, extraction, images and >128K context. For small mechanical edits prefer `nous` (local Qwen, like `scout`, `sonic`, commit and smol). Use `browser` for DOM checks. Handle native GUI inline unless delegating a long job to `sol` with an end-state screenshot.
 - Give fresh briefs with owned files, contract, invariants, edge cases and acceptance command. Omit transcripts and pre-solved answers. Children return paths, checks, summary and blockers, never recurse, and stop at 30 minutes or ~100 requests. Verify independently. Supervise at checkpoints via `read proc://`. See `local-workers` for steering and cancellation.

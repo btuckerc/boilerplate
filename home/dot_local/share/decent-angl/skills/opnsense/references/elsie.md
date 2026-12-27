@@ -57,6 +57,14 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
 
 ## Router
 
+- Redapp uses the Unbound A override `macmini.tail4d5aec.ts.net` → `10.77.78.121` (TTL 60, no PTR).
+  The override covers the whole hostname. MagicDNS can still select the tailnet IP.
+  On the Mini, `dev.btuckerc.redapp-lan` runs Homebrew Caddy as the logged-in user.
+  `~/Library/Application Support/RedappLAN/Caddyfile` binds TCP 8443 on the LAN IP.
+  Caddy obtains TLS from local Tailscale and allows the two /24 home networks to read
+  server identity and authenticated video routes. Sign-in uses the public server.
+  To undo, remove this override on both routers and reconfigure Unbound. After a minute,
+  boot out the Mini launch agent. Leave the separate Tailscale Serve listener intact.
 - LAN `10.77.78.1/24`, dnsmasq DHCP pool `.41-.245`, domain `home.arpa`. Host entries:
   barn-ap .110, be9700 .111, xmg1915 .112, glkvm .114, winbox .120, macmini .121, vision .122, vision-ingress .124, samsung-tv .173.
 - After the Orbi factory reset, the M8 has a private WAN. Its inbound forwards
@@ -181,6 +189,7 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Change log
 
+- 2026-12-27 Added Redapp LAN override `efe7a631-ab96-489e-86d7-ed709de378f8`. This resolver changed from NXDOMAIN to `10.77.78.121`. From CLT the returned address served HTTP/2 200 with a valid certificate.
 - 2026-12-15 Orbi factory reset changed the M8 WAN from public to 192.168.1.2.
   Public recursion failed on 3/3 names even after Unbound restart. Added two TLS
   upstreams and bounded DNS recovery on nous. All three resolved, split DNS intact,

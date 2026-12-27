@@ -31,6 +31,14 @@ convention for hosts.
 
 ## Router
 
+- Redapp uses the Unbound A override `macmini.tail4d5aec.ts.net` → `10.77.78.121` (TTL 60, no PTR).
+  The override covers the whole hostname. MagicDNS can still select the tailnet IP.
+  On the Mini, `dev.btuckerc.redapp-lan` runs Homebrew Caddy as the logged-in user.
+  `~/Library/Application Support/RedappLAN/Caddyfile` binds TCP 8443 on the LAN IP.
+  Caddy obtains TLS from local Tailscale and allows the two /24 home networks to read
+  server identity and authenticated video routes. Sign-in uses the public server.
+  To undo, remove this override on both routers and reconfigure Unbound. After a minute,
+  boot out the Mini launch agent. Leave the separate Tailscale Serve listener intact.
 - dnsmasq DHCP range `.100-.199`, domain `home.arpa`; host entries be9700 .111, gs305e .112,
   nous .157, wincube .100, ps5 .191. Unbound forwards `home.arpa` and `77.77.10.in-addr.arpa` to
   dnsmasq on 53053 (design in `SKILL.md`).
@@ -79,6 +87,7 @@ GS305E, unmanaged in practice (no agent access recorded).
 
 ## Change log
 
+- 2026-12-27 Added Redapp LAN override `c9b65fe6-bc55-4f49-adbe-8b4ec8e84870`. This resolver changed from NXDOMAIN to `10.77.78.121`. From CLT the returned address served HTTP/2 200 with a valid certificate.
 - 2026-12-19 Temporary GL-SFT1200 bench outage, 16:27:40–16:32:40 EST. One Opal source in the live virusprot table only, 0 → 1 → 0 entries. Behind Opal, HTTPS passed before the test, failed during it and passed again within 5 s. Wi-Fi and nous internet stayed up. No persistent changes.
 - 2026-12-14 Added dnsmasq static host `ps5` `10.77.77.191` / `e8:6e:3a:5a:ec:d9` (`e67fadc7-43dd-4b18-8f4b-88a563c1dcb4`) for chiaki-ng Remote Play. Before: dynamic lease `.191`, no name. Verified `dig +short @10.77.77.1 ps5.home.arpa` `(none) -> 10.77.77.191`; PS5 discovery on UDP 9302 answers `200 Ok`.
 - 2026-12-11 Added Unbound Split-DNS override `surf.angl.gg -> 10.77.78.124` (`e2dbc44e-bf20-4aac-bc6f-523a6f6effaf`, CS2 surf page and game on Vision). Verified `dig +short @10.77.77.1 surf.angl.gg` `(none) -> 10.77.78.124`.

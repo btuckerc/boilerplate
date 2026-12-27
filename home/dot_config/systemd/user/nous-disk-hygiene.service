@@ -7,7 +7,7 @@ TimeoutStartSec=infinity
 ExecStart=%h/.local/bin/nous-disk-hygiene
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
 Environment=NOUS_DISK_HYGIENE_BUILDS=/srv/models/.kinfolio-build
-Environment=NOUS_DISK_HYGIENE_SCRATCH=/tmp/claude-1000:%h/.t3/worktrees
+Environment=NOUS_DISK_HYGIENE_SCRATCH=/tmp/claude-1000:%h/.t3/worktrees:/srv/workspaces:/srv/workspaces/repos/worktrees:/srv/workspaces/media/kinfolio
 Environment=NOUS_DISK_HYGIENE_QUEUE=/srv/workspaces/media/kinfolio/oversight/.suite
 Nice=19
 IOSchedulingClass=idle

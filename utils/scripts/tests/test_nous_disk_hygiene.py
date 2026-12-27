@@ -814,14 +814,8 @@ def test_builds_clears_only_idle_cargo_output(tmp_path, capsys):
     idle = make_target(root, "idle", 4)
     kept = [
         make_target(root, "recent", 2),
-        make_target(root, "repo-target", 9),
-        make_target(root, "release-target", 9),
-        make_target(root, "product", 9),
-        make_target(root, "aside", 9),
         make_target(root, "linked-part", 9),
-        make_target(root, "someone/next24b/target", 9),
-        make_target(root, "next22", 9),
-        make_target(root, "no-tag", 9, tag=".rustc_info.json"),
+        make_target(root, "next28-rollback-3208/target", 9),
         make_target(root, "not-cargo", 9, tag="notes.txt"),
         make_target(root, "checkout", 9),
         make_target(root, "wanted", 9),
@@ -856,6 +850,23 @@ def test_builds_clears_only_idle_cargo_output(tmp_path, capsys):
         assert (target / "debug/deps/x").exists(), target
     logged = capsys.readouterr().out
     assert "linked-part: release is a link" in logged
+
+
+def test_builds_clears_untagged_copies_and_gives_shared_folders_a_day(tmp_path):
+    mod = load_module()
+    root = tmp_path / "builds"
+    names = ("repo-target", "release-target", "product", "aside", "someone/next24b/target", "next22")
+    old = [make_target(root, f"{name}", 1.5) for name in names]
+    old.append(make_target(root, "copy", 0.2, tag=".rustc_info.json"))
+    young = [make_target(root, "side", 0.5), make_target(root, "next23", 0.5)]
+
+    res = mod.step_builds("builds", [root], NOW - 2 * 3600, mod.InUseIndex(set()), False,
+                          tmp_path / "no-lock", set, NOW - DAY)
+    assert not res.failed and res.removed == 4 * len(old)
+    for target in old:
+        assert not (target / "debug/deps").exists() and (target / "debug/kinfolio").exists(), target
+    for target in young:
+        assert (target / "debug/deps/x").exists(), target
 
 
 def test_builds_list_only_removes_nothing(tmp_path, monkeypatch, capsys):

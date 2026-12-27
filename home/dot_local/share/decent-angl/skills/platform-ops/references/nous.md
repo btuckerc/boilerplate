@@ -217,18 +217,20 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
        scratch >1 d; verified run-owned child transcripts >7 d)
     2. `~/.local/state/council/*/tree-r*`: export dirs >3 d (put renders/media
        in `/srv/workspaces/media`, not council state)
-    3. `/srv/models/.kinfolio-build`: Cargo target folders (with Cargo's own
-       `CACHEDIR.TAG`) where nothing was written for 2 h lose
-       `debug|release/{.fingerprint,incremental,build,deps}`. Built programs,
-       release folders (`next*`, `release-target`, `repo-target`, `product`,
-       `aside`, `side`), `spread` and any folder holding a `.keep` file stay.
+    3. `/srv/models/.kinfolio-build`: Cargo target folders (`CACHEDIR.TAG` or
+       `.rustc_info.json`) where nothing was written for 2 h lose
+       `debug|release/{.fingerprint,incremental,build,deps}`. Shared and release
+       folders (`next*`, `release-target`, `repo-target`, `product`, `aside`,
+       `side`, `spread`) wait 24 h. Built programs, `*rollback*` folders and any
+       folder holding a `.keep` file stay.
        Never a target that a process has open, builds into
        (`CARGO_TARGET_DIR`) or works beside, or that a job waits for
        (`NOUS_DISK_HYGIENE_QUEUE`). Linked, shared targets are resolved first.
        Stops while a Kinfolio check or release holds its lock. `CLEARED.txt` is
        left in each cleared folder. Undo is the next `cargo build`.
-    4. The same for target folders idle >1 d in agent scratch (`/tmp/claude-1000`)
-       and `~/.t3/worktrees`.
+    4. The same for target folders idle >1 d in agent scratch (`/tmp/claude-1000`),
+       `~/.t3/worktrees`, `/srv/workspaces` (its top-level checkouts, not `repos`),
+       `/srv/workspaces/repos/worktrees` and `/srv/workspaces/media/kinfolio`.
     5. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
        stamp in `~/.local/state/nous-disk-hygiene/`; skips without stamping if
        the cache lock is busy so it retries next day)
@@ -239,7 +241,7 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
   - Agent session records (grow up to 20 GB a day, screenshots are stored as
     text): `~/.claude/projects` is a bind mount (fstab) of
     `/srv/workspaces/home-tux/.claude/projects`, zstd-compressed.
-    `~/.omp/agent/sessions` is a link to the same place.
+    `~/.omp/agent/sessions` and `~/.local/state/agent-runs` are links to the same place.
   - Cold folders: `nous-cold put|get|list` (host-local) keeps encrypted copies
     in the private R2 bucket `nous-cold`. A `MOVED-TO-R2.md` marks each one.
   - journald (`/etc/systemd/journald.conf.d/99-nous-disk-guard.conf`):

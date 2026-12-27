@@ -28,10 +28,16 @@ DAY = 86400
 COUNCIL_TREE_MAX_AGE_DAYS = 3
 BUILD_MAX_IDLE_SEC = 2 * 3600
 SCRATCH_BUILD_MAX_IDLE_SEC = DAY
-# Shared by many threads, so idle time says little about who needs them next.
+SHARED_BUILD_MAX_IDLE_SEC = DAY
+# Shared by many threads or used for releases: these wait a day instead of two hours. Not forever:
+# by 27 December 2026 such folders and untagged copies held 108 GiB that nothing had touched in a day.
 BUILD_KEEP = {"repo-target", "release-target", "product", "aside", "side", "spread"}
 # Release folders, at any depth: next22, next24b, ...
 BUILD_KEEP_RE = re.compile(r"next\d+")
+# Ways back stay whole, with or without a .keep file.
+BUILD_NEVER_RE = re.compile(r"rollback")
+# Copied target folders often lack CACHEDIR.TAG; Cargo writes this file in each one too.
+CARGO_MARKS = {"CACHEDIR.TAG", ".rustc_info.json"}
 # Fingerprints go first: an interrupted cleanup then costs a rebuild, not a broken one.
 BUILD_PARTS = (".fingerprint", "incremental", "build", "deps")
 CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
@@ -527,6 +533,10 @@ def busy_targets(proc_root: Path | str, queue: Path | None) -> set[str]:
     return targets | {os.path.realpath(p) for c in checkouts for p in (c, os.path.join(c, "target"))}
 
 
+def is_cargo_target(names: set[str]) -> bool:
+    return bool(names & CARGO_MARKS and names & {"debug", "release"})
+
+
 def _clear_target(
     root: Path, parts: tuple[str, ...], cutoff: float, in_use: InUseIndex, busy: Callable[[], set[str]],
     dry_run: bool, res: StepResult,
@@ -536,7 +546,7 @@ def _clear_target(
     try:
         with open_dir_nofollow(root, parts) as (fd, dev):
             entries = set(os.listdir(fd))
-            if "CACHEDIR.TAG" not in entries or entries & {".keep", ".git"}:
+            if not is_cargo_target(entries) or entries & {".keep", ".git"}:
                 return
             profiles = sorted(entries & {"debug", "release"})
             odd = [p for q in profiles for p in (Path(q), *(Path(q) / part for part in BUILD_PARTS))
@@ -562,23 +572,33 @@ def _clear_target(
 
 def step_builds(
     name: str, roots: list[Path], cutoff: float, in_use: InUseIndex, dry_run: bool, release_lock: Path,
-    busy: Callable[[], set[str]],
+    busy: Callable[[], set[str]], shared_cutoff: float = 0.0,
 ) -> StepResult:
     """Clear idle Cargo target folders anywhere below roots. Never follows links."""
     res = StepResult(name)
     if roots:
         busy()  # an unreadable queue stops the step before anything is touched
     for root in roots:
+        root_dev = os.lstat(root).st_dev if root.is_dir() else None
+
+        def same_disk(path: str) -> bool:
+            try:
+                return os.lstat(path).st_dev == root_dev
+            except OSError:
+                return False
+
         for here, dirs, files in os.walk(root):
-            dirs[:] = sorted(d for d in dirs if d not in {".git", "node_modules"} and not BUILD_KEEP_RE.match(d)
-                             and not (Path(here) == root and d in BUILD_KEEP))
-            if "CACHEDIR.TAG" not in files or Path(here) == root:
+            dirs[:] = sorted(d for d in dirs if d not in {".git", "node_modules", "docker"}
+                             and not BUILD_NEVER_RE.search(d) and same_disk(os.path.join(here, d)))
+            if not is_cargo_target({*files, *dirs}) or Path(here) == root:
                 continue
             dirs[:] = [d for d in dirs if d not in {"debug", "release"}]
             if release_running(release_lock):
                 res.note = "stopped (a check or release is running)"
                 return res
-            _clear_target(root, Path(here).relative_to(root).parts, cutoff, in_use, busy, dry_run, res)
+            parts = Path(here).relative_to(root).parts
+            shared = parts[0] in BUILD_KEEP or any(BUILD_KEEP_RE.match(p) for p in parts)
+            _clear_target(root, parts, min(cutoff, shared_cutoff) if shared else cutoff, in_use, busy, dry_run, res)
     return res
 
 
@@ -704,10 +724,10 @@ def run_all(
         ("council", lambda: step_council(council_dir, now, InUseIndex.scan(proc_root), dry_run)),
         ("builds", lambda: step_builds(
             "builds", [Path(builds)] if builds else [], now - BUILD_MAX_IDLE_SEC,
-            InUseIndex.scan(proc_root), builds_dry, release_lock, busy)),
+            InUseIndex.scan(proc_root), builds_dry, release_lock, busy, now - SHARED_BUILD_MAX_IDLE_SEC)),
         ("scratch-builds", lambda: step_builds(
             "scratch-builds", scratch, now - SCRATCH_BUILD_MAX_IDLE_SEC,
-            InUseIndex.scan(proc_root), dry_run, release_lock, busy)),
+            InUseIndex.scan(proc_root), dry_run, release_lock, busy, now - SHARED_BUILD_MAX_IDLE_SEC)),
         ("uv-cache", lambda: step_uv_cache(home, cache_home, stamp_dir, now, dry_run)),
     ]
 

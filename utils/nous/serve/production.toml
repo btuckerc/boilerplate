@@ -3,7 +3,7 @@
 #
 # Qwen4-35B-A3B on vllm-rdna4 (since 2026-12-04 evening): upstream vLLM PR #71659 (image
 # vllm/vllm-openai-rocm:qwen4) with its compiled extensions rebuilt for gfx1201 plus the RDNA4 overlay
-# in /srv/workspaces/repos/vllm-rdna4 (commit 21ca0ae; every VLLM_RDNA4_* knob below is one overlay
+# in /srv/workspaces/repos/vllm-rdna4 (commit 43fdc23; every VLLM_RDNA4_* knob below is one overlay
 # change, see its README). Checkpoint: Tech2wild W4A16 experts + FP8 PLE table (host RAM), dense
 # linears requantized to INT4 with GPTQ (tools/collect_hessians.py, 524K calibration tokens).
 # nous-eval 2026-12-05 against this endpoint (8b1b7e9ae), vs DaisyRose (daisyrose-1.13.4.toml, 2026-11-24):
@@ -22,8 +22,14 @@
 #   1 client 147-148 tok/s vs 137-140. Dense INT4 HIP GEMV for 5-8 token batches, where vLLM fell back to
 #   Triton (VLLM_RDNA4_DENSE_W4, MIN_M 5): 4 clients 404-406 tok/s aggregate vs 249-253. 4x30K-context
 #   prefill+decode unchanged (52-54 s). Tested and parked: fused HC kernel (slower), MoE M>16 kernel.
-# Rollbacks: qwen4-llamacpp-1579b0254.toml (llama.cpp Qwen4), daisyrose-1.13.4.toml (DaisyRose).
-rootfs = "/srv/models/engines/vllm-rdna4-21ca0ae03"
+# 43fdc23 adds a sparse-attention prefill kernel (VLLM_RDNA4_QSA_PREFILL) that loads the K/V rows of 8 neighbouring tokens
+#   once, an idea from Strata. nous-eval t2 2026-12-28 vs 21ca0ae: pass; long prompts 5303 vs 2896 tok/s, decode 178.5 vs
+#   177.7, agent replay 22.1 vs 30.0 s, 1-4 clients 11.3 vs 15.8 s. Accuracy: no passing t3. Same engine with another
+#   checkpoint scored 40.7% against 41.1% (inconclusive, +-6 points), so this rests on a direct check: over 234K tokens in 6
+#   configurations 2 fell outside the re-read top 20, with and without the kernel. LCB of this model on 21ca0ae varies by
+#   itself: 47.7, 41.1 and 44.2% in three runs. 2176 tokens per step pads the kernel's batches best.
+# Rollbacks: the same spec with rootfs vllm-rdna4-21ca0ae03, 2048 and no VLLM_RDNA4_QSA_PREFILL; qwen4-llamacpp-1579b0254.toml (llama.cpp Qwen4), daisyrose-1.13.4.toml (DaisyRose).
+rootfs = "/srv/models/engines/vllm-rdna4-43fdc23e8"
 served_model_name = "Qwen4-35B-A3B"
 home = "/srv/workspaces/vllm-cache/home-vllm-rdna4"
 args = [
@@ -42,7 +48,7 @@ args = [
   # Pin sampling for clients that send none (checkpoint default T=1.0): matches what nous-eval measured,
   # and DaisyRose's T=1.0 used 69% more tokens for the same pass rate.
   "--override-generation-config", '{"temperature": 0.6, "top_p": 0.95, "top_k": 20}',
-  "--max-num-batched-tokens", "2048",
+  "--max-num-batched-tokens", "2176",
   "--mamba-ssm-cache-dtype", "bfloat16",
   "--compilation-config.cudagraph_mode", "FULL_DECODE_ONLY",
   "--compilation-config.cudagraph_capture_sizes", "[2,4,6,8]",
@@ -50,6 +56,7 @@ args = [
 [mounts]
 "/models" = "/srv/models/vllm"
 [env]
+VLLM_RDNA4_QSA_PREFILL = "1"
 VLLM_RDNA4_THINK_BUDGET_FRAC = "0.8"
 VLLM_RDNA4_MTP_DRAFT_VOCAB = "/root/dvocab/qwen4-draft-ids.txt"
 VLLM_RDNA4_DENSE_W4 = "1"

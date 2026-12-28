@@ -4,6 +4,17 @@ This repository is the shared chezmoi source for macOS and Linux hosts. It keeps
 shell, editor, terminal, tool, and host-specific configuration in one reviewed
 Git baseline.
 
+## What should I run on a new or existing machine?
+
+| Situation | Start here | What to expect |
+| --- | --- | --- |
+| Inspect a fresh Mac or Linux host | `./setup --plan` | Review the bootstrap steps before running setup. |
+| Review changes in a worktree | `chezmoi -S "$PWD" diff` | Compare the proposed files with the current home directory. |
+| Check a configured host | `decent-angl-sync status` | Check the source path, branch, pending changes and live drift. |
+
+This is my personal configuration. Review the [setup script](setup) and
+[update workflow](UPDATING.md) before adopting it on another machine.
+
 ## Fresh host
 
 ```sh

@@ -12,7 +12,7 @@ test "head parsing" {
     assert head_end(std.bytes.of_str(h)) == h.len()
     assert head_end(std.bytes.of_str("GET / HTTP/1.1\r\nHost")) == 0
     assert header(h, "content-length") == .Some("5")
-    assert forward_head(h, 9) == "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a:b\r\nConnection: close\r\nContent-Length: 9\r\n\r\n"
+    assert forward_head(h, 9) == "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer a:b\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 9\r\n\r\n"
 }
 test "model names" {
     assert named("{\"messages\":[{\"content\":\"\\\"model\\\": \\\"nous\\\"\"}],\"model\":\"a\",\"x\":{\"model\":3}}") == .Some("a")

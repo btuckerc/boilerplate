@@ -370,9 +370,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nous-router
 sudo tailscale serve --bg --tcp 8080 tcp://127.0.0.1:8079
 ```
 
-To run only the fast model, keep the router and take the smart model out of `router.json` and `models/`, or simply
-never name it. Full undo: revert this change in the repo and `decent-angl-sync reconcile` first, because the clients
-name ids only the router knows. Then `sudo nous-model use Qwen4-35B-A3B`,
+Undo: revert this change in the repo and `decent-angl-sync reconcile`, then wait until
+`decent-angl-sync status` is clean on every workstation: the clients name ids only the router knows. Then `sudo nous-model use Qwen4-35B-A3B`,
 `sudo tailscale serve --bg --tcp 8080 tcp://127.0.0.1:8080` and `sudo systemctl disable --now nous-router`. A knob change edits both the spec in `models/` and, when that model is
 loaded, `serve.toml` (`sudo nous-model use ID` does the second and restarts).
 

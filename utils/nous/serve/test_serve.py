@@ -501,6 +501,19 @@ def test_a_skipped_start_is_not_taken_for_success(two):
     assert switch.main(["use", "smart"]) == 1 and switch.name(two.spec.read_text()) == "fast"
 
 
+def test_a_stop_while_the_model_loads_stays_a_stop(two, monkeypatch):
+    inner = switch.systemctl
+
+    def stopping(*args):
+        if args[0] == "restart":
+            two.fails.add("smart")
+            two.enabled[0] = "disabled"
+        return inner(*args)
+    monkeypatch.setattr(switch, "systemctl", stopping)
+    assert switch.main(["use", "smart"]) == 1
+    assert switch.name(two.spec.read_text()) == "fast" and two.restarts() == 1
+
+
 def test_cpus_follow_the_spec_and_reset(two):
     slice_cpus = lambda: two.calls[-1][-1]
     assert switch.main(["cpus"]) == 0 and slice_cpus() == "AllowedCPUs=8-11"

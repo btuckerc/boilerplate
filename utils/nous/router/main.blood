@@ -57,18 +57,30 @@ pub fn forward_head(head: str, body_len: u64) -> str {
     out
 }
 
-/// `body` with its model name `from` replaced by `to`.
+/// `body` with its own `"model": "from"` renamed to `to`. Only the outermost object counts: messages and metadata may hold the same text.
 pub fn rename(body: str, from: str, to: str) -> str {
-    let at = 0u64
-    while true {
-        let k = try { body.find_from("\"model\"", at)? } catch { std.NotFound { .. } => { return body.clone() } }
-        let rest = body[k + 7..].trim_start()
-        if rest.starts_with(":") {
-            let v = rest[1..].trim_start()
-            let old = "\"${from}\""
-            if v.starts_with(old) { return "${body[0..k]}\"model\": \"${to}\"${v[old.len()..]}" }
+    let b = std.bytes.of_str(body)
+    let depth = 0u64
+    let i = 0u64
+    let key = false
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            let start = i
+            i = i + 1
+            while i < b.len() && b[i] != 34u8 { i = i + if b[i] == 92u8 { 2 } else { 1 } }
+            i = i + 1
+            if i > b.len() { return body.clone() }
+            if depth == 1 {
+                if key && body[start..i] == "\"${from}\"" { return "${body[0..start]}\"${to}\"${body[i..]}" }
+                key = body[start..i] == "\"model\"" && body[i..].trim_start().starts_with(":")
+            }
+            continue
         }
-        at = k + 7
+        if c == 123u8 || c == 91u8 { depth = depth + 1 }
+        if c == 125u8 || c == 93u8 { depth = depth - 1 }
+        if c == 44u8 { key = false }
+        i = i + 1
     }
     body.clone()
 }

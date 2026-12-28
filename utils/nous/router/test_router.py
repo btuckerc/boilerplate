@@ -18,7 +18,7 @@ class E(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 class V(http.server.ThreadingHTTPServer): request_queue_size = 256
 bp, rp = port(), port(); srv = V(("127.0.0.1", bp), E); threading.Thread(target=srv.serve_forever, daemon=True).start()
-sw = D / "swap"; sw.write_text(f'#!/bin/sh\n[ -e {D}/broken ] && exit 1\necho swap $1 >> {D}/swaps\nsleep 1\necho "served_model_name = \\"$1\\"" > {spec}\n'); sw.chmod(0o755)
+sw = D / "swap"; sw.write_text(f'#!/bin/sh\n[ -e {D}/broken ] && exit 1\necho swap $1 >> {D}/swaps\necho "served_model_name = \\"$1\\"" > {spec}\nsleep 1\n'); sw.chmod(0o755)
 spec.write_text('served_model_name = "fast"\n')
 (D / "c.json").write_text(json.dumps(dict(listen=rp, backend=bp, spec=str(spec), switch=["/usr/bin/env", str(sw)], quiet_s=1, patience_s=4, wait_s=8, models=[dict(id="smart", context=131072), dict(id="fast", context=262144)])))
 P = subprocess.Popen([sys.argv[1], str(D / "c.json")]); time.sleep(.5)
@@ -42,6 +42,12 @@ try:
             if r[0] != 200: bad.append(r)
     T = [threading.Thread(target=busy) for _ in range(3)]; [t.start() for t in T]; t0 = time.time(); r = req("fast"); dt = time.time() - t0; time.sleep(.2); stop.set(); [t.join() for t in T]
     assert r[0] == 200 and 3.5 < dt < 8, (r, dt); assert not bad and all(m == c for m, c, _ in log), bad; print(f"ok a swap cannot starve under steady traffic ({dt:.1f} s), and no request met the wrong model")
+    now = json.loads(req("", "/v1/models", "GET")[1])["data"]; a, b = [m["id"] for m in sorted(now, key=lambda m: not m["loaded"])]; n0 = len(swaps())
+    with cf.ThreadPoolExecutor(4) as ex:  # both models wait when the reply ends: each gets its turn, and "nous" never causes a swap
+        w = [ex.submit(req, a, n=60, gap=.1)]; time.sleep(.3); w.append(ex.submit(req, b)); time.sleep(4.3); w += [ex.submit(req, a), ex.submit(req, "nous")]
+        assert [x.result()[0] for x in w] == [200] * 4, [x.result() for x in w]
+    assert len(swaps()) - n0 <= 2, swaps(); assert all(m == c for m, c, _ in log); print("ok opposing waiters both get served")
+    assert req("nous", metadata=dict(model="nous"))[0] == 200 and log[-1][0] != "nous"; r = http.client.HTTPConnection("127.0.0.1", rp, timeout=30); r.request("POST", "/v1/chat/completions", '{"metadata":{"model":"nous"},"model":"nous"}'); assert r.getresponse().status == 200 and log[-1][0] != "nous"; print("ok only the request's own model name is replaced")
     c = socket.create_connection(("127.0.0.1", rp)); body = json.dumps(dict(model=spec.read_text().split('"')[1], n=200, gap=.05)).encode(); c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body); c.recv(100); c.close(); assert aborted.wait(3); print("ok a client that leaves stops its reply")
     (D / "broken").write_text(""); other = "smart" if "fast" in spec.read_text() else "fast"; time.sleep(1.2); assert req(other)[0] == 503; (D / "broken").unlink(); assert req(other)[0] == 200; print("ok a failed swap answers 503, and the next try works")
     srv.shutdown(); srv.server_close(); assert req(other)[0] == 503; print("ok 503 while the engine is down")

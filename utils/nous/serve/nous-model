@@ -48,6 +48,23 @@ def systemctl(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["/usr/bin/systemctl", *args], capture_output=True, text=True)
 
 
+def leased() -> bool:
+    """A lease unit is systemd's and can outlive the caller that held LOCK; restarting llama would end it."""
+    units = systemctl("list-units", "--all", "--plain", "--no-legend", "--no-pager", "llama-yield-*.service").stdout
+    return any(len(p := line.split()) >= 4 and p[2] in {"active", "activating", "deactivating", "reloading"}
+               for line in units.splitlines())
+
+
+def start(text: str) -> str | None:
+    """Install a spec and restart; None once it serves. A skipped start (ExecCondition: the GPU is gone or stuck)
+    leaves the unit inactive while systemctl reports success."""
+    install(text)
+    done = systemctl("restart", UNIT)
+    if done.returncode == 0 and systemctl("is-active", UNIT).returncode == 0:
+        return None
+    return done.stderr.strip() or f"{UNIT} did not become active"
+
+
 def use(want: str) -> str | None:
     """Serve `want`; None when it does, else why not."""
     specs = models()
@@ -58,14 +75,13 @@ def use(want: str) -> str | None:
     before = SPEC.read_text()
     if before == specs[want] and systemctl("is-active", UNIT).returncode == 0:
         return None
-    install(specs[want])
-    done = systemctl("restart", UNIT)
-    if done.returncode == 0:
+    if leased():
+        return "a GPU lease is active"
+    why = start(specs[want])
+    if why is None:
         return None
-    if before != specs[want]:
-        install(before)
-        systemctl("restart", UNIT)
-    return f"{want} did not start, {name(before)} restored: {done.stderr.strip()}"
+    back = start(before)
+    return f"{want} did not start ({why}); {name(before)} " + ("is back" if back is None else f"did not start either ({back})")
 
 
 def cpus(argv: list[str]) -> int:

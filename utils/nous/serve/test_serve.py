@@ -447,17 +447,20 @@ def two(tmp_path, monkeypatch):
         (tmp_path / "models" / f"{m}.toml").write_text(f'served_model_name = "{m}"\n')
     spec = tmp_path / "serve.toml"
     spec.write_text('served_model_name = "fast"\n')
-    calls, fails, enabled = [], set(), ["enabled"]
+    calls, fails, enabled, lease = [], set(), ["enabled"], [""]
+    skipped = [False]  # ExecCondition said no: restart succeeds, the unit stays inactive
 
     def systemctl(*args):
         calls.append(args)
         bad = args[0] == "restart" and switch.name(spec.read_text()) in fails
-        return subprocess.CompletedProcess(args, int(bad), enabled[0], "it broke" if bad else "")
+        if args[0] == "is-active":
+            return subprocess.CompletedProcess(args, 3 if skipped[0] else 0, "", "")
+        return subprocess.CompletedProcess(args, int(bad), lease[0] if args[0] == "list-units" else enabled[0], "it broke" if bad else "")
 
     for key, value in {"SPEC": spec, "MODELS": tmp_path / "models", "LOCK": tmp_path / "lock", "systemctl": systemctl}.items():
         monkeypatch.setattr(switch, key, value)
     monkeypatch.setattr(switch.os, "geteuid", lambda: 0)
-    return type("Two", (), dict(spec=spec, calls=calls, fails=fails, enabled=enabled, lock=tmp_path / "lock",
+    return type("Two", (), dict(spec=spec, calls=calls, fails=fails, enabled=enabled, lease=lease, skipped=skipped, lock=tmp_path / "lock",
                                 restarts=lambda self: calls.count(("restart", switch.UNIT))))()
 
 
@@ -485,6 +488,17 @@ def test_switch_refuses_a_lease_an_intentional_stop_and_an_unknown_model(two):
         fcntl.flock(held, fcntl.LOCK_EX)
         assert switch.main(["use", "smart"]) == 75
     assert switch.name(two.spec.read_text()) == "fast" and two.restarts() == 0
+
+
+def test_switch_refuses_a_lease_whose_caller_died(two):
+    two.lease[0] = "llama-yield-gpu.service loaded active running GPU lease: x"
+    assert switch.main(["use", "smart"]) == 1
+    assert switch.name(two.spec.read_text()) == "fast" and two.restarts() == 0
+
+
+def test_a_skipped_start_is_not_taken_for_success(two):
+    two.skipped[0] = True
+    assert switch.main(["use", "smart"]) == 1 and switch.name(two.spec.read_text()) == "fast"
 
 
 def test_cpus_follow_the_spec_and_reset(two):

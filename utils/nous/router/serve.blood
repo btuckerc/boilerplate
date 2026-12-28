@@ -36,13 +36,16 @@ priv fn relay(client: std.os.Fd, engine: std.os.Fd, mut started: bool) needs { s
     }
 }
 
-/// Waits until a request for model `want` may run, swapping models when it is time. True when it may run (and is counted as running).
-priv fn admit(c: Config, s: Mutex<State>, want: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+/// Waits until a request may run, swapping models when it is time, and returns the model it runs on (it is then counted as running).
+/// `ask` is the model it names, or none for whichever is loaded, which never causes a swap.
+priv fn admit(c: Config, s: Mutex<State>, ask: Option<u64>) -> Option<u64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let start = std.sys.Clock.now()
     let queued = false
     while true {
         let now = std.sys.Clock.now()
-        let same = current(c) == .Some(want)
+        let on = current(c)
+        let want = ask ?? (on ?? 0)
+        let same = on == .Some(want)
         let late = now >= start + secs(c.wait_s)
         let was = queued
         let next = s.with { mut v =>
@@ -54,7 +57,7 @@ priv fn admit(c: Config, s: Mutex<State>, want: u64) -> bool needs { std.sys.Fs,
             n
         }
         queued = if same || late { false } else { true }
-        if next == .Go { return true }
+        if next == .Go { return .Some(want) }
         if next == .Switch {
             let cmd = std.sys.command(c.switch[0])
             let i = 1u64
@@ -65,12 +68,12 @@ priv fn admit(c: Config, s: Mutex<State>, want: u64) -> bool needs { std.sys.Fs,
             let ok = try { let _ = std.sys.Process.run(cmd)?; true } catch { e => { std.sys.Stdio.eprintln("router: could not load ${c.models[want].id}"); false } }
             let done = std.sys.Clock.now()
             let still = queued
-            s.with { mut v => v.switching = false; v.idle_since = done; if !ok && still { v.wanted = v.wanted - 1 } }
+            s.with { mut v => v.switching = false; v.idle_since = done; v.wanted_since = done; if !ok && still { v.wanted = v.wanted - 1 } }
             std.sys.Stdio.eprintln("router: ready after ${(done - now) / 1_000_000_000} s")
-            if !ok { return false }
-        } else if late { return false } else { std.sys.Clock.sleep(std.time.millis(100)) }
+            if !ok { return .None }
+        } else if late { return .None } else { std.sys.Clock.sleep(std.time.millis(100)) }
     }
-    false
+    .None
 }
 
 priv fn exchange(fd: std.os.Fd, c: Config, s: Mutex<State>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -91,17 +94,14 @@ priv fn exchange(fd: std.os.Fd, c: Config, s: Mutex<State>) needs { std.sys.Net,
     let body = std.text.from_utf8_slice(b.view_of()[end..end + need])?
     let post = head.starts_with("POST ")
     let ask = if post { named(body) } else { Option<str>.None }
-    let now = current(c)
-    let want = now
     if ask is .Some(name) {
+        let want = Option<u64>.None
         if name != "nous" {
             let i = 0u64
-            want = .None
             while i < c.models.len() { if c.models[i].id == name { want = .Some(i) }; i = i + 1 }
             if want.is_none() { refuse(fd, "404 Not Found", "unknown model; GET /v1/models lists them"); return }
         }
-        let .Some(w) = want else { refuse(fd, "503 Service Unavailable", "no model is installed"); return }
-        if !admit(c, s, w) { refuse(fd, "503 Service Unavailable", "the model could not be loaded now; try again"); return }
+        let .Some(w) = admit(c, s, want) else { refuse(fd, "503 Service Unavailable", "the model could not be loaded now; try again"); return }
         if name == "nous" { body = rename(body, "nous", c.models[w].id) }
     } else { s.with { mut v => v.running = v.running + 1 } }
     defer { let t = std.sys.Clock.now(); s.with { mut v => v.running = v.running - 1; v.idle_since = t } }

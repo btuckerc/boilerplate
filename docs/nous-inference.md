@@ -367,11 +367,13 @@ sudo install -m 0644 llama.service router/nous-router.service /etc/systemd/syste
 sudo install -D -m 0644 gpu-lease/llama-yield-gpu.service.d/memlock.conf /etc/systemd/system/llama-yield-gpu.service.d/memlock.conf
 sudo install -m 0644 memory-guard/earlyoom /etc/default/earlyoom && sudo systemctl restart earlyoom
 sudo systemctl daemon-reload && sudo systemctl enable --now nous-router
-tailscale serve --bg --tcp 8080 tcp://127.0.0.1:8079
+sudo tailscale serve --bg --tcp 8080 tcp://127.0.0.1:8079
 ```
 
-Undo: `tailscale serve --bg --tcp 8080 tcp://127.0.0.1:8080`, `sudo nous-model use Qwen4-35B-A3B`, then
-`sudo systemctl disable --now nous-router`. A knob change edits both the spec in `models/` and, when that model is
+To run only the fast model, keep the router and take the smart model out of `router.json` and `models/`, or simply
+never name it. Full undo: revert this change in the repo and `decent-angl-sync reconcile` first, because the clients
+name ids only the router knows. Then `sudo nous-model use Qwen4-35B-A3B`,
+`sudo tailscale serve --bg --tcp 8080 tcp://127.0.0.1:8080` and `sudo systemctl disable --now nous-router`. A knob change edits both the spec in `models/` and, when that model is
 loaded, `serve.toml` (`sudo nous-model use ID` does the second and restarts).
 
 The Strata image is built from `serve/strata/` plus the 0.1.94 HIP release (engine and terminal folders):

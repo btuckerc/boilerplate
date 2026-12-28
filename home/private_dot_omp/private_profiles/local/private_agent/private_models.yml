@@ -6,8 +6,9 @@ providers:
     api: openai-completions
     auth: none
     models:
-      - id: Swift-1.5-Flash-Next
-        name: Nous Swift 1.5 (smart)
+      # Whichever of the two is loaded: small jobs never cause a swap.
+      - id: nous
+        name: Nous (loaded model)
         reasoning: true
         input: [text, image]
         contextWindow: 262144
@@ -23,8 +24,8 @@ providers:
           maxTokensField: max_tokens
           extraBody:
             min_p: 0
-      - id: Qwen4-35B-A3B
-        name: Nous Qwen4 35B-A3B (fast)
+      - id: Swift-1.5-Flash-Next
+        name: Nous Swift 1.5 (smart)
         reasoning: true
         input: [text, image]
         contextWindow: 262144
@@ -32,9 +33,8 @@ providers:
         cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
         thinking: *thinking
         compat: *compat
-      # Whichever of the two is loaded: small jobs never cause a swap.
-      - id: nous
-        name: Nous (loaded model)
+      - id: Qwen4-35B-A3B
+        name: Nous Qwen4 35B-A3B (fast)
         reasoning: true
         input: [text, image]
         contextWindow: 262144

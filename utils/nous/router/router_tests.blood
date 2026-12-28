@@ -17,5 +17,7 @@ test "head parsing" {
 test "model names" {
     assert named("{\"messages\":[{\"content\":\"\\\"model\\\": \\\"nous\\\"\"}],\"model\":\"a\",\"x\":{\"model\":3}}") == .Some("a")
     assert named("[]") == .None
-    assert rename("{\"t\":{\"model\":{}},\"model\" : \"nous\",\"n\":1}", "nous", "big") == "{\"t\":{\"model\":{}},\"model\": \"big\",\"n\":1}"
+    assert rename("{\"t\":{\"model\":{}},\"model\" : \"nous\",\"n\":1}", "nous", "big") == "{\"t\":{\"model\":{}},\"model\" : \"big\",\"n\":1}"
+    let twice = "{\"metadata\":{\"model\":\"nous\"},\"user\":\"model\",\"x\":\"nous\",\"model\":\"nous\"}"
+    assert rename(twice, "nous", "big") == "{\"metadata\":{\"model\":\"nous\"},\"user\":\"model\",\"x\":\"nous\",\"model\":\"big\"}"
 }

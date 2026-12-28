@@ -22,6 +22,7 @@ providers:
           supportsStore: false
           supportsDeveloperRole: false
           maxTokensField: max_tokens
+          thinkingFormat: openai # else OMP 19 probes each model with extra requests
           extraBody:
             min_p: 0
       - id: Swift-1.5-Flash-Next

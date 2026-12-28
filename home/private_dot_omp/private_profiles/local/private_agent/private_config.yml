@@ -27,6 +27,7 @@ disabledProviders:
   - cursor
   - agents
   - lm-studio
+  - llama.cpp
   - ollama
   - anthropic
   - openai-codex
@@ -46,6 +47,8 @@ spelling:
 
 composer:
   shape: box
+  # A prediction resends the whole conversation after every turn.
+  predictions: false
 retry:
   enabled: true
   maxRetries: 1
@@ -67,6 +70,8 @@ task:
   # Keep this on or OMP drops yield and output schemas (scout).
   structured: true
   enableEffort: false
+  # Cloud sessions may not read this lane's agents or wake them.
+  crossInstance: false
   showResolvedModelBadge: true
   softRequestBudget: 40
   maxRuntimeMs: 1200000
@@ -87,15 +92,10 @@ fetch:
 tools:
   approvalMode: yolo
   intentTracing: false
-  xdev: true
-  xdevDocs: catalog
+  commands: true
+  commandDocs: catalog
 astGrep:
   enabled: true
-bash:
-  autoBackground:
-    enabled: true
-    thresholdMs: 15000
-
 compaction:
   enabled: true
   methodOrder:
@@ -133,9 +133,10 @@ statusLine:
 
 display:
   pinnedAgents: collapsed
-  showTokenUsage: false
+  usage:
+    enabled: false
   cacheMissMarker: true
-  hideToolActivity: true
+  toolActivity: hidden
   shimmer: disabled
   smoothStreaming: false
 
@@ -152,8 +153,6 @@ features:
   unexpectedStopDetection: none
 
 skills:
-  enableCodexUser: false
-  enableClaudeUser: false
   enableClaudeProject: false
   enablePiUser: true
   enablePiProject: true
@@ -161,15 +160,13 @@ skills:
   enableAgentsProject: false
 
 commands:
-  enableClaudeUser: false
   enableClaudeProject: false
-  enableOpencodeUser: false
   enableOpencodeProject: false
 
 bashInterceptor:
   enabled: true
 secrets:
-  enabled: true
+  enabled: "on"
 
 startup:
   quiet: true

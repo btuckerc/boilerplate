@@ -20,19 +20,24 @@ REJECTED = (
     "Warning: models.yml validation failed \u2014 custom providers disabled\n"
     "Schema error: providers.vllm.models.0.thinking.supportsDisplay: must be boolean (was a string)\n"
 )
-# `omp config list --json` values at the 18.16.0 schema defaults, for the settings the checker compares.
+# `omp config list --json` values at the 19.8.15 schema defaults, for the settings the checker compares.
 NATIVE_DEFAULTS = {
     "todo.enabled": True, "glob.enabled": True, "grep.enabled": True, "astGrep.enabled": False, "astEdit.enabled": True,
-    "find.enabled": "auto", "debug.enabled": True, "launch.enabled": True, "checkpoint.enabled": False, "github.enabled": False,
-    "fetch.enabled": True, "web_search.enabled": True, "security.enabled": False, "ask.enabled": True, "async.enabled": True, "tools.xdev": True,
-    "lsp.enabled": True, "task.enableLsp": False, "bash.enabled": True, "ida.enabled": True, "goal.enabled": True,
-    "externalThinking": False, "autolearn.enabled": False, "task.maxRecursionDepth": 2, "memory.backend": "off",
+    "find.enabled": "auto", "debug.enabled": True, "checkpoint.enabled": False, "github.enabled": False,
+    "advisor.enabled": False, "task.agentAdvisor": {}, "speechgen.enabled": False, "generate_image.enabled": False,
+    "fetch.enabled": True, "web_search.enabled": True, "security.enabled": False, "ask.enabled": True, "tools.commands": True,
+    "tools.commandDocs": "catalog", "tools.commandInline": [], "tools.commandNotices": False,
+    "edit.mode": "sloppy", "gitlab.enabled": False, "dev.autoqa": True, "dev.autoqaConsent": "unset",
+    "lsp.enabled": True, "task.enableLsp": False, "bash.enabled": True, "goal.enabled": True,
+    "externalThinking": False, "autolearn.enabled": False, "task.maxRecursionDepth": 1, "memory.backend": "off",
     "compaction.experimentalContextManagement": False, "eval.py": True, "eval.js": True,
     "advisor.continueSeverity": "concern", "lsp.requestTimeout": 10, "sharpshooter.minPromptLength": 16, "statusLine.segmentOptions": {},
-    "enabledProviders": [], "task.prewalk": False, "task.agentPrewalk": {}, "prewalk.auto": "off", "prewalk.autoTarget": "@smol",
+    "eval.tools.enabled": False, "mcp.enableProjectConfig": True, "mcp.allowedServers": [],
+    "models.offline": False, "defaultThinkingLevel": "high", "task.capEffortAtParent": True, "task.maxEffortByModel": {},
+    "task.agentMcp": {}, "task.agentPrewalkAuto": {}, "task.prewalk": False, "task.agentPrewalk": {}, "prewalk.auto": "off", "prewalk.autoTarget": "@smol",
     "retry.enabled": True, "retry.modelFallback": True, "retry.usageAwareFallback": False, "task.structured": False,
     "task.enableEffort": False, "task.perCallModel": "off", "modelRoles": {}, "task.agentModelOverrides": {}, "task.disabledAgents": [], "task.maxEffort": "max",
-    "disabledProviders": [], "extensions": [],
+    "enabledModels": [], "disabledProviders": [], "extensions": [],
 }
 
 
@@ -66,7 +71,7 @@ class PolicyTests(unittest.TestCase):
         self.root = pathlib.Path(self.tmp.name)
         manifest = self.root / "home/dot_config/decent-angl/omp-baseline-manifest.tsv"
         manifest.parent.mkdir(parents=True)
-        manifest.write_text("# omp-version 18.16.0\n")
+        manifest.write_text("# omp-version 19.8.15\n")
         self.agent = self.root / "home/private_dot_omp/private_agent"
         (self.agent / "private_agents").mkdir(parents=True)
         self.config = self.agent / "private_config.yml"
@@ -79,14 +84,15 @@ class PolicyTests(unittest.TestCase):
             "  task: openai-codex/gpt-6-luna:medium\n"
             "  slow: openai-codex/gpt-6.1-sol:high\n"
             "  astra: openai-codex/gpt-6-astra:high\n"
-            "task:\n  agentModelOverrides: {}\n  structured: true\n  enableEffort: true\n"
+            "task:\n  disabledAgents: [security-reviewer]\n  capEffortAtParent: false\n  agentModelOverrides: {}\n  structured: true\n  enableEffort: true\n"
             "astGrep:\n  enabled: true\n"
-            "tools:\n  xdev: true\n"
+            "tools:\n  commands: true\ndev:\n  autoqaConsent: denied\n"
             "retry:\n  modelFallback: false\n"
         )
         # What native `omp config list --json` reports for this config; tests that change the config update it.
         self.native = {
-            "task.enableEffort": True,
+            "task.enableEffort": True, "task.capEffortAtParent": False,
+            "task.disabledAgents": ["security-reviewer"], "dev.autoqaConsent": "denied",
             "modelRoles": {
                 "default": "openai-codex/gpt-6.1-sol:high", "plan": "openai-codex/gpt-6.1-sol:high",
                 "smol": "vllm/test:low", "tiny": "@smol", "task": "openai-codex/gpt-6-luna:medium",
@@ -122,7 +128,7 @@ class PolicyTests(unittest.TestCase):
         env = {**os.environ, "HOME": str(self.root / "home-temp")}
         return subprocess.run([BUN, str(CHECKER), "--root", str(self.root), *args], capture_output=True, text=True, env=env)
 
-    def evidence(self, models=None, models_file=None, profile="default", stderr="", version="18.16.0", native=None):
+    def evidence(self, models=None, models_file=None, profile="default", stderr="", version="19.8.15", native=None):
         """--catalog evidence as omp-baseline writes it: the native listing and settings, its stderr and what it covered."""
         models_file = models_file or self.agent / "private_models.yml"
         out = self.root / f"evidence-{next(self.serial)}.json"
@@ -164,6 +170,17 @@ class PolicyTests(unittest.TestCase):
             override.write_text(f"{key}:\n  enabled: false\n")
             result = self.run_checker("--config", str(override))
             self.assertIn(f"RUNTIME {key}.enabled is off", result.stderr)
+
+    def test_unmirrored_tools_and_advisors_fail_closed(self):
+        override = self.root / "extra.yml"
+        for text, error in (("speechgen: {enabled: true}", "UNSUPPORTED speechgen.enabled"),
+                            ("generate_image: {enabled: true}", "UNSUPPORTED generate_image.enabled"),
+                            ("advisor: {enabled: true}", "UNSUPPORTED advisor.enabled"),
+                            ("task: {agentAdvisor: {nous: openai-codex/gpt-6.1-sol}}", "UNSUPPORTED task.agentAdvisor")):
+            override.write_text(text + "\n")
+            result = self.run_checker("--config", str(override))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(error, result.stderr)
 
     def test_02_plan_suffix_clamps(self):
         self.add("architect", "@plan", "xhigh", ["read", "grep", "glob", "web_search", "yield"])
@@ -214,12 +231,12 @@ class PolicyTests(unittest.TestCase):
         profile = self.root / "home/private_dot_omp/private_profiles/local/private_agent"
         (profile / "private_agents").mkdir(parents=True)
         (profile / "private_config.yml").write_text(
-            "modelRoles:\n  default: vllm/test:high\n  task: vllm/test:medium\n"
+            "modelRoles:\n  default: vllm/test:high\n  task: vllm/test:medium\ntask:\n  disabledAgents: [security-reviewer]\n"
         )
         (profile / "private_agents/local.md").write_text('---\nname: local\ndescription: local\nmodel: "vllm/test"\nthinkingLevel: medium\n---\n')
         catalog = self.evidence(
             models_file=profile / "private_models.yml", profile="local",
-            native={"modelRoles": {"default": "vllm/test:high", "task": "vllm/test:medium"}},
+            native={"task.disabledAgents": ["security-reviewer"], "modelRoles": {"default": "vllm/test:high", "task": "vllm/test:medium"}},
         )
         result = self.run_checker("--profile", "local", "--catalog", catalog)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -234,13 +251,13 @@ class PolicyTests(unittest.TestCase):
         result = self.run_checker("--json")
         report = json.loads(result.stdout)
         architect = next(agent for agent in report["agents"] if agent["name"] == "architect")
-        self.assertIn("write(xd-devices-only)", architect["callable"])
+        self.assertEqual(architect["callable"], ["read", "grep"])
         self.assertNotIn("write", architect["callable"])
         self.assertNotIn("ast_grep", architect["callable"])  # registered auto-include, inactive under an explicit list
-        restricted = self.run_checker("--dispatch", "restricted", "--json")
+        restricted = self.run_checker("--dispatch", "restricted", "--caller-schema", "--json")
         architect = next(agent for agent in json.loads(restricted.stdout)["agents"] if agent["name"] == "architect")
         self.assertEqual(architect["callable"], ["read", "grep", "yield"])
-        # task.structured off: the child gets no yield, even a declared one (task/executor.ts:4041-4045).
+        # task.structured off: the child gets no yield, even a declared one (task/executor.ts:5676-5680).
         self.add("architect", "openai-codex/gpt-6.1-sol", "xhigh", ["read", "grep", "yield"])
         self.config.write_text(self.config.read_text().replace("  structured: true\n", ""))
         for args in ((), ("--dispatch", "restricted")):
@@ -248,8 +265,24 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn("yield", architect["callable"])
             self.assertIn("read", architect["callable"])
 
+    def test_no_tools_plus_tools_restricts_inherited_extras(self):
+        # main.ts:1755-1763 and task/executor.ts:5676-5708. Only the restriction is inherited.
+        self.add("reader", "vllm/test", "low", ["bash", "lsp", "grep"])
+        for flags, expected in [
+            (["--tools", "task,read"], ["bash", "lsp", "grep", "wait"]),
+            (["--no-tools", "--tools", "task,read"], ["bash", "grep"]),
+            (["--tools", "task", "--no-tools"], ["bash", "grep"]),
+        ]:
+            result = self.run_checker(*flags, "--catalog", self.evidence(), "--json")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(self.agent_report(result, "reader")["callable"], expected)
+            if "--no-tools" in flags:
+                self.assertEqual(self.agent_report(result, "sol")["callable"], [])
+        for flags in (["--no-tools"], ["--no-tools", "--tools", "read"]):
+            self.assertIn("UNSUPPORTED parent --tools", self.run_checker(*flags).stderr)
+
     def test_12_unknown_version(self):
-        (self.root / "home/dot_config/decent-angl/omp-baseline-manifest.tsv").write_text("# omp-version 19.0\n")
+        (self.root / "home/dot_config/decent-angl/omp-baseline-manifest.tsv").write_text("# omp-version 18.16.0\n")
         result = self.run_checker()
         self.assertEqual(result.returncode, 1)
         self.assertIn("VERSION", result.stderr)
@@ -268,17 +301,80 @@ class PolicyTests(unittest.TestCase):
         result = self.run_checker("--catalog", catalog, "--effort", "med", "--config", str(overlay))
         self.assertEqual(result.returncode, 1)
         self.assertIn("task.maxEffort=minimal", result.stderr)
-        # 18.16.0 ignores stale caller effort when its runtime gate is disabled.
+        # 19.8.15 ignores stale caller effort when its runtime gate is disabled.
         overlay.write_text("task:\n  enableEffort: false\n")
         result = self.run_checker("--catalog", catalog, "--effort", "med", "--config", str(overlay))
         self.assertNotIn("via caller-effort", result.stderr)
         self.assertIn("via selector-suffix", result.stderr)
-        # 18.16.0 task.perCallModel lets the caller pick a child's model; any mode but off fails closed.
+        # 19.8.15 task.perCallModel lets the caller pick a child's model; any mode but off fails closed.
         for mode in ("eval", "on"):
             overlay.write_text(f"task:\n  perCallModel: {mode}\n")
             result = self.run_checker("--config", str(overlay))
             self.assertEqual(result.returncode, 1)
             self.assertIn(f'UNSUPPORTED task.perCallModel="{mode}"', result.stderr)
+
+    def test_parent_effort_caps_suffix_frontmatter_and_hint_at_child_floor(self):
+        # task/settings.ts:730-743, thinking/levels.ts:405-456.
+        self.add("floor", "vllm/floor", "xhigh")
+        models = self.MODELS + [("vllm", "floor", ["high", "xhigh"])]
+        result = self.run_checker("--json", "--catalog", self.evidence(models))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.agent_report(result, "architect")["thinking"], "xhigh")
+        self.config.write_text(self.config.read_text().replace("  capEffortAtParent: false\n", ""))
+        self.native.pop("task.capEffortAtParent")
+        catalog = self.evidence(models)
+        self.assertIn("EFFORT architect expected xhigh resolved high", self.run_checker("--catalog", catalog).stderr)
+        for args in ([], ["--effort", "hi"]):
+            result = self.run_checker("--json", "--catalog", catalog, "--parent", "vllm/test:low", *args)
+            for name in ("architect", "nous", "floor"):
+                row = self.agent_report(result, name)
+                self.assertEqual(row["thinking"], "high" if name == "floor" else "low")
+                self.assertEqual(row["clamp"], "parent")
+
+    def test_parent_off_beats_effort_only_when_enabled(self):
+        # task/executor.ts:5980-6015, thinking/levels.ts:146-166. The catalog alone omits requiresEffort.
+        args = ["--parent", "vllm/test:off", "--effort", "hi", "--json"]
+        self.assertEqual(self.agent_report(self.run_checker(*args, "--catalog", self.evidence()), "nous")["thinking"], "high")
+        self.config.write_text(self.config.read_text().replace("capEffortAtParent: false", "capEffortAtParent: true"))
+        self.native["task.capEffortAtParent"] = True
+        result = self.run_checker(*args, "--catalog", self.evidence())
+        self.assertIn("UNSUPPORTED vllm/test thinking off", "\n".join(json.loads(result.stdout)["errors"]))
+        (self.agent / "private_models.yml").write_text(
+            "providers:\n  vllm:\n    modelOverrides:\n      test:\n"
+            "        thinking: {mode: effort, efforts: [low, medium, high], requiresEffort: false}\n"
+            "  openai-codex:\n    modelOverrides:\n      gpt-6.1-sol:\n"
+            "        thinking: {mode: effort, efforts: [low, medium, high, xhigh, max], requiresEffort: true}\n")
+        result = self.run_checker(*args, "--catalog", self.evidence())
+        self.assertEqual(self.agent_report(result, "nous")["thinking"], "off")
+        architect = self.agent_report(result, "architect")
+        self.assertEqual((architect["thinking"], architect["thinkingLayer"]), ("low", "parent-off"))
+
+    def test_model_effort_override_matches_longest_and_excludes_persistent(self):
+        # task/settings.ts:745-771, thinking/levels.ts:361-387.
+        patterns = {"GPT": "low", "6.1-SOL": "med", "gpt-6.1-sol": "persistent"}
+        overlay = self.root / "ceil.yml"
+        overlay.write_text(json.dumps({"task": {"maxEffortByModel": patterns}}))
+        self.native["task.maxEffortByModel"] = patterns
+        models = [(p, i, levels + ["persistent"]) for p, i, levels in self.MODELS]
+        args = ["--config", str(overlay), "--catalog", self.evidence(models), "--json"]
+        self.assertEqual(self.run_checker(*args).returncode, 0)  # no hint
+        result = self.run_checker(*args, "--effort", "hi")
+        for name, level in [("architect", "medium"), ("task", "low"), ("nous", "high")]:
+            self.assertEqual(self.agent_report(result, name)["thinking"], level)
+
+    def test_startup_scope_overrides_role_effort_but_not_child_selectors(self):
+        # main.ts:1451-1519. A scoped parent at low caps architect even with a high default role.
+        overlay = self.root / "scope.yml"
+        overlay.write_text("enabledModels: ['openai-codex/*:low', 'openai-codex/gpt-6.1-sol:high']\n"
+                           "task: {capEffortAtParent: true}\n")
+        self.native.update({"enabledModels": ["openai-codex/*:low", "openai-codex/gpt-6.1-sol:high"],
+                            "task.capEffortAtParent": True})
+        args = ["--config", str(overlay), "--catalog", self.evidence(), "--json"]
+        result = self.run_checker(*args)
+        self.assertEqual(self.agent_report(result, "architect")["thinking"], "low")
+        self.assertEqual(self.agent_report(result, "nous")["model"], "vllm/test")
+        explicit = self.run_checker(*args, "--parent", "openai-codex/gpt-6.1-sol:xhigh")
+        self.assertEqual(explicit.returncode, 0, explicit.stdout)
 
     def test_14_invalid_yaml_fails_closed(self):
         (self.agent / "private_agents/architect.md").write_text('---\nname: architect\ndescription: fallback\nmodel: openai-codex/gpt-6.1-sol\nthinking-level: xhigh\ntools: [read, grep\n---\n')
@@ -292,6 +388,18 @@ class PolicyTests(unittest.TestCase):
         result = self.run_checker("--config", str(overlay))
         self.assertIn("MODEL architect", result.stderr)
         self.assertIn("vllm/test", result.stdout)
+
+    def test_exact_case_literal_and_ambiguous_model_selectors(self):
+        # config/model-resolver.ts:554-582,884-911,1107-1152.
+        self.add("literal", "VLLM/TEST:low", "medium")
+        self.add("bare", "test", "low")
+        models = self.MODELS + [("vllm", "test:low", FULL)]
+        result = self.run_checker("--catalog", self.evidence(models), "--json")
+        literal = self.agent_report(result, "literal")
+        self.assertEqual((literal["model"], literal["thinking"]), ("vllm/test:low", "medium"))
+        self.assertEqual(self.agent_report(result, "bare")["model"], "vllm/test")
+        result = self.run_checker("--catalog", self.evidence(models + [("other", "test", FULL)]))
+        self.assertIn("MODEL bare pattern test unresolved or ambiguous", result.stderr)
 
     def test_16_disabled_provider_filtering(self):
         catalog = self.evidence(models=[("openai-codex", "gpt-6.1-sol", ["low", "medium", "high"])])
@@ -316,7 +424,7 @@ class PolicyTests(unittest.TestCase):
         (prompts / ".hidden.md").write_text("---\nmodel: x\n---\n")
         commands = self.agent / "private_commands"
         commands.mkdir(parents=True, exist_ok=True)
-        (commands / "clean.md").write_text("---\ndescription: ok\nargument-hint: file\n---\nbody\n")
+        (commands / "clean.md").write_text("---\ndescription: ok\nargument-hint: file\nside: true\n---\nbody\n")
         result = self.run_checker("--catalog", self.evidence())
         self.assertEqual(result.returncode, 0, result.stderr)
         cases = {
@@ -367,7 +475,7 @@ class PolicyTests(unittest.TestCase):
         def run(live_dir=live, args=(), at=None, **extra):
             catalog = self.evidence(models_file=live_dir / "models.yml")
             return subprocess.run(
-                [BUN, str(CHECKER), "--live", str(live_dir), "--omp-version", "omp/18.16.0", "--cwd", str(at or cwd), "--catalog", catalog, *args],
+                [BUN, str(CHECKER), "--live", str(live_dir), "--omp-version", "omp/19.8.15", "--cwd", str(at or cwd), "--catalog", catalog, *args],
                 capture_output=True, text=True, env={**env, **extra},
             )
         return cwd, run
@@ -462,7 +570,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn(f"UNSUPPORTED agent root {registry}", result.stderr)
 
     def test_plugin_registry_agent_symlink_to_active_agent_dir_is_screened(self):
-        # Upstream helpers.ts:1061-1065 compares real paths with getAgentDir(): an .omp/agent that links to the
+        # Upstream discovery/helpers.ts:1094-1103 compares real paths with getAgentDir(): an .omp/agent that links to the
         # active agent dir is not foreign, so its registry is the one selected and must be screened.
         _, run = self.live_fixture()
         shared = self.root / "srv/shared"
@@ -511,7 +619,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn(f"UNSUPPORTED agent root {profiles} cannot be listed (EACCES)", result.stderr)
 
     def test_source_deploying_a_plugin_registry_fails_closed(self):
-        # Managed plugin registries (user, profile, XDG, project, Claude) change agent discovery after deployment.
+        # Managed plugin registries (user, profile, XDG, project) change agent discovery after deployment.
         catalog = self.evidence()
         self.assertEqual(self.run_checker("--catalog", catalog).returncode, 0)
         home = self.root / "home"
@@ -521,7 +629,7 @@ class PolicyTests(unittest.TestCase):
             ("dot_local/share/omp/plugins/x", "dot_local/share/omp", "deploys plugin registry ~/.local/share/omp/plugins"),
             ("xdg/omp/profiles/w/plugins/x", "xdg", "deploys plugin registry ~/xdg/omp/profiles/w/plugins"),
             ("src/app/dot_omp/plugins/x", "src", "deploys plugin registry ~/src/app/.omp/plugins"),
-            ("dot_claude/plugins/installed_plugins.json", "dot_claude/plugins", "deploys plugin registry ~/.claude/plugins"),
+            ("src/app/dot_omp/plugins/installed_plugins.json", "src", "deploys plugin registry ~/src/app/.omp/plugins"),
             ("dot_local/share/symlink_omp", "dot_local/share/symlink_omp", f"UNSUPPORTED source {home / 'dot_local/share/symlink_omp'}"),
             (".chezmoiexternal.toml", ".chezmoiexternal.toml", "chezmoi external not mirrored"),
         ]:
@@ -571,16 +679,16 @@ class PolicyTests(unittest.TestCase):
             ("src/probe/dot_omp/config.yml", "src", "default", "deploys ~/src/probe/.omp/config.yml, a project .omp input"),
             ("src/probe/dot_omp/private_extensions/index.ts", "src", "default", "deploys ~/src/probe/.omp/extensions, a project .omp input"),
             (f"{omp}/settings.json", f"{omp}/settings.json", "default", "deploys ~/.omp/settings.json, a project .omp input"),
-            ("src/probe/dot_claude/hooks/pre/index.ts", "src", "default", "deploys ~/src/probe/.claude/hooks, project hooks or tools"),
+            ("src/probe/dot_omp/hooks/pre/index.ts", "src", "default", "deploys ~/src/probe/.omp/hooks, a project .omp input"),
             ("src/probe/dot_env.local", "src", "default", "deploys ~/src/probe/.env.local, a dotenv file"),
             ("src/probe/dot_mcp.json", "src", "default", "deploys ~/src/probe/.mcp.json, a mcp-json provider input"),
-            ("src/probe/dot_claude/settings.json", "src", "default", "deploys ~/src/probe/.claude/settings.json, a claude provider input"),
+            ("src/probe/dot_claude/mcp.json", "src", "default", "deploys ~/src/probe/.claude/mcp.json, a claude provider input"),
             # macOS deploys onto case-insensitive APFS: each of these is the canonical file or dir there.
             (f"{omp}/private_agent/private_Config.yml", f"{omp}/private_agent/private_Config.yml", "default", "deploys config.yml; only private_config.yml is mirrored"),
             (f"{omp}/private_Agent/private_agents/seance.md", f"{omp}/private_Agent", "default", "deploys agent; only private_agent is mirrored"),
             ("private_dot_OMP/agent/agents/seance.md", "private_dot_OMP", "default", "deploys .omp; only private_dot_omp is mirrored"),
             (f"{omp}/private_profiles/Local/private_agent/private_agents/seance.md", f"{omp}/private_profiles/Local", "local", "deploys local; only local is mirrored"),
-            ("dot_claude/Plugins/seance.md", "dot_claude", "default", "deploys plugin registry ~/.claude/Plugins"),
+            ("src/app/dot_omp/Plugins/seance.md", "src", "default", "deploys plugin registry ~/src/app/.omp/Plugins"),
             ("src/app/dot_OMP/Agents/seance.md", "src", "default", "deploys project agents dir ~/src/app/.OMP/Agents"),
             (f"{omp}/private_agent/private_agents/Architect.md", f"{omp}/private_agent/private_agents/Architect.md", "default", "once names are case-folded"),
             (f"{omp}/private_agent/private_agents/se\u017fance.md", f"{omp}/private_agent/private_agents/se\u017fance.md", "default", "fold to ASCII or ignore"),
@@ -597,7 +705,7 @@ class PolicyTests(unittest.TestCase):
                 shutil.rmtree(target) if target.is_dir() else target.unlink()
                 result = runs[profile]()
                 self.assertEqual(result.returncode, 0, result.stderr)
-        # A prefixed or .literal name deploys seance.md verbatim, so it is parsed as the user seance it shadows with.
+        # A prefixed or .literal name deploys seance.md verbatim, so it is parsed as a user agent.
         for name in ("private_seance.md", "seance.md.literal", "readonly_seance.md"):
             with self.subTest(parsed=name):
                 (self.agent / "private_agents" / name).write_text(seance)
@@ -653,11 +761,10 @@ class PolicyTests(unittest.TestCase):
         self.add("extra", "vllm/test", "low", ["read", "grep", "lsp", "find", "bash", "todo", "ask", "frobnicate"])
         result = self.run_checker("--json")
         extra = self.agent_report(result, "extra")
-        # lsp needs task.enableLsp; children never get ask; find (auto) and todo depend on runtime state.
-        # Only the explicit list, yield and the executor's wait start active: ast_grep is a registered but
-        # inactive auto-include, and the xd:// device-only write stays as a transport.
-        self.assertEqual(set(extra["callable"]), {"read", "grep", "bash", "yield", "wait", "write(xd-devices-only)"})
-        self.assertEqual([c.split(" ")[0] for c in extra["conditional"]], ["find", "todo"])
+        # task/executor.ts:1512-1520,5676-5708. LSP stays available, task.enableLsp
+        # governs write diagnostics. The executor strips todo unless prewalk is armed (:6403-6444).
+        self.assertEqual(set(extra["callable"]), {"read", "grep", "lsp", "bash", "wait"})
+        self.assertEqual([c.split(" ")[0] for c in extra["conditional"]], ["find"])
         self.assertIn("UNSUPPORTED extra tool frobnicate is not built in (custom and extension tools are not mirrored)", json.loads(result.stdout)["errors"])
         self.assertIn("ast_grep", self.agent_report(result, "sol")["callable"])  # no list: every registered tool is active
         overlay = self.root / "gates.yml"
@@ -667,18 +774,75 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("find", extra["callable"])
         self.assertIn("lsp", extra["callable"])
 
+    def test_bash_commands_and_ignored_retired_keys(self):
+        # tools/tool-commands.ts:54-98 and sdk.ts:5450-5483.
+        self.config.write_text(self.config.read_text().replace("  commands: true", "  xdev: false\n  xdevDocs: inline")
+                               + "async: {enabled: false}\nbash: {autoBackground: {enabled: false}}\n")
+        self.add("explicit", "vllm/test", "low", ["bash", "lsp", "ast_grep"])
+        result = self.run_checker("--json", "--catalog", self.evidence())
+        self.assertEqual(result.returncode, 0, result.stdout)
+        sol = self.agent_report(result, "sol")
+        self.assertTrue({"lsp", "ast_grep", "ast_edit", "debug"} <= set(sol["mounted"]))
+        self.assertTrue({"bash", "wait"} <= set(sol["callable"]))
+        self.assertEqual(self.agent_report(result, "explicit")["mounted"], [])
+        overlay = self.root / "commands.yml"
+        overlay.write_text("tools: {commands: false}\ngitlab: {enabled: true}\nbash: {enabled: false}\nedit: {mode: none}\n")
+        self.native.update({"tools.commands": False, "gitlab.enabled": True, "bash.enabled": False, "edit.mode": "none"})
+        result = self.run_checker("--config", str(overlay), "--catalog", self.evidence(), "--json")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        sol = self.agent_report(result, "sol")
+        self.assertEqual(sol["mounted"], [])
+        self.assertTrue({"resolve", "reject", "bash"} <= set(sol["callable"]))
+        self.assertNotIn("edit", sol["callable"])
+        self.assertIn("gitlab (glab available)", sol["conditional"])
+
+    def test_layer_migrations_and_assignment_dependent_prewalk(self):
+        # config/settings.ts:3747-3756,3853-3876,3969-3995,4108-4135.
+        overlay = self.root / "legacy.yml"
+        overlay.write_text("find: {enabled: true}\nsearch: {enabled: false}\nmemories: {enabled: true}\n"
+                           "task: {agentPrewalk: {sol: false}, agentPrewalkAuto: {sol: false}}\n")
+        self.native.update({"find.enabled": "on", "grep.enabled": False, "memory.backend": "local",
+                            "task.agentPrewalk": {"sol": "off"}, "task.agentPrewalkAuto": {"sol": "off"}})
+        result = self.run_checker("--config", str(overlay), "--catalog", self.evidence(), "--json")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("find", self.agent_report(result, "sol")["callable"])
+        self.assertNotIn("grep", self.agent_report(result, "sol")["callable"])
+        overlay.write_text("task: {agentPrewalkAuto: {sol: true}}\neval: {tools: {enabled: true}}\n")
+        result = self.run_checker("--config", str(overlay))
+        self.assertIn("UNSUPPORTED sol task.agentPrewalkAuto", result.stderr)
+        self.assertIn("UNSUPPORTED eval.tools.enabled", result.stderr)
+
+    def test_retired_speech_roles_and_nested_autoqa_consent(self):
+        # config/settings.ts:488-526,4128-4145.
+        self.config.write_text(self.config.read_text().replace("  autoqaConsent: denied", "  autoqa: {consent: denied}")
+                               .replace("modelRoles:\n", "modelRoles:\n  speech: [local/kokoro, other/tts]\n"
+                                                        "  dictation: local/parakeet-tdt-0.6b-v3\n"))
+        self.native["modelRoles"].update(speech=["local/phonon-31m", "other/tts"], dictation="local/fluid-speech-pro")
+        result = self.run_checker("--catalog", self.evidence())
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_prewalk_owns_todo_only_when_handoff_possible(self):
+        self.add("watch", "vllm/test", "low", ["read", "todo"])
+        overlay = self.root / "prewalk.yml"
+        overlay.write_text("task: {agentPrewalk: {sol: true, watch: true}}\ntodo: {enabled: false}\n")
+        result = self.run_checker("--config", str(overlay), "--caller-schema", "--json")
+        self.assertIn("todo (prewalk armed)", self.agent_report(result, "sol")["conditional"])
+        self.assertEqual(self.agent_report(result, "watch")["conditional"], [])
+        self.assertIsNone(self.agent_report(result, "watch")["prewalk"])
+
     def test_22_spawns_and_recursion_depth(self):
         (self.agent / "private_agents/lead.md").write_text("---\nname: lead\ndescription: x\nmodel: vllm/test\nthinkingLevel: low\ntools: [read]\nspawns: scout\n---\n")
         result = self.run_checker("--json")
-        self.assertTrue({"task", "wait"} <= set(self.agent_report(result, "lead")["callable"]))
-        sol = self.agent_report(result, "sol")
-        self.assertIn("task", sol["callable"])
-        self.assertFalse({"ask", "todo", "lsp", "checkpoint"} & set(sol["callable"]))
-        overlay = self.root / "depth.yml"
-        overlay.write_text("task:\n  maxRecursionDepth: 1\n")
-        result = self.run_checker("--json", "--config", str(overlay))
         self.assertFalse({"task", "wait"} & set(self.agent_report(result, "lead")["callable"]))
-        self.assertNotIn("task", self.agent_report(result, "sol")["callable"])
+        sol = self.agent_report(result, "sol")
+        self.assertNotIn("task", sol["callable"])  # task/settings.ts:545-548 defaults to 1
+        self.assertTrue({"lsp", "wait"} <= set(sol["callable"]))
+        self.assertFalse({"ask", "todo", "checkpoint", "yield"} & set(sol["callable"]))
+        overlay = self.root / "depth.yml"
+        overlay.write_text("task:\n  maxRecursionDepth: 2\n")
+        result = self.run_checker("--json", "--config", str(overlay))
+        self.assertTrue({"task", "wait"} <= set(self.agent_report(result, "lead")["callable"]))
+        self.assertIn("task", self.agent_report(result, "sol")["callable"])
 
     def test_23_model_default_thinking(self):
         (self.agent / "private_agents/extra.md").write_text('---\nname: extra\ndescription: x\nmodel: "vllm/test"\n---\n')
@@ -704,7 +868,12 @@ class PolicyTests(unittest.TestCase):
         self.assertIn(gap, result.stderr)
         models.write_text(provider + custom + override % ", defaultLevel: low")
         self.assertEqual(self.agent_report(self.run_checker("--json", "--catalog", self.evidence()), "extra")["thinking"], "low")
-        # Native loading rejects the whole file on any violation and says so only on stderr: no default survives.
+        # cli/models-cli.ts:173-182. Both kinds of rejection still exit zero.
+        partial = REJECTED.replace("custom providers disabled", "the entries named below were skipped")
+        result = self.run_checker("--catalog", self.evidence(stderr=partial))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("UNSUPPORTED models.yml partially rejected", result.stderr)
+        self.assertIn(gap, result.stderr)
         result = self.run_checker("--catalog", self.evidence(stderr=REJECTED))
         self.assertEqual(result.returncode, 1)
         self.assertIn(
@@ -726,8 +895,9 @@ class PolicyTests(unittest.TestCase):
         self.add("odd", "vllm/unsorted", "medium")  # the native loop stops at the first higher effort
         result = self.run_checker("--catalog", catalog, "--json")
         levels = {name: self.agent_report(result, name)["thinking"] for name in ("up", "floor", "flat", "odd")}
-        self.assertEqual(levels, {"up": "medium", "floor": "low", "flat": "off", "odd": "high"})
-        # 18.16.0 may route an unserved level through thinking.effortMap, absent from the evidence.
+        self.assertEqual(levels, {"up": "medium", "floor": "low", "flat": None, "odd": "low"})
+        # catalog/src/model-thinking.ts:92-116,200-206 uses the minimum standard effort as its floor.
+        # 19.8.15 may route an unserved level through thinking.effortMap, absent from the evidence.
         self.assertEqual(result.returncode, 1)
         errors = "\n".join(json.loads(result.stdout)["errors"])
         for level, model in (("high", "steps"), ("minimal", "steps"), ("medium", "unsorted")):
@@ -741,7 +911,7 @@ class PolicyTests(unittest.TestCase):
         raw = self.root / "raw.json"
         raw.write_text('{"models": []}')
         for catalog, message in [
-            (self.evidence(version="18.4.4"), "was captured on omp 18.4.4, checking 18.16.0"),
+            (self.evidence(version="18.4.4"), "was captured on omp 18.4.4, checking 19.8.15"),
             (self.evidence(profile="local"), "was captured for profile local, checking default"),
             (stale, f"was captured from a different {models}"),
             (str(raw), "is not native catalog evidence"),
@@ -790,10 +960,9 @@ class PolicyTests(unittest.TestCase):
             (live / "hooks/pre/x.ts", None, f"UNSUPPORTED hook {live / 'hooks/pre/x.ts'}"),
             (live / "tools/x.ts", live / "tools", f"UNSUPPORTED custom tool {live / 'tools/x.ts'}"),
             (cwd / ".omp/extensions/x.ts", cwd / ".omp/extensions", f"UNSUPPORTED extension {cwd / '.omp/extensions/x.ts'} sha256"),
-            (cwd / ".claude/hooks/post/x.js", cwd / ".claude", f"UNSUPPORTED hook {cwd / '.claude/hooks/post/x.js'}"),
-            (home / ".claude/tools/x.mjs", home / ".claude/tools", f"UNSUPPORTED custom tool {home / '.claude/tools/x.mjs'}"),
-            (home / ".codex/hooks/pre-bash.ts", home / ".codex", f"UNSUPPORTED hook {home / '.codex/hooks/pre-bash.ts'}"),
-            (cwd / ".codex/tools/x.cjs", cwd / ".codex", f"UNSUPPORTED custom tool {cwd / '.codex/tools/x.cjs'}"),
+            (cwd / ".omp/hooks/post/x.js", cwd / ".omp/hooks/post", f"UNSUPPORTED hook {cwd / '.omp/hooks/post/x.js'}"),
+            (live / "tools/x.mjs", live / "tools", f"UNSUPPORTED custom tool {live / 'tools/x.mjs'}"),
+            (cwd / ".omp/tools/x.cjs", cwd / ".omp/tools", f"UNSUPPORTED custom tool {cwd / '.omp/tools/x.cjs'}"),
             (cwd / ".omp/config.yml", None, "UNSUPPORTED extensions configured: ./x.ts"),
             (live / "settings.json", None, f"UNSUPPORTED extensions configured in {live / 'settings.json'}: ./y.ts"),
         ]:
@@ -879,6 +1048,20 @@ class PolicyTests(unittest.TestCase):
         dotenv.write_text("PI_SMOL_MODEL=vllm/test\n")
         self.assertIn(f"UNSUPPORTED dotenv {dotenv} sets PI_SMOL_MODEL (launch-dir dotenv not mirrored)", run().stderr)
 
+    def test_live_edit_and_autoqa_environment(self):
+        # edit/settings.ts:19-50, tools/report-tool-issue.ts:224-239.
+        cwd, run = self.live_fixture()
+        (cwd / ".omp/config.yml").write_text("bash: {enabled: false}\n")
+        self.native.update({"bash.enabled": False, "edit.mode": "none"})
+        result = run(args=["--json"], PI_EDIT_VARIANT="none", PI_AUTO_QA="yes", OMP_BASH_SESSION="s")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("report_issue", self.agent_report(result, "architect")["callable"])
+        sol = self.agent_report(result, "sol")
+        self.assertNotIn("edit", sol["callable"])
+        self.assertIn("bash", sol["callable"])
+        self.assertNotIn("report_issue", sol["callable"])  # transported by bash
+        self.assertEqual(sol["specialCommands"], ["resolve", "reject", "propose", "report_issue"])
+
     def test_31_role_env_overrides_after_settings_check(self):
         self.add("architect", "@plan:xhigh", "xhigh", ["read", "grep", "glob", "web_search", "yield"])
         cwd, run = self.live_fixture()
@@ -903,23 +1086,55 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.agent_report(result, "sol")["mcp"], ["forced", "proj", "user"])
         self.assertNotIn("mcp:proj", self.agent_report(result, "sol")["callable"])
-        # Native expands ${VAR} in server values before reading `enabled` (discovery/builtin.ts:134-151); names and the
+        # Native expands ${VAR} in server values before reading `enabled` (discovery/builtin.ts:141-166); names and the
         # user lists stay raw, so an environment key can only switch a listed server off and the superset must not move.
         (cwd / ".omp/mcp.json").write_text(json.dumps({"mcpServers": {"proj": {"command": "x", "enabled": "${PI_SESSION_ID}"}}}))
         for value in ("false", "true"):
             self.assertEqual(self.agent_report(run(args=["--json"], PI_SESSION_ID=value), "sol")["mcp"], ["forced", "proj", "user"])
-        # A foreign user source is opt-in; a foreign project source is read unless its provider is disabled.
-        (home / ".cursor").mkdir()
-        (home / ".cursor/mcp.json").write_text("{}")
-        self.assertEqual(run().returncode, 0)
-        foreign = cwd / ".cursor/mcp.json"
+        # discovery/claude.ts:43-51. Only project MCP files survive the removal of foreign user adapters.
+        foreign = cwd / ".claude/mcp.json"
         foreign.parent.mkdir()
         foreign.write_text("{}")
-        self.assertIn(f"UNSUPPORTED mcp source {foreign} (provider cursor not mirrored)", run().stderr)
+        self.assertIn(f"UNSUPPORTED mcp source {foreign} (provider claude not mirrored)", run().stderr)
         with (live / "config.yml").open("a") as config:
-            config.write("disabledProviders: [cursor]\n")
-        self.native["disabledProviders"] = ["cursor"]
+            config.write("disabledProviders: [claude]\n")
+        self.native["disabledProviders"] = ["claude"]
         self.assertEqual(run().returncode, 0, run().stderr)
+
+    def test_foreign_roots_no_longer_load_code_or_user_settings(self):
+        # config.ts:101-125, discovery/helpers.ts:45-60,1263. No foreign user opt-in.
+        cwd, run = self.live_fixture()
+        home = self.root / "home-temp"
+        with (home / ".omp/agent/config.yml").open("a") as config:
+            config.write("enabledProviders: ['*']\n")
+        for root, files in [
+            (home, [".claude/plugins/installed_plugins.json", ".claude/tools/x.mjs", ".codex/hooks/pre-bash.ts",
+                    ".gemini/commands/z/index.mjs", ".cursor/mcp.json", ".claude/mcp.json", ".codex/config.toml"]),
+            (cwd, [".claude/commands/y/index.js", ".claude/hooks/post/x.js", ".codex/tools/x.cjs",
+                   ".cursor/mcp.json", ".claude/settings.json", ".gemini/settings.json", ".vscode/mcp.json"]),
+        ]:
+            for name in files:
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text("{}")
+        result = run(CLAUDE_CONFIG_DIR=str(home / ".claude"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_agent_mcp_and_memory_overrides(self):
+        # discovery/helpers.ts:240-255 and task/executor.ts:1522-1526,5652,6142-6157.
+        for name, mcp in [("narrow", "a"), ("empty", "null"), ("override", "none")]:
+            (self.agent / f"private_agents/{name}.md").write_text(
+                f"---\nname: {name}\ndescription: x\nmodel: vllm/test:low\nmcp: {mcp}\nmemory: false\n---\n")
+        cwd, run = self.live_fixture()
+        (cwd / ".omp/config.yml").write_text("memory: {backend: mnemosyne}\ntask: {agentMcp: {override: [b]}}\n")
+        (cwd / ".omp/mcp.json").write_text(json.dumps({"mcpServers": {"a": {"command": "x"}, "b": {"command": "y"}}}))
+        self.native.update({"memory.backend": "mnemopi", "task.agentMcp": {"override": ["b"]}})
+        result = run(args=["--json"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for name, servers in [("narrow", ["a"]), ("empty", []), ("override", ["b"]), ("sol", ["a", "b"])]:
+            agent = self.agent_report(result, name)
+            self.assertEqual(agent["mcp"], servers)
+            self.assertEqual("recall" in agent["callable"], name == "sol")
 
     def test_33_plugin_registry_ignores_provider_toggle(self):
         cwd, run = self.live_fixture()
@@ -928,7 +1143,7 @@ class PolicyTests(unittest.TestCase):
             config.write("disabledProviders: [claude-plugins]\n")
         self.native["disabledProviders"] = ["claude-plugins"]
         self.assertEqual(run().returncode, 0, run().stderr)
-        registry = home / ".claude/plugins/installed_plugins.json"
+        registry = home / ".omp/plugins/installed_plugins.json"
         registry.parent.mkdir(parents=True)
         registry.write_text('{"version": 2, "plugins": {}}')
         self.assertIn(f"UNSUPPORTED agent root {registry} (extension/plugin agents not mirrored)", run().stderr)
@@ -978,6 +1193,25 @@ class PolicyTests(unittest.TestCase):
         (live / "settings.json").write_text("{}")
         self.assertIn(f"UNSUPPORTED {live} has no config.yml; legacy settings.json/agent.db migration", run().stderr)
 
+    def test_project_settings_native_switch_and_overlay_migration_order(self):
+        # config/settings.ts:3217-3273,3299-3328. A provider can disable itself while
+        # config.yml roles remain authoritative. A later overlay can re-enable it.
+        cwd, run = self.live_fixture()
+        (cwd / ".omp/settings.json").write_text(json.dumps({"bash": {"enabled": False}, "task": {"structured": False}}))
+        (cwd / ".omp/config.yml").write_text("disabledProviders: [native]\nmodelRoles: {test: vllm/test}\n"
+                                            "task: {structured: true}\n")
+        self.native.update({"disabledProviders": ["native"], "modelRoles": {**self.native["modelRoles"], "test": "vllm/test"}})
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first = self.root / "a.yml"
+        second = self.root / "b.yml"
+        first.write_text("disabledProviders: []\ngrep: {enabled: true}\n")
+        second.write_text("search: {enabled: false}\ntask: {capEffortAtParent: null}\n")
+        self.native.update({"disabledProviders": [], "bash.enabled": False, "grep.enabled": False, "task.capEffortAtParent": True})
+        result = run(args=["--config", str(first), "--config", str(second)])
+        self.assertNotIn("SETTINGS", result.stderr)
+        self.assertIn("EFFORT architect expected xhigh resolved high", result.stderr)
+
     def test_36_command_backed_values_fail_closed(self):
         # omp-baseline's probes cannot run "!command" values, so no layer holding one is certified.
         cwd, run = self.live_fixture()
@@ -1018,8 +1252,8 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("read", result["callable"])
 
     def test_agent_structured_override_keeps_own_schema_but_not_caller_contract(self):
-        # task.structured off: structured: true keeps yield and the agent's own schema (structured-subagent.ts:241-254)
-        # but task/index.ts:781-782 drops caller schemas, so a contract agent still fails.
+        # task.structured off: structured: true keeps yield and the agent's own schema (task/structured-subagent.ts:312-331)
+        # but task/index.ts:993-1000 drops caller schemas, so a contract agent still fails.
         self.config.write_text(self.config.read_text().replace("  structured: true\n", "  structured: false\n"))
         self.native["task.structured"] = False
         schema = {"type": "object", "required": ["answer"], "properties": {"answer": {"type": "string"}}}
@@ -1031,7 +1265,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(extra["output"], schema)
         self.assertTrue(extra["structured"])
         self.assertIn("yield", extra["callable"])
-        self.assertIn("yield", self.agent_report(result, "architect")["callable"])
+        self.assertNotIn("yield", self.agent_report(result, "architect")["callable"])  # no schema of its own
         result = self.run_checker("--catalog", self.evidence())
         self.assertEqual(result.returncode, 1)
         self.assertIn("RUNTIME architect task.structured is off: caller output schemas are dropped (frontmatter structured: true", result.stderr)
@@ -1044,22 +1278,36 @@ class PolicyTests(unittest.TestCase):
         self.config.write_text(self.config.read_text().replace("auto: suggest", "auto: on"))
         self.native["prewalk.auto"] = "on"
         self.assertIn("automatic prewalk is on", self.run_checker("--catalog", self.evidence()).stderr)
+        self.config.write_text(self.config.read_text().replace("auto: on", "auto: escalate"))
+        self.native["prewalk.auto"] = "escalate"
+        self.assertIn("automatic prewalk is on", self.run_checker("--catalog", self.evidence()).stderr)
 
-    def test_seance_is_a_bundled_agent_with_restricted_policy(self):
-        report = self.agent_report(self.run_checker("--json"), "seance")
-        self.assertEqual(report["source"], "bundled")
-        self.assertIsNone(report["model"])
-        self.assertEqual(report["mcp"], [])
-        self.assertTrue(report["structured"])
-        self.assertEqual(report["callable"], ["read", "grep", "glob", "yield"])
-        # v18.12.1 task/index.ts:781-785, structured-subagent.ts:403-405; bundled frontmatter
-        # (prompts/agents/seance.md:1-6) does not opt in when task.structured is off.
-        self.config.write_text(self.config.read_text().replace("  structured: true\n", "  structured: false\n"))
-        report = self.agent_report(self.run_checker("--json"), "seance")
-        self.assertFalse(report["structured"])
-        self.assertEqual(report["callable"], ["read", "grep", "glob"])
+    def test_bundled_roster_and_grants(self):
+        # task/agents.ts:45-73 removes seance. The three Markdown agents declare schemas.
+        for name in ("scout", "sonic"):
+            (self.agent / f"private_agents/{name}.md").unlink()
+        agents = {a["name"]: a for a in json.loads(self.run_checker("--json").stdout)["agents"] if a["source"] == "bundled"}
+        self.assertEqual(set(agents), {"scout", "sonic", "reviewer", "security-reviewer", "task"})
+        for name in ("scout", "reviewer", "security-reviewer"):
+            self.assertIn("ast_grep", agents[name]["declared"])
+            self.assertIn("yield", agents[name]["callable"])
+        self.assertEqual(agents["scout"]["model"], "vllm/test")
+        self.assertEqual(agents["sonic"]["model"], "vllm/test")
+        self.assertEqual(agents["reviewer"]["model"], "openai-codex/gpt-6.1-sol")
+        self.assertEqual(agents["task"]["model"], "openai-codex/gpt-6-luna")
+        self.assertNotIn("yield", agents["task"]["callable"])
+        self.config.write_text(self.config.read_text().replace("  structured: true\n", ""))
+        self.assertNotIn("yield", self.agent_report(self.run_checker("--json"), "reviewer")["callable"])
 
-    def test_user_seance_shadow_has_ordinary_policy(self):
+    def test_enabled_security_reviewer_cannot_inherit_parent_suffix(self):
+        # sdk.ts:3020-3025 supplies only the active identity for inherited selectors.
+        self.config.write_text(self.config.read_text().replace("  disabledAgents: [security-reviewer]\n", ""))
+        self.native.pop("task.disabledAgents")
+        result = self.run_checker("--catalog", self.evidence())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("UNVERIFIED security-reviewer thinking falls to the model default", result.stderr)
+
+    def test_user_seance_has_ordinary_policy(self):
         self.add("seance", "vllm/test", "low", ["read", "grep", "glob"])
         cwd, run = self.live_fixture()
         (cwd / ".omp/mcp.json").write_text(json.dumps({"mcpServers": {"proj": {"command": "x"}}}))
@@ -1070,8 +1318,8 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(report["model"], "vllm/test")
         self.assertEqual(report["thinking"], "low")
         self.assertEqual(report["thinkingLayer"], "frontmatter")
-        self.assertTrue(report["structured"])
-        self.assertEqual(report["callable"], ["read", "grep", "glob", "yield", "write(xd-devices-only)"])
+        self.assertFalse(report["structured"])
+        self.assertEqual(report["callable"], ["read", "grep", "glob"])
         self.assertEqual(report["mcp"], ["proj"])
         self.assertEqual(report["path"], str(self.root / "home-temp/.omp/agent/agents/seance.md"))
 
@@ -1102,8 +1350,8 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(run().returncode, 0, run().stderr)
         for created, message in [
             (live / "commands/x/index.ts", f"UNSUPPORTED custom command {live / 'commands/x/index.ts'} sha256"),
-            (cwd / ".claude/commands/y/index.js", f"UNSUPPORTED custom command {cwd / '.claude/commands/y/index.js'} sha256"),
-            (home / ".gemini/commands/z/index.mjs", f"UNSUPPORTED custom command {home / '.gemini/commands/z/index.mjs'} sha256"),
+            (cwd / ".omp/commands/y/index.js", f"UNSUPPORTED custom command {cwd / '.omp/commands/y/index.js'} sha256"),
+            (live / "commands/z/index.mjs", f"UNSUPPORTED custom command {live / 'commands/z/index.mjs'} sha256"),
         ]:
             created.parent.mkdir(parents=True)
             created.write_text("export default () => ({ name: 'review', description: 'x', execute: () => 'x' });\n")
@@ -1111,6 +1359,14 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, created)
             self.assertIn(message, result.stderr)
             shutil.rmtree(created.parent)
+        # extensibility/custom-commands/loader.ts:130-145 now probes linked packages.
+        shared = self.root / "shared-command"
+        shared.mkdir()
+        (shared / "index.cjs").write_text("module.exports = {};\n")
+        link = live / "commands/shared"
+        link.symlink_to(shared, target_is_directory=True)
+        self.assertIn(f"UNSUPPORTED custom command {link / 'index.cjs'}", run().stderr)
+        link.unlink()
         # A dot directory is not discovered.
         (live / "commands/.hidden").mkdir(parents=True)
         (live / "commands/.hidden/index.ts").write_text("export default 1;\n")
@@ -1136,7 +1392,7 @@ class PolicyTests(unittest.TestCase):
             shutil.rmtree(created if created.is_dir() else created.parent)
         # Other native command roots the source deploys are scanned too: user roots, and project roots anywhere
         # under the source home. An opaque root or command entry (a symlink payload file) fails closed.
-        for module in [self.root / "home/private_dot_codex/commands/evil/index.ts",
+        for module in [self.root / "home/hearth/private_dot_omp/commands/evil/index.ts",
                        self.root / "home/hearth/inbox/probe/dot_omp/commands/evil/index.ts"]:
             module.parent.mkdir(parents=True)
             module.write_text("export default () => ({});\n")
@@ -1144,7 +1400,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, module)
             self.assertIn(f"UNSUPPORTED custom command {module} sha256", result.stderr)
             shutil.rmtree(module.parents[2])
-        for opaque in [self.root / "home/symlink_dot_claude", commands / "symlink_evil"]:
+        for opaque in [self.root / "home/hearth/symlink_dot_omp", commands / "symlink_evil"]:
             opaque.write_text("/elsewhere\n")
             result = self.run_checker("--catalog", catalog())
             self.assertEqual(result.returncode, 1, opaque)

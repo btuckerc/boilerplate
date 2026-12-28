@@ -66,6 +66,8 @@ spelling:
 
 composer:
   shape: box
+  # A prediction resends the whole conversation after every turn.
+  predictions: false
 retry:
   enabled: true
   maxRetries: 1
@@ -81,6 +83,8 @@ retry:
     web: [web/firecrawl, web/parallel]
 
 task:
+  # Sessions stay out of each other's agents and outputs (19 defaults this on).
+  crossInstance: false
   maxConcurrency: 3
   maxRecursionDepth: 1
   eager: default
@@ -89,6 +93,8 @@ task:
   # outputSchema (caller or agent frontmatter) is dropped. Release audits and
   # scout rely on schema-validated results.
   structured: true
+  # architect (xhigh) thinks harder than its high parent on purpose.
+  capEffortAtParent: false
   # Per-task choice without an extra classifier call. Omit for the agent default
   # (medium; sol high, architect xhigh); coarse "med" maps to high on every cloud
   # model, so it lowers architect.
@@ -120,20 +126,12 @@ fetch:
 tools:
   approvalMode: yolo
   intentTracing: false
-  xdev: true
-  xdevDocs: catalog
+  commands: true
+  commandDocs: catalog
 github:
   enabled: true
 astGrep:
   enabled: true
-bash:
-  autoBackground:
-    enabled: true
-    thresholdMs: 15000
-
-# Native per-provider behavior; avoid the prior Grok-specific forced policy.
-provider:
-  appendOnlyContext: auto
 compaction:
   enabled: true
   methodOrder:
@@ -178,9 +176,10 @@ statusLine:
 display:
   # Keep agent/model identity visible without the expanded live roster.
   pinnedAgents: collapsed
-  showTokenUsage: false
+  usage:
+    enabled: false
   cacheMissMarker: true
-  hideToolActivity: true
+  toolActivity: hidden
   shimmer: disabled
   # Tokens appear as they arrive; no client-side reveal delay.
   smoothStreaming: false
@@ -213,8 +212,6 @@ features:
 # enablePi* is the native ~/.omp/agent/skills and .omp/skills gate (legacy name).
 # Leave Codex/Claude/Agents off so foreign harness skills stay out.
 skills:
-  enableCodexUser: false
-  enableClaudeUser: false
   enableClaudeProject: false
   enablePiUser: true
   enablePiProject: true
@@ -222,16 +219,14 @@ skills:
   enableAgentsProject: false
 
 commands:
-  enableClaudeUser: false
   enableClaudeProject: false
-  enableOpencodeUser: false
   enableOpencodeProject: false
 
 bashInterceptor:
   enabled: true
 
 secrets:
-  enabled: true
+  enabled: "on"
 
 startup:
   quiet: true
@@ -257,6 +252,8 @@ memory:
 dev:
   autoqaConsent: denied
 
-# Never spend saved Codex rate-limit resets automatically (set live 2026-11-06).
+# Never spend saved Codex rate-limit resets automatically, expiring ones included.
 codexResets:
-  autoRedeem: "no"
+  autoRedeem5h: "no"
+  autoRedeemWeekly: "no"
+  expirySalvage: false

@@ -5,12 +5,9 @@
 // For each agent it checks what omp-agent-policy certifies statically and what it defers to runtime: the task
 // result (agentSource, resolvedModelIdentity, resolvedThinkingLevel, resolvedModelIsFallback) and the child
 // session JSONL (session_init.agent/tools, model_change, thinking_level_change, and the provider/model of every
-// serving assistant message, which auth fallback could change). session_init.tools holds the child's enabled
-// tools minus a write the explicit list did not grant (task/executor.ts:4668-4681), plus one mcp__<server>_*
-// proxy per MCP tool (:3815-3822,4415-4416). Non-MCP tools must equal the predicted callable set (without the xd://
-// device-only write), give or take the predicted conditional tools, so no tool outside the grant is enabled;
-// MCP proxies must come from exactly the predicted runtime-deferred servers, by native minting from the raw
-// tool names of the system prompt's MCP routes (see mcpOwnership).
+// serving assistant message, which auth fallback could change). Check both enabled tools and the subset
+// mounted as bash commands (task/executor.ts:6444-6460, session/session-tools.ts:1269-1289), including
+// ownership of proxies from runtime-deferred MCP servers (task/executor.ts:1221-1233).
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -37,6 +34,8 @@ interface Prediction {
 	declared: string[] | null;
 	callable: string[];
 	conditional: string[];
+	mounted: string[];
+	conditionalMounted: string[];
 	mcp: string[];
 	model: string | null;
 	thinking: string | null;
@@ -48,6 +47,7 @@ interface TaskResult {
 	agent: string;
 	agentSource?: string;
 	exitCode?: number;
+	status?: string;
 	aborted?: boolean;
 	error?: string;
 	durationMs?: number;
@@ -120,20 +120,18 @@ function readJsonl(file: string): any[] {
 	return fs
 		.readFileSync(file, "utf8")
 		.split("\n")
-		.filter(l => l.trim().startsWith("{"))
+		.filter(l => l.trim())
 		.map(l => JSON.parse(l));
 }
 
-const bare = (identity: string | undefined) => identity?.split(/[\s@]/)[0];
-
-/** mcp/tool-bridge.ts:400-410 sanitizeMCPToolNamePart with digits kept (the current mint). */
+/** mcp/tool-names.ts:5-22 sanitizeMCPToolNamePart with digits kept (the current mint). */
 function mcpPart(value: string, fallback: string): string {
 	const s = value.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "");
 	return s.length > 0 ? s : fallback;
 }
 
 /**
- * createMCPToolName (mcp/tool-bridge.ts:417-470): the proxy name SERVER mints for raw tool TOOL, and
+ * createMCPToolName (mcp/tool-bridge.ts:647-650,671-699): the proxy name SERVER mints for raw tool TOOL, and
  * whether the mint lost information. A name alone is lossy: one server's sanitized name can prefix
  * another's (`mac` vs `mac_evil`), raw names differing only in case or punctuation sanitize alike, a
  * stripped `<server>_` tool prefix (`mac_x_y` on `mac_x` and on `mac` both give `mcp__mac_x_y`) and the
@@ -150,41 +148,23 @@ function mcpMint(server: string, tool: string): { name: string; lossy: boolean }
 }
 
 /**
- * Ownership of the child's MCP proxies (session_init.tools `mcp__*` plus every xd:// MCP route) by
- * predicted server. Native ownership is mcpServerName (mcp/manager.ts:1062-1064), which the session
- * JSONL does not record. The system prompt names each proxy's source in one of two forms:
- *  - an xd://-mounted proxy is an MCP Tool Routes line `- "<raw tool>" → \`xd://<name>\``
- *    (prompts/system/mcp-xdev-guidance.md from session/session-tools.ts:175-221; JSON-quoted);
- *  - a top-level proxy is a Tool Inventory line `- <raw server>/<raw tool>: \`<name>\``
- *    (prompts/system/system-prompt.md:75-78, label from mcp/tool-bridge.ts:688 kept by the task
- *    proxy, task/executor.ts:964-974).
- * An inventory line owns the proxy for the predicted server it names, if that server mints the name.
- * A route owns it for the one predicted server that mints the name from that raw tool without loss;
- * a server outside the prediction can then mint it only under the same sanitized name (`MAC` and
- * `mac`), one native namespace that no route separates. omp-agent-policy lists every server of the
- * MCP sources it mirrors, so two such names are both predicted and ambiguous here, and it fails
- * closed on sources it does not mirror. A proxy with no source line, owned by no predicted server,
- * or by several or lossily, fails.
+ * session/session-tools.ts:341-369 and prompts/system/mcp-tool-command-guidance.md:1-11
+ * give a mounted proxy's JSON-quoted raw tool name. Require exactly one lossless mint
+ * among the predicted servers. The inventory (prompts/system/system-prompt.md:93-101)
+ * no longer names raw owners. Unmounted proxies and omitted routes are unproven.
  */
 export function mcpOwnership(servers: string[], sessionTools: string[], systemPrompt: unknown): string[] {
 	const text = Array.isArray(systemPrompt) ? systemPrompt.join("\n") : typeof systemPrompt === "string" ? systemPrompt : "";
 	const sources = new Map<string, { owners: string[]; lossy: boolean }[]>();
-	const note = (name: string, owners: string[], lossy = false) => sources.set(name, [...(sources.get(name) ?? []), { owners, lossy }]);
-	for (const m of text.matchAll(/^- ("(?:[^"\\\n]|\\.)*") → `xd:\/\/([^`\n]+)`/gm)) {
-		let tool: unknown;
-		try {
-			tool = JSON.parse(m[1]);
-		} catch {}
-		const mints = typeof tool === "string" ? servers.map(server => ({ server, ...mcpMint(server, tool) })).filter(x => x.name === m[2]) : [];
-		note(m[2], mints.map(x => x.server), mints.some(x => x.lossy));
+	for (const [, name, label] of text.matchAll(/^- `(mcp__[^`\n]+)` \(MCP tool ("(?:[^"\\\n]|\\.)*")\)(?: — .*)?$/gm)) {
+		const tool = JSON.parse(label);
+		const mints = servers.map(server => ({ server, ...mcpMint(server, tool) })).filter(x => x.name === name);
+		const source = { owners: mints.map(x => x.server), lossy: mints.some(x => x.lossy) };
+		sources.set(name, [...(sources.get(name) ?? []), source]);
 	}
-	for (const m of text.matchAll(/^- (.+): `(mcp__[^`\n]+)`$/gm)) {
-		const owners = servers.filter(s => m[1].startsWith(`${s}/`) && mcpMint(s, m[1].slice(s.length + 1)).name === m[2]);
-		// A `/` in the tool part could equally end a longer server name.
-		note(m[2], owners, owners.some(s => m[1].slice(s.length + 1).includes("/")));
-	}
-	const proxies = [...new Set([...sessionTools.filter(t => t.startsWith("mcp__")), ...sources.keys()])].sort();
+	const proxies = sessionTools.filter(t => t.startsWith("mcp__")).sort();
 	const fails: string[] = [];
+	for (const name of sources.keys()) if (!proxies.includes(name)) fails.push(`MCP route ${name} not enabled`);
 	const owned = new Set<string>();
 	const unsourced: string[] = [];
 	const stray: string[] = [];
@@ -197,7 +177,7 @@ export function mcpOwnership(servers: string[], sessionTools: string[], systemPr
 		else if (found.some(f => f.owners.length > 1 || f.lossy) || owners.size > 1) ambiguous.push(name);
 		else owned.add([...owners][0]);
 	}
-	if (unsourced.length) fails.push(`MCP tools with no route or inventory label, owner unproven [${unsourced.join(", ")}]`);
+	if (unsourced.length) fails.push(`MCP tools with no command route, owner unproven [${unsourced.join(", ")}]`);
 	if (stray.length) fails.push(`unpredicted MCP tools [${stray.join(", ")}]`);
 	if (ambiguous.length) fails.push(`MCP tools with ambiguous owner [${ambiguous.join(", ")}]`);
 	const absent = servers.filter(s => !owned.has(s));
@@ -205,27 +185,69 @@ export function mcpOwnership(servers: string[], sessionTools: string[], systemPr
 	return fails;
 }
 
+/**
+ * task/index.ts:1254-1262,1382-1401,1758-1806,1837-1839. A mixed batch returns inline
+ * results only for blocking children. Detached jobs publish snapshots even after
+ * tool_execution_end (agent/src/agent-loop.ts:4096-4105, modes/print-mode.ts:491-496).
+ */
+export function taskResults(events: any[]): TaskResult[] {
+	const ends = events.filter(e => e.type === "tool_execution_end" && e.toolName === "task");
+	if (ends.length !== 1 || ends[0].isError || ends[0].result?.isError) throw new Error("expected one successful task call");
+	const end = ends[0];
+	const results: TaskResult[] = end.result?.details?.results;
+	if (!Array.isArray(results) || new Set(results.map(r => r.id)).size !== results.length)
+		throw new Error("missing or duplicate task results");
+	const children = new Map(results.map(r => [r.id, r]));
+	if (end.result.details.async?.type === "task") {
+		for (const event of events) {
+			if (event.toolName !== "task" || event.toolCallId !== end.toolCallId) continue;
+			const details = event === end ? end.result.details : event.partialResult?.details;
+			if (details?.async?.type !== "task") continue;
+			for (const row of details.progress) {
+				if (results.some(r => r.id === row.id)) continue;
+				const previous = children.get(row.id)?.status;
+				if (previous === "failed" || previous === "aborted") continue;
+				if (previous === "completed" && ["pending", "running"].includes(row.status)) continue;
+				if (!row.status) throw new Error("missing async child status");
+				children.set(row.id, row);
+			}
+		}
+	}
+	return [...children.values()];
+}
+
 /** Compare one spawned child against its prediction; returns failure reasons (empty = pass). */
 export function checkChild(pred: Prediction, result: TaskResult | undefined, sessionsDir: string): string[] {
 	if (!result) return ["no task result for this agent"];
 	const fails: string[] = [];
-	if (result.exitCode !== 0 || result.aborted) fails.push(`child exit ${result.exitCode} aborted=${!!result.aborted} ${result.error ?? ""}`.trim());
+	if (!result.id || result.agent !== pred.name) return [`unexpected task identity ${result.id}/${result.agent}`];
+	const completed = result.status === undefined ? result.exitCode === 0 : result.status === "completed";
+	if (!completed || (result.exitCode != null && result.exitCode !== 0) || result.aborted || result.error !== undefined)
+		fails.push(`child ${result.status ?? ""} exit=${result.exitCode ?? "?"} aborted=${!!result.aborted} ${result.error ?? ""}`.trim());
 	if (result.agentSource !== pred.source) fails.push(`source ${result.agentSource} predicted ${pred.source}`);
 	if (result.resolvedModelIsFallback) fails.push("task result reports a fallback model");
-	if (bare(result.resolvedModelIdentity) !== pred.model) fails.push(`result model ${result.resolvedModelIdentity} predicted ${pred.model}`);
-	if (result.resolvedThinkingLevel !== pred.thinking) fails.push(`result thinking ${result.resolvedThinkingLevel} predicted ${pred.thinking}`);
+	if (result.resolvedModelIdentity !== pred.model) fails.push(`result model ${result.resolvedModelIdentity} predicted ${pred.model}`);
+	if ((result.resolvedThinkingLevel ?? null) !== pred.thinking) fails.push(`result thinking ${result.resolvedThinkingLevel} predicted ${pred.thinking}`);
 
 	const file = findFile(sessionsDir, `${result.id}.jsonl`);
 	if (!file) return [...fails, `child session ${result.id}.jsonl not found`];
 	const entries = readJsonl(file);
-	// task/executor.ts:4677-4681 writes the first session_init; session/agent-session.ts appends a copy
+	// task/executor.ts:6444-6474 writes the first session_init. session/agent-session.ts:9874-9908 appends a copy.
 	const inits = entries.filter(e => e.type === "session_init");
 	if (!inits.length) fails.push("no session_init entry");
-	const expected = pred.callable.filter(t => !t.startsWith("mcp:") && t !== "write(xd-devices-only)");
+	const expected = pred.callable;
 	const optional = pred.conditional.map(c => c.split(" ")[0]);
 	for (const init of inits) {
 		if (init.agent !== pred.name) fails.push(`session_init.agent ${init.agent}`);
-		const sessionTools: string[] = init.tools ?? [];
+		if (!Array.isArray(init.tools) || !Array.isArray(init.mountedTools)) {
+			fails.push("missing session_init.tools or mountedTools");
+			continue;
+		}
+		const sessionTools: string[] = init.tools;
+		const mounted: string[] = init.mountedTools;
+		const mounts = [...pred.mounted, ...sessionTools.filter(t => t.startsWith("mcp__") || pred.conditionalMounted.includes(t))];
+		if (mounted.some(t => !mounts.includes(t)) || mounts.some(t => !mounted.includes(t)))
+			fails.push(`session_init.mountedTools [${mounted.join(", ")}] predicted [${mounts.join(", ")}]`);
 		const ownTools = sessionTools.filter(t => !t.startsWith("mcp__"));
 		const missing = expected.filter(t => !ownTools.includes(t));
 		const extra = ownTools.filter(t => !expected.includes(t) && !optional.includes(t));
@@ -234,8 +256,9 @@ export function checkChild(pred: Prediction, result: TaskResult | undefined, ses
 		}
 		fails.push(...mcpOwnership(pred.mcp, sessionTools, init.systemPrompt));
 	}
+	// session/session-manager.ts:4876-4885,4959-4976. A model without an effort ladder records null.
 	const modelChanges = entries.filter(e => e.type === "model_change");
-	if (modelChanges.some(e => e.resolvedModelIsFallback)) fails.push("model_change reports a fallback model");
+	if (modelChanges.some(e => e.resolvedModelIsFallback || e.fallback != null)) fails.push("model_change reports a fallback model");
 	const lastModel = modelChanges.at(-1)?.model;
 	if (lastModel !== pred.model) fails.push(`model_change ${lastModel} predicted ${pred.model}`);
 	const lastThinking = entries.filter(e => e.type === "thinking_level_change").at(-1)?.thinkingLevel;
@@ -254,8 +277,6 @@ function main() {
 	const work = fs.mkdtempSync(path.join(os.tmpdir(), "omp-agent-smoke."));
 	const projectDir = path.join(work, ".omp");
 	fs.mkdirSync(projectDir, { recursive: true });
-	// Blocking task calls: with async jobs, `omp -p` exits before background children finish.
-	fs.writeFileSync(path.join(projectDir, "config.yml"), "async:\n  enabled: false\n");
 	if (opts.projectAgents) {
 		const dest = path.join(projectDir, "agents");
 		fs.mkdirSync(dest);
@@ -300,13 +321,14 @@ function main() {
 		const settingsHash = createHash("sha256").update(settings.stdout).digest("hex").slice(0, 16);
 
 		const checker = run(
-			[checkerPath(), "--live", AGENT_DIR, "--omp-version", version, "--cwd", work, "--catalog", catalogFile, "--json"],
+			[checkerPath(), "--live", AGENT_DIR, "--omp-version", version, "--cwd", work, "--catalog", catalogFile, "--caller-schema", "--json"],
 			work,
 		);
 		if (checker.code !== 0 && checker.code !== 1) {
 			throw new Error(`omp-agent-policy exit ${checker.code}: ${checker.stderr.trim()}`);
 		}
-		const report = JSON.parse(checker.stdout) as { agents: Prediction[]; errors: string[] };
+		const report = JSON.parse(checker.stdout) as { ompVersion: string; agents: Prediction[]; errors: string[] };
+		if (report.ompVersion !== version) throw new Error(`VERSION policy reports ${report.ompVersion}, checking ${version}`);
 		// The checker exits 1 exactly when it reports errors; any other pairing is a broken run.
 		if (checker.code !== (report.errors.length ? 1 : 0)) {
 			throw new Error(`omp-agent-policy exit ${checker.code} with ${report.errors.length} reported errors`);
@@ -323,13 +345,25 @@ function main() {
 			else fail(`POLICY ${e}`);
 		}
 
+		if (failed) throw new Error("policy failed before dispatch");
+		// task/settings.ts:315-351, task/types.ts:161-195. This smoke sends one structured batch.
+		const effective = JSON.parse(settings.stdout);
+		if (effective["task.batch"]?.value !== true || effective["task.steps"]?.value !== false)
+			throw new Error("UNSUPPORTED smoke requires task.batch on and task.steps off");
+
 		const preds = new Map(report.agents.map(a => [a.name, a]));
 		const selected = opts.agents ?? CONTRACT_AGENTS.filter(a => preds.has(a) && !preds.get(a)!.disabled);
-		for (const a of selected) if (!preds.has(a)) throw new Error(`agent ${a} is not resolved by omp-agent-policy`);
+		if (!selected.length || new Set(selected).size !== selected.length) throw new Error("expected distinct agents");
+		for (const a of selected) {
+			const pred = preds.get(a);
+			if (!pred || pred.disabled || !pred.callable.includes("yield"))
+				throw new Error(`agent ${a} is not enabled with yield`);
+		}
 
 		const tasks = selected.map(agent => ({
 			name: agentTaskName(agent),
 			agent,
+			outputSchema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] },
 			task: "Finish immediately: call yield with the smallest valid result (a one-word summary). Use no other tool.",
 			solutionSpace: "none: identity smoke",
 		}));
@@ -339,7 +373,8 @@ function main() {
 		const sessionsDir = path.join(work, "sessions");
 		const started = Date.now();
 		const dispatch = run(
-			["omp", "-p", "--mode", "json", "--session-dir", sessionsDir, prompt],
+			// modes/print-mode.ts:649-693. async.enabled was removed.
+			["omp", "-p", "--wait-async", "--mode", "json", "--session-dir", sessionsDir, prompt],
 			work,
 			opts.timeoutSec,
 		);
@@ -351,10 +386,8 @@ function main() {
 			.split("\n")
 			.filter(l => l.startsWith("{"))
 			.map(l => JSON.parse(l));
-		const results: TaskResult[] = events
-			.filter(e => e.type === "tool_execution_end" && e.toolName === "task")
-			.flatMap(e => e.result?.details?.results ?? []);
-		if (results.length === 0) fail("DISPATCH no completed task results (dispatcher did not call task)");
+		const results = taskResults(events);
+		if (results.length !== selected.length) fail("DISPATCH task result count differs from selected agents");
 
 		for (const agent of selected) {
 			const pred = preds.get(agent)!;

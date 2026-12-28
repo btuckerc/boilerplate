@@ -13,9 +13,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-// Rechecked against v18.16.0: fresh dispatch grants/discovery remain unchanged apart from bundled scout's
-// ast_grep; per-call task models and effortMap clamping fail closed below.
-const MIRRORED_OMP = ["18.16.0"];
+const MIRRORED_OMP = ["19.8.15"];
 const USAGE = `usage: omp-agent-policy (--root REPO | --live AGENT_DIR --omp-version VER) [options]
   --root REPO            chezmoi source tree; no HOME or cwd reads
   --live AGENT_DIR       deployed agent dir (e.g. ~/.omp/agent)
@@ -29,16 +27,18 @@ const USAGE = `usage: omp-agent-policy (--root REPO | --live AGENT_DIR --omp-ver
   --profile default|local  contracts apply to default only (root mode)
   --parent PATTERN       parent session model pattern (default: the default role)
   --effort lo|med|hi     simulate caller effort (needs --catalog)
-  --dispatch default|restricted  predict runtime tool grants (default) or declared tools only
+  --dispatch default|restricted  ordinary session or restricted parent (--no-tools --tools task)
+  --no-tools --tools LIST  simulate parent tool flags (must expose task)
+  --caller-schema        simulate a task call with outputSchema (default: none)
   --json                 one JSON report on stdout`;
 
-// catalog/src/effort.ts THINKING_EFFORTS
-const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
-// tui/src/thinking.ts THINKING_LEVEL_BY_SELECTOR
+// catalog/src/effort.ts:16-26
+const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"];
+// thinking/levels.ts:69-79
 const SELECTORS = ["inherit", "off", ...EFFORTS];
-// tui/src/overlays/model-browser.ts:71-87 MODEL_ROLE_IDS
+// modes/view-model/overlays/model-browser.ts:40-57 MODEL_ROLE_IDS
 const ROLE_IDS = new Set(["default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget", "image", "web", "speech", "dictation", "judge"]);
-// config/model-resolver.ts:1128-1132
+// config/model-resolver.ts:1361-1366
 const ROLE_CONFIGURED_FALLBACK: Record<string, { role: string; configuredOnly: boolean }> = {
 	advisor: { role: "slow", configuredOnly: true },
 	memory: { role: "tiny", configuredOnly: false },
@@ -63,42 +63,42 @@ interface Agent {
 	tools?: string[];
 	model?: string[];
 	output?: unknown;
+	bundledSchema?: boolean;
+	mcp?: string[];
+	memory?: boolean;
 	thinking?: string;
-	/** discovery/helpers.ts:375-376 parseAgentFields. */
+	/** discovery/helpers.ts:344-346 parseAgentFields. */
 	structured?: boolean;
 	spawns?: string[] | "*";
-	/** discovery/helpers.ts:378-383: true (default target) or a target pattern. */
+	/** discovery/helpers.ts:349-353: true (default target) or a target pattern. */
 	prewalk?: boolean | string;
 	source: "project" | "user" | "bundled";
 	file: string;
 }
 
-// task/agents.ts:46-72 plus prompts/agents/{scout,reviewer,security-reviewer,seance}.md frontmatter (no yield since
-// parseAgentFields stopped appending it; a structured dispatch adds it, task/executor.ts:4486).
+// task/agents.ts:45-73 and prompts/agents/{scout,reviewer,security-reviewer}.md.
+// These three templates supply output schemas. Only their presence affects grants.
 const BUNDLED: Agent[] = [
-	{ name: "scout", tools: ["read", "find", "grep", "glob", "ast_grep", "web_search"], model: ["@smol"], thinking: "medium", source: "bundled", file: "<bundled>" },
-	{ name: "reviewer", tools: ["read", "find", "grep", "glob", "bash", "lsp", "web_search", "ast_grep"], spawns: ["scout"], model: ["@slow"], source: "bundled", file: "<bundled>" },
-	{ name: "security-reviewer", tools: ["read", "find", "grep", "glob", "lsp", "ast_grep"], source: "bundled", file: "<bundled>" },
+	{ name: "scout", bundledSchema: true, tools: ["read", "find", "grep", "glob", "ast_grep", "web_search"], model: ["@smol"], thinking: "medium", source: "bundled", file: "<bundled>" },
+	{ name: "reviewer", bundledSchema: true, tools: ["read", "find", "grep", "glob", "bash", "lsp", "web_search", "ast_grep"], spawns: ["scout"], model: ["@slow"], source: "bundled", file: "<bundled>" },
+	{ name: "security-reviewer", bundledSchema: true, tools: ["read", "find", "grep", "glob", "lsp", "ast_grep"], source: "bundled", file: "<bundled>" },
 	{ name: "task", model: ["@task"], thinking: "auto", spawns: "*", source: "bundled", file: "<bundled>" },
-	{ name: "seance", tools: ["read", "grep", "glob"], source: "bundled", file: "<bundled>" },
 	{ name: "sonic", model: ["@smol"], thinking: "medium", source: "bundled", file: "<bundled>" },
 ];
 
-// tools/index.ts:556-587 BUILTIN_TOOLS in registry order; tools/builtin-names.ts adds the hidden yield, goal, think.
+// tools/registry.ts:647-685, tools/builtin-names.ts:82-95
 const BUILTIN_TOOLS = [
-	"read", "security_scan", "bash", "edit", "ast_grep", "ast_edit", "ask", "debug", "ida", "eval", "github", "glob", "grep",
+	"read", "security_scan", "bash", "edit", "ast_grep", "ast_edit", "ask", "debug", "eval", "github", "gitlab", "glob", "grep",
 	"find", "lsp", "checkpoint", "rewind", "context_notes", "new_context", "task", "wait", "todo", "web_search", "write",
 	"memory_edit", "retain", "recall", "reflect", "learn", "manage_skill",
 ];
-const CANONICAL_TOOLS = new Set([...BUILTIN_TOOLS, "yield", "goal", "think"]);
-// sdk.ts:1377-1378,4106-4115 SESSION_MANAGED_BUILTIN_TOOL_NAMES: activated even when an explicit tool list omits them.
-const SESSION_MANAGED = ["manage_skill", "learn", "context_notes", "new_context"];
+const CANONICAL_TOOLS = new Set([...BUILTIN_TOOLS, "yield", "goal", "think", "video_read"]);
 
 /**
- * Extension modules reviewed for omp 18.12.1, by sha256. Each only listens to session, agent and tool-execution
+ * Extension modules reviewed for omp 19.8.15, by sha256. Each only listens to session, agent and tool-execution
  * events (status line, herdr pane state) and returns nothing: no tools, commands, providers, model or thinking
  * changes and no tool-call interception, so it cannot change a child's model, thinking or tool set. Native
- * extensions load in every session and subagent (extensibility/extensions/loader.ts:555-661, sdk.ts:2698-2737),
+ * extensions load in every session and subagent (extensibility/extensions/loader.ts:781-821,894-946, sdk.ts:3562-3619),
  * so any other module fails closed. Re-review on any content change and on every MIRRORED_OMP bump.
  */
 const REVIEWED_EXTENSIONS: Record<string, string> = {
@@ -107,8 +107,7 @@ const REVIEWED_EXTENSIONS: Record<string, string> = {
 	"a694e5052fffd962925f168d587ff014f801269a7d265e374864942c1b537408": "fleet-status.ts",
 };
 /**
- * Reviewed custom command modules, by sha256. Native loader discovery: extensibility/custom-commands/loader.ts:87-143,155-179,205-229,
- * config.ts:11-16,84-156, config/claude-paths.ts, sdk.ts:1876-1879. Re-review on change/version bump.
+ * Reviewed custom command modules, by sha256. See checkLiveCode. Re-review on change/version bump.
  */
 const REVIEWED_COMMANDS: Record<string, string> = {};
 
@@ -116,7 +115,7 @@ const errors: string[] = [];
 
 type Options = Map<string, string[]>;
 const MULTI = new Set(["--config"]);
-const VALUED = new Set(["--root", "--live", "--omp-version", "--cwd", "--project-agents", "--config", "--catalog", "--profile", "--parent", "--effort", "--dispatch"]);
+const VALUED = new Set(["--root", "--live", "--omp-version", "--cwd", "--project-agents", "--config", "--catalog", "--profile", "--parent", "--effort", "--dispatch", "--tools"]);
 
 function usage(message: string): never {
 	throw new UsageError(`${message}\n${USAGE}`);
@@ -127,7 +126,7 @@ function parseOptions(argv: string[]): Options {
 	const opts: Options = new Map();
 	for (let i = 0; i < argv.length; i++) {
 		const key = argv[i];
-		if (key === "--json") opts.set(key, ["1"]);
+		if (["--json", "--no-tools", "--caller-schema"].includes(key)) opts.set(key, ["1"]);
 		else if (key === "-h" || key === "--help") {
 			console.log(USAGE);
 			process.exit(0);
@@ -148,43 +147,57 @@ function parseOptions(argv: string[]): Options {
 		const v = one(k);
 		if (v !== undefined && !(allowed as readonly string[]).includes(v)) usage(`${k} must be one of ${allowed.join("|")}`);
 	}
+	// main.ts:1755-1763, task/structured-subagent.ts:797-798,860. The restriction
+	// propagates to children. The parent's explicit list itself does not.
+	if (opts.has("--no-tools")) opts.set("--dispatch", ["restricted"]);
+	if (opts.has("--tools") || opts.has("--no-tools")) {
+		const names = arrayOrCsv(one("--tools"))?.map(n => n.toLowerCase()) ?? [];
+		if (!names.includes("task") || names.some(n => !BUILTIN_TOOLS.includes(n) && n !== "search"))
+			errors.push("UNSUPPORTED parent --tools must include task and contain only known built-ins");
+	}
 	return opts;
 }
 
 // ---------------------------------------------------------------- settings
 
-/** config/settings.ts #deepMerge: objects merge recursively, arrays and scalars replace, undefined skipped. */
+/** config/settings.ts:4910-4975. Higher keys come first (ties in maxEffortByModel).
+ * None of the arrays read by this mirror declares an append/prepend merge. */
 function deepMerge(base: any, overlay: any): any {
-	const out: any = { ...base };
+	const out: any = Object.create(null);
 	for (const [k, v] of Object.entries(overlay ?? {})) {
 		if (v === undefined) continue;
-		const prev = out[k];
+		const prev = base[k];
 		const bothObjects = v && typeof v === "object" && !Array.isArray(v) && prev && typeof prev === "object" && !Array.isArray(prev);
 		out[k] = bothObjects ? deepMerge(prev, v) : v;
 	}
+	for (const k of Object.keys(base)) if (!Object.hasOwn(out, k)) out[k] = base[k];
 	return out;
 }
 
 /**
  * A settings or models.yml value starting with "!" is a shell command native runs for its value
- * (config/resolve-config-value.ts:22-24,104-105: auth.broker.url/token, provider apiKey and headers).
+ * (config/resolve-config-value.ts:101-125: auth.broker.url/token, provider apiKey and headers).
  * omp-baseline runs its native probes where no command can start, so evidence for such a file would be
  * computed without the value: every settings layer and models file read here fails closed on one instead.
  */
-function readSettingsFile(file: string): any {
-	const text = fs.readFileSync(file, "utf8");
+function readSettingsFile(file: string, json = false): any {
 	let data: any;
 	try {
-		data = file.endsWith(".json") ? JSON.parse(text) : Bun.YAML.parse(text);
-	} catch (e) {
-		usage(`cannot parse settings ${file}: ${e}`);
+		const text = fs.readFileSync(file, "utf8");
+		data = json ? JSON.parse(text) : Bun.YAML.parse(text);
+	} catch {
+		errors.push(`UNSUPPORTED cannot parse settings ${file}`);
+		return {};
 	}
 	const walk = (v: unknown, at: string) => {
 		if (typeof v === "string" && v.startsWith("!")) errors.push(`UNSUPPORTED ${file}: ${at || "(root)"} is command-backed (validate runs no config command)`);
 		else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, at ? `${at}.${k}` : k);
 	};
 	walk(data, "");
-	return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+	if (data == null) return {};
+	if (isRecord(data)) return data;
+	errors.push(`UNSUPPORTED settings ${file}: expected a mapping`);
+	return {};
 }
 
 const isDir = (p: string) => {
@@ -196,34 +209,25 @@ const isDir = (p: string) => {
 };
 const nonEmptyDir = (p: string) => isDir(p) && fs.readdirSync(p).length > 0;
 
-/** Schema defaults for the keys this mirror reads (config/settings schema at the pinned tag). */
-const DEFAULTS = {
-	modelRoles: {},
-	task: { agentModelOverrides: {}, disabledAgents: [], maxEffort: "max" },
-	disabledProviders: [],
-	extensions: [],
-};
+const isRecord = (v: any) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 // ---------------------------------------------------------------- environment
 
 /** Keys the mirror applies; each is cited where it is read. */
-const MIRRORED_ENV = new Set(["PI_CONFIG_FILES", "PI_SMOL_MODEL", "PI_SLOW_MODEL", "PI_PLAN_MODEL", "PI_PY", "PI_JS"]);
+const MIRRORED_ENV = new Set(["PI_CONFIG_FILES", "PI_SMOL_MODEL", "PI_SLOW_MODEL", "PI_PLAN_MODEL", "PI_PY", "PI_JS", "PI_AUTO_QA", "PI_EDIT_VARIANT"]);
 /**
- * Verified not to reach agent discovery, model, thinking or tools at the pinned tag: eval-kernel plumbing a
- * session exports to child shells (eval/executor-base.ts:312-361, read only by eval/py/prelude.py), the bash
- * tool's call identity (tools/bash.ts:700-704, written for scripts and read nowhere in OMP) and the
- * auth-broker endpoint (ai/src/auth-broker/discover.ts:324-361, credentials only). Like any variable, they can
- * be interpolated into MCP server values (discovery/builtin.ts:134-151), which only switches a server off inside
- * the superset mcpServers reports. Other OMP_/PI_ keys in the effective environment fail closed, including
- * relocation keys PI_CONFIG_DIR, PI_CODING_AGENT_DIR, OMP_PROFILE and PI_PROFILE (utils/src/dirs.ts:43-110,306-315,478-525).
+ * Eval kernel state (eval/executor-base.ts:416-421,453-472), call identity and process
+ * membership (tools/bash.ts:1241-1249, exec/bash-executor.ts:74-79,1039,1188, exec/session-processes.ts:26),
+ * request compression and credentials (ai/src/auth-broker/discover.ts:490-525) do not select agents.
+ * Other OMP_/PI_ keys fail closed, including relocation and trust overrides
+ * (utils/src/dirs.ts:100-112,394-397,550-611 and utils/src/project-trust.ts:4-12).
  */
 const INERT_ENV = new Set([
 	"PI_ARTIFACTS_DIR", "PI_EVAL_LOCAL_ROOTS", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "PI_TOOL_BRIDGE_TOKEN", "PI_TOOL_BRIDGE_SESSION", "PI_REQUEST_COMPRESSION",
-	"PI_SESSION_ID", "PI_TOOL_CALL_ID",
+	"PI_SESSION_ID", "PI_TOOL_CALL_ID", "OMP_BASH_SESSION", "PI_BASH_SESSION", "PI_GIT_GUARD", "PI_GIT_GUARD_OVNFS", "PI_TOUCH_OVNFS",
 	"OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN", "PI_AUTH_BROKER_URL", "PI_AUTH_BROKER_TOKEN",
 ]);
-/** Non-prefixed keys that move what OMP reads: claude config (config/claude-paths.ts:10-17) and XDG state (utils/src/dirs.ts:318-449). */
-const PATH_ENV = /^(CLAUDE_CONFIG_DIR|XDG_[A-Z]+_HOME)$/;
+const PATH_ENV = /^XDG_[A-Z]+_HOME$/;
 
 /** Live mode: the environment an ordinary launch sees after OMP's dotenv layer; root mode reads no host env. */
 let ENV: Record<string, string | undefined> = {};
@@ -243,7 +247,7 @@ function parseEnvFile(file: string): Record<string, string> {
 }
 
 /**
- * utils/src/env.ts:287-315: after process env, dotenv files fill keys whose value is unset or empty, project
+ * utils/src/env.ts:289-294,383-392: after process env, dotenv files fill keys whose value is unset or empty, project
  * <cwd>/.env first, then <agentDir>/.env, <configRoot>/.env and ~/.env. Bun itself loads <cwd>/.env,
  * .env.local and .env.<NODE_ENV|development>[.local] into the environment before OMP runs, with its own grammar
  * (utils/src/env.ts:110-113), so a launch-dir dotenv file that sets a key OMP or this mirror reads fails closed instead.
@@ -270,17 +274,59 @@ function effectiveEnv(agentDir: string, cwds: string[]): Record<string, string |
 	return env;
 }
 
-/** config/registry.ts:515-540,626-627 with utils/src/env.ts:472-487: a boolean setting's env override. */
+/** config/registry.ts:574-594,689 with utils/src/env.ts:548-562: a boolean setting's env override. */
 function envFlag(name: string): boolean | undefined {
 	const raw = ENV[name];
 	if (raw === undefined || raw === "") return undefined;
 	return ["1", "Y", "y", "TRUE", "true", "YES", "yes", "ON", "on"].includes(raw);
 }
 
+const validPatterns = (v: unknown) => typeof v === "string" || (Array.isArray(v) && v.every(e => typeof e === "string"));
+
+/** config/settings.ts:3747-3756,3853-3876,3969-3995,4108-4135. Retired tools.xdev*,
+ * async.enabled, bash.autoBackground and enabledProviders have no replacement migration. */
+function migrate(raw: any) {
+	if (typeof raw.find?.enabled === "boolean") raw.find.enabled = raw.find.enabled ? "on" : "off";
+	if (typeof raw.memories?.enabled === "boolean" && typeof raw.memory?.backend !== "string")
+		raw.memory = { ...raw.memory, backend: raw.memories.enabled ? "local" : "off" };
+	if (raw.memory?.backend === "mnemosyne") raw.memory.backend = "mnemopi";
+	const search = Object.hasOwn(raw.search ?? {}, "enabled") ? raw.search.enabled : raw["search.enabled"];
+	if (search !== undefined && raw.grep?.enabled === undefined) raw.grep = { ...raw.grep, enabled: search };
+	for (const map of [raw.task?.agentPrewalk, raw.task?.agentPrewalkAuto]) {
+		if (!isRecord(map)) continue;
+		for (const [agent, v] of Object.entries(map)) if (typeof v === "boolean") map[agent] = v ? "on" : "off";
+	}
+	// config/settings.ts:488-526,4145. Only the two local speech roles are rewritten.
+	const successor = (v: unknown) => v === "local/kokoro" ? "local/phonon-31m" :
+		v === "local/parakeet-tdt-0.6b-v3" ? "local/fluid-speech-pro" : v;
+	for (const role of ["speech", "dictation"]) {
+		const v = raw.modelRoles?.[role];
+		if (v !== undefined) raw.modelRoles[role] = Array.isArray(v) ? v.map(successor) : successor(v);
+	}
+	const qa = raw.dev?.autoqa;
+	const consent = [raw.dev?.autoqaConsent, raw["dev.autoqaConsent"], qa?.consent, raw["dev.autoqa.consent"]]
+		.find(v => ["unset", "granted", "denied"].includes(v));
+	if (consent !== undefined) raw.dev = { ...raw.dev, autoqaConsent: consent };
+	if (qa && typeof qa === "object") delete raw.dev.autoqa;
+	if (typeof raw["dev.autoqa"] === "boolean" && typeof raw.dev?.autoqa !== "boolean") raw.dev = { ...raw.dev, autoqa: raw["dev.autoqa"] };
+	return raw;
+}
+
+// config/settings.ts:441-466 protects settings groups from scalar project values.
+function projectGroups(data: any, prefix = "") {
+	for (const [key, value] of Object.entries(data)) {
+		const id = prefix + key;
+		if (!Object.keys(GATE_DEFAULTS).some(k => k.startsWith(id + "."))) continue;
+		if (isRecord(value)) projectGroups(value, id + ".");
+		else delete data[key];
+	}
+	return data;
+}
+
 function loadSettings(opts: Options, agentDir: string, live: boolean): any {
 	let settings: any = {};
 	const cwd = path.resolve(opts.get("--cwd")?.[0] ?? process.cwd());
-	// config/settings.ts:2369-2382: the first of config.yml, config.yaml (utils/src/dirs.ts:31 MAIN_CONFIG_FILENAMES).
+	// config/settings.ts:3109-3119: the first of config.yml, config.yaml (utils/src/dirs.ts:33 MAIN_CONFIG_FILENAMES).
 	// Source: only private_config.yml is mirrored (and probed); any other entry deploying either name fails closed.
 	if (!live) canonicalSource(agentDir, "config.yaml", "");
 	const names = live ? ["config.yml", "config.yaml"] : [path.basename(canonicalSource(agentDir, "config.yml", "private_config.yml"))];
@@ -288,81 +334,72 @@ function loadSettings(opts: Options, agentDir: string, live: boolean): any {
 	if (base) settings = readSettingsFile(base);
 	else if (!live && fs.existsSync(path.join(agentDir, "private_config.yml.tmpl"))) errors.push(`TEMPLATE unsupported ${path.join(agentDir, "private_config.yml.tmpl")}`);
 	else if (live && ["settings.json", "agent.db"].some(n => fs.existsSync(path.join(agentDir, n))))
-		errors.push(`UNSUPPORTED ${agentDir} has no config.yml; legacy settings.json/agent.db migration (config/settings.ts:2533-2598) not mirrored`);
-	if (live) {
-		// discovery/builtin.ts:79-105,116-142: project discovery stops at home/temp roots and skips foreign
-		// user config roots above the nearest git root; settings.json before config.yml.
-		const same = (p: string) => {
-			try {
-				return fs.realpathSync(p);
-			} catch {
-				return path.resolve(p);
-			}
-		};
-		const projectDir = same(cwd) === same(os.homedir()) ? "" : path.join(cwd, ".omp");
-		if (projectDir && nonEmptyDir(projectDir)) {
-			let project: any = {};
-			for (const name of ["settings.json", "config.yml"]) {
-				const file = path.join(projectDir, name);
-				if (fs.existsSync(file)) project = deepMerge(project, readSettingsFile(file));
-			}
-			// config/settings.ts:287-299 projectLayerForMerge: a project role that is not a string or string list is cleared.
-			if (project.modelRoles && typeof project.modelRoles === "object" && !Array.isArray(project.modelRoles)) {
-				const valid = (v: unknown) => typeof v === "string" || (Array.isArray(v) && v.every(e => typeof e === "string"));
-				project.modelRoles = Object.fromEntries(Object.entries(project.modelRoles).filter(([, v]) => valid(v)));
-			}
-			settings = deepMerge(settings, project);
-		}
-		// Other settings providers (discovery/claude.ts:634, discovery/cursor.ts:217-223, discovery/gemini.ts:367-373, discovery/codex.ts:596-602,
-		// discovery/opencode.ts:539-545) are not mirrored: fail closed when one is enabled and has a project file.
-		const disabled: string[] = settings.disabledProviders ?? [];
-		const foreign: [string, string][] = [
-			["claude", ".claude/settings.json"],
-			["cursor", ".cursor/settings.json"],
-			["gemini", ".gemini/settings.json"],
-			["codex", ".codex/config.toml"],
-			["opencode", "opencode.json"],
-			["opencode", "opencode.jsonc"],
-			["opencode", ".opencode"],
-		];
-		for (const [provider, rel] of foreign) {
-			if (!disabled.includes(provider) && fs.existsSync(path.join(cwd, rel))) errors.push(`UNSUPPORTED project settings ${path.join(cwd, rel)} (provider ${provider} not mirrored)`);
-		}
-	}
-	// config/settings.ts:676-678,2487-2495,3911-3915: PI_CONFIG_FILES then --config overlay the project layer; a
-	// missing overlay is a hard runtime error. ENV is empty in root mode, so source runs take no host overlay.
+		errors.push(`UNSUPPORTED ${agentDir} has no config.yml; legacy settings.json/agent.db migration (config/settings.ts:3356-3413) not mirrored`);
+	// config/config-overlays.ts:13-43, config/settings.ts:3299-3328. Migrations run per overlay.
+	let overlay: any = {};
 	const overlays = (ENV.PI_CONFIG_FILES ?? "").split(path.delimiter).filter(Boolean);
 	for (const raw of [...overlays, ...(opts.get("--config") ?? [])]) {
 		const file = path.resolve(cwd, raw.replace(/^~(?=$|\/)/, os.homedir()));
-		if (!fs.existsSync(file)) errors.push(`CONFIG overlay missing ${file}`);
-		else settings = deepMerge(settings, readSettingsFile(file));
+		if (!fs.existsSync(file)) errors.push(`UNSUPPORTED CONFIG overlay missing ${file}`);
+		else overlay = deepMerge(overlay, migrate(readSettingsFile(file)));
 	}
-	// config/settings.ts:493-521: path-scoped rows resolve against the launch cwd; not mirrored.
-	for (const id of ["enabledModels", "enabledProviders", "disabledProviders"]) {
+	settings = migrate(settings);
+	if (live) {
+		// discovery/builtin.ts:73-88,835-882 and config/settings.ts:3140-3206,3217-3273.
+		// Only native supplies settings. config.yml roles are also read directly,
+		// even with native disabled or at home, where capability discovery skips the project.
+		const dir = path.join(cwd, ".omp");
+		const file = path.join(dir, "config.yml");
+		const yaml = fs.existsSync(file) ? readSettingsFile(file) : {};
+		let project: any = {};
+		if (nonEmptyDir(dir) && fs.realpathSync(cwd) !== fs.realpathSync(os.homedir())) {
+			const json = path.join(dir, "settings.json");
+			project = deepMerge(fs.existsSync(json) ? projectGroups(readSettingsFile(json, true)) : {}, projectGroups(yaml));
+			const disabled = overlay.disabledProviders ?? project.disabledProviders ?? settings.disabledProviders;
+			if (Array.isArray(disabled) && disabled.includes("native")) {
+				project = project.disabledProviders && !overlay.disabledProviders ? { disabledProviders: project.disabledProviders } : {};
+			}
+		}
+		if (yaml.modelRoles !== undefined) project = deepMerge(project, { modelRoles: yaml.modelRoles });
+		// config/settings.ts:331-342,622-628. Invalid project roles expose the global value.
+		if (isRecord(project.modelRoles)) {
+			project.modelRoles = Object.fromEntries(Object.entries(project.modelRoles).filter(([, v]) => validPatterns(v)));
+		}
+		settings = deepMerge(settings, migrate(project));
+	}
+	settings = deepMerge(settings, overlay);
+	// config/settings.ts:729-762,4862-4877. Path-scoped rows are cwd dependent.
+	for (const id of ["enabledModels", "disabledProviders"]) {
 		const v = settings[id];
-		if (v !== undefined && (!Array.isArray(v) || v.some(e => typeof e !== "string"))) errors.push(`UNSUPPORTED settings ${id} has path-scoped or non-string rows (not mirrored)`);
+		if (v != null && (!Array.isArray(v) || v.some(e => typeof e !== "string"))) errors.push(`UNSUPPORTED settings ${id} has path-scoped or non-string rows (not mirrored)`);
 	}
-	return deepMerge(DEFAULTS, settings);
+	return settings;
 }
 
-/** config/settings.ts getModelRole: a string, or an array joined with ",". */
+/** config/settings.ts:2411-2415 getModelRole: a string, or an array joined with ",". */
 function getModelRole(settings: any, role: string): string | undefined {
 	const v = settings.modelRoles?.[role];
-	const s = Array.isArray(v) ? v.join(",") : typeof v === "string" ? v : undefined;
+	const s = Array.isArray(v) && validPatterns(v) ? v.join(",") : typeof v === "string" ? v : undefined;
 	return s?.trim() || undefined;
 }
 
 // ---------------------------------------------------------------- frontmatter and discovery
 
-/** utils/src/frontmatter.ts:126-205 at level warn with repair. Invalid YAML fails closed (runtime line-parses it). */
+/** utils/src/frontmatter.ts:5-11,143-219, task/discovery-cache.ts:108-116 with repair. Invalid YAML fails closed (runtime line-parses it). */
 function readFrontmatter(file: string): Record<string, unknown> | undefined {
-	const text = fs.readFileSync(file, "utf8").replace(/\r\n?/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
+	let text: string;
+	try {
+		text = fs.readFileSync(file, "utf8").replace(/\r\n?/g, "\n").replace(/^(?:\s*<!--[\s\S]*?-->)+\s*(?=---)/, "");
+	} catch {
+		errors.push(`UNSUPPORTED unreadable frontmatter ${file}`);
+		return undefined;
+	}
 	if (!text.startsWith("---")) return {};
 	const end = text.indexOf("\n---", 3);
 	if (end === -1) return {};
 	let loaded: unknown;
 	try {
-		loaded = Bun.YAML.parse(text.slice(4, end).replaceAll("\t", "  "));
+		loaded = Bun.YAML.parse(text.slice(4, end).replace(/<!--[\s\S]*?-->/g, "").replaceAll("\t", "  "));
 	} catch {
 		errors.push(`UNSUPPORTED frontmatter ${file}: invalid YAML (runtime repairs or line-parses it; not mirrored)`);
 		return undefined;
@@ -378,14 +415,14 @@ function camelKeys(v: unknown): unknown {
 }
 
 /**
- * discovery/helpers.ts:333-343: absent/null tools select defaults; malformed or empty declarations become an empty allowlist.
+ * discovery/helpers.ts:143-153,303-313: absent/null tools select defaults; malformed or empty declarations become an empty allowlist.
  */
 function arrayOrCsv(v: unknown): string[] | undefined {
 	const items = Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : typeof v === "string" ? v.split(",").map(x => x.trim()).filter(Boolean) : undefined;
 	return items?.length ? items : undefined;
 }
 
-/** tui/src/thinking.ts:67-93 getOwnSelector: exact, or a unique prefix of at least two characters. */
+/** thinking/levels.ts:81-102 getOwnSelector: exact, or a unique prefix of at least two characters. */
 function parseSelector(value: string, choices: string[]): string | undefined {
 	if (choices.includes(value)) return value;
 	if (value.length < 2) return undefined;
@@ -393,7 +430,7 @@ function parseSelector(value: string, choices: string[]): string | undefined {
 	return hits.length === 1 ? hits[0] : undefined;
 }
 
-/** discovery/helpers.ts:313-395 parseAgentFields (no implicit yield); undefined when the runtime would skip the file. */
+/** discovery/helpers.ts:285-389 parseAgentFields (no implicit yield); undefined when the runtime would skip the file. */
 function parseAgent(file: string, source: Agent["source"]): Agent | undefined {
 	const fm = readFrontmatter(file);
 	if (!fm) return undefined;
@@ -409,26 +446,40 @@ function parseAgent(file: string, source: Agent["source"]): Agent | undefined {
 	}
 	let tools = fm.tools == null ? undefined : arrayOrCsv(fm.tools) ?? [];
 	if (tools) {
-		// tools/builtin-names.ts normalizeToolNames: lowercase canonical names, search -> grep, dedupe.
+		// tools/builtin-names.ts:83-92,121-124 normalizeToolNames: lowercase canonical names, search -> grep, dedupe.
 		tools = [...new Set(tools.map(t => (t.toLowerCase() === "search" ? "grep" : CANONICAL_TOOLS.has(t.toLowerCase()) ? t.toLowerCase() : t)))];
 	}
 	const rawThinking = typeof fm.thinkingLevel === "string" ? fm.thinkingLevel : typeof fm.thinking === "string" ? fm.thinking : undefined;
-	// tui/src/thinking.ts:215-218 parseConfiguredThinkingLevel
+	// thinking/levels.ts:281-284 parseConfiguredThinkingLevel
 	const thinking = rawThinking === undefined ? undefined : rawThinking === "auto" ? "auto" : parseSelector(rawThinking, SELECTORS);
 	if (rawThinking !== undefined && thinking === undefined) errors.push(`UNSUPPORTED ${file}: thinking level ${rawThinking} is ignored by the runtime`);
-	const model = arrayOrCsv(fm.model);
+	const model = arrayOrCsv(fm.model)?.map(x => x.trim()).filter(Boolean);
 	let spawns: string[] | "*" | undefined = fm.spawns === "*" || (typeof fm.spawns === "string" && fm.spawns.trim() === "*") ? "*" : arrayOrCsv(fm.spawns);
 	if (spawns === undefined && tools?.includes("task")) spawns = "*";
-	// discovery/helpers.ts:166-174,378-383: true/false (also as text), or a target pattern.
-	const p = fm.prewalk;
-	const flag = typeof p === "boolean" ? p : typeof p === "string" && ["true", "false"].includes(p.trim().toLowerCase()) ? p.trim().toLowerCase() === "true" : undefined;
-	const prewalk = flag ?? (typeof p === "string" && p.trim() ? p.trim() : undefined);
-	const structured = typeof fm.structured === "boolean" ? fm.structured : typeof fm.structured === "string" && ["true", "false"].includes(fm.structured.trim().toLowerCase()) ? fm.structured.trim().toLowerCase() === "true" : undefined;
-	return { name, tools, model: model?.length ? model : undefined, output: fm.output, thinking, spawns, prewalk, structured, source, file };
+	const prewalk = parseBoolean(fm.prewalk) ?? (typeof fm.prewalk === "string" && fm.prewalk.trim() || undefined);
+	const structured = parseBoolean(fm.structured);
+	if (fm.advisor != null && parseBoolean(fm.advisor) !== false) errors.push(`UNSUPPORTED ${file}: advisor is not mirrored`);
+	return { name, tools, model: model?.length ? model : undefined, output: fm.output, thinking, spawns, prewalk, structured, source, file,
+		mcp: parseMcp(fm.mcp), memory: parseBoolean(fm.memory) };
+}
+
+// discovery/helpers.ts:81-89,240-255. Null and malformed declarations select no servers.
+function parseBoolean(v: unknown): boolean | undefined {
+	if (typeof v === "boolean") return v;
+	const value = typeof v === "string" && v.trim().toLowerCase();
+	return value === "true" ? true : value === "false" ? false : undefined;
+}
+
+function parseMcp(v: unknown): string[] | undefined {
+	const flag = parseBoolean(v);
+	const keyword = typeof v === "string" && v.trim();
+	if (v === undefined || flag === true || keyword === "*") return undefined;
+	if (flag === false || keyword === "none") return [];
+	return arrayOrCsv(v)?.map(s => s.trim()).filter(Boolean) ?? [];
 }
 
 /**
- * task/discovery.ts:53-59: the regular files and symlinks named *.md directly in DIR, in localeCompare order of their
+ * task/discovery.ts:80-87: the regular files and symlinks named *.md directly in DIR, in localeCompare order of their
  * names; the first definition of a name wins. A chezmoi source dir (SOURCE) is read by deployed target name and in
  * target-name order, so private_x.md or x.md.literal count as x.md where upstream sees x.md; a template or any other
  * opaque entry deploying an *.md fails closed instead of being parsed, as do two entries deploying one target.
@@ -444,7 +495,7 @@ function agentFiles(dir: string, source = false): string[] {
 	if (!source) {
 		return entries
 			.map(e => e.name)
-			.filter(n => n.endsWith(".md") || n.endsWith(".md.tmpl"))
+			.filter(n => n.endsWith(".md"))
 			.sort((a, b) => a.localeCompare(b))
 			.map(n => path.join(dir, n));
 	}
@@ -463,7 +514,7 @@ function agentFiles(dir: string, source = false): string[] {
 	return files.sort((a, b) => a.target.localeCompare(b.target)).map(f => f.file);
 }
 
-/** task/discovery.ts uses config.ts walk-up without project-discovery ceilings. */
+/** task/discovery.ts:153 uses config.ts:162-174 walk-up without project-discovery ceilings. */
 function nearestProjectAgents(cwd: string): string | undefined {
 	for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
 		const candidate = path.join(dir, ".omp", "agents");
@@ -473,11 +524,10 @@ function nearestProjectAgents(cwd: string): string | undefined {
 }
 
 /**
- * Live mode: extension packages (discovery/omp-extension-roots.ts:283-340) and plugin registries
- * (discovery/helpers.ts:1071-1135,1222-1386) can contribute agents (task/discovery.ts:113-155), and installed
- * plugins contribute extensions and custom tools whatever disabledProviders says
- * (extensibility/plugins/loader.ts:244-285, extensibility/extensions/loader.ts:636-639, extensibility/custom-tools/loader.ts:271-274).
- * Their roots are not mirrored, so any present source fails closed. v18.12.1 utils/src/dirs.ts:342-434,669-674:
+ * task/discovery.ts:151-193 loads installed packages and marketplace agents
+ * (discovery/omp-extension-roots.ts:265-345, discovery/helpers.ts:1259-1352).
+ * Plugins can also supply code independent of provider switches
+ * (extensibility/plugins/loader.ts:253-295). utils/src/dirs.ts:438-485,878-887:
  * plugins live under the active profile's data root, ~/.omp or ~/.omp/profiles/<name>, or on Linux and macOS
  * $XDG_DATA_HOME/omp[/profiles/<name>] when that exists. Every profile's registry is screened, not only the active
  * one, so the result does not depend on profile resolution. The registries feed claude-plugins and,
@@ -500,7 +550,7 @@ function failClosedOnPluginRoots(cwd: string, profile: string): void {
 			if (code !== "ENOENT" && code !== "ENOTDIR") errors.push(`UNSUPPORTED agent root ${profiles} cannot be listed (${code}); profile plugin registries not screened`);
 		}
 	}
-	// v18.12.1 discovery/helpers.ts:1036-1045,1091-1096 and utils/src/dirs.ts:163-175:
+	// discovery/helpers.ts:1070-1088,1125-1130:
 	// compare real paths, preserving case except on Windows.
 	const normalized = (p: string) => {
 		let resolved = path.resolve(p);
@@ -510,9 +560,9 @@ function failClosedOnPluginRoots(cwd: string, profile: string): void {
 	const ceilings = new Set([home, os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp", "/var/tmp"])].map(normalized));
 	const isCeiling = (dir: string) => ceilings.has(normalized(dir));
 	const isUserRoot = (dir: string) => normalized(path.join(dir, ".omp")) === normalized(path.join(home, ".omp"));
-	// v18.12.1 discovery/helpers.ts:1091-1135 resolveProjectRegistryPath selects ONE registry: the nearest .omp
-	// directory that is not a user root (1048-1055) and, above the nearest git root, not a "foreign" user layout
-	// (1061-1069: .omp/agent is a directory whose real path differs from getAgentDir()); else the first non-user
+	// discovery/helpers.ts:1125-1175 resolveProjectRegistryPath selects ONE registry: the nearest .omp
+	// directory that is not a user root (1082-1088) and, above the nearest git root, not a "foreign" user layout
+	// (1094-1103: .omp/agent is a directory whose real path differs from getAgentDir()); else the first non-user
 	// git root. The foreign test depends on runtime agent-dir resolution (profiles, PI_CODING_AGENT_DIR, symlinks),
 	// so instead of predicting that choice the checker screens every registry the walk could select: each non-user
 	// .omp directory below the ceiling, plus the git anchor. This is a superset of the upstream choice.
@@ -527,12 +577,8 @@ function failClosedOnPluginRoots(cwd: string, profile: string): void {
 	}
 	if (gitAnchor) pluginDirs.push(path.join(gitAnchor, ".omp", "plugins"));
 	const candidates = [...new Set(pluginDirs)].flatMap(d => [path.join(d, "node_modules"), path.join(d, "installed_plugins.json")]);
-	candidates.push(path.join(claudeDir(), "plugins", "installed_plugins.json"));
 	for (const p of candidates) if (fs.existsSync(p)) errors.push(`UNSUPPORTED agent root ${p} (extension/plugin agents not mirrored)`);
 }
-
-/** config/claude-paths.ts:10-17: trimmed CLAUDE_CONFIG_DIR, else ~/.claude. */
-const claudeDir = () => (ENV.CLAUDE_CONFIG_DIR?.trim() ? path.resolve(ENV.CLAUDE_CONFIG_DIR.trim()) : path.join(os.homedir(), ".claude"));
 
 // ---------------------------------------------------------------- code surfaces
 
@@ -552,11 +598,11 @@ const kindOf = (p: string) => {
 		return "missing";
 	}
 };
-const HOOK_FILE = /\.(ts|js)$/; // extensibility/extensions/loader.ts:522-524 isExtensionFile
-const TOOL_FILE = /\.(ts|js|mjs|cjs)$/; // extensibility/custom-tools/loader.ts:261
+const HOOK_FILE = /\.(ts|js)$/; // extensibility/extensions/loader.ts:716-718 isExtensionFile
+const TOOL_FILE = /\.(ts|js|mjs|cjs)$/; // extensibility/custom-tools/loader.ts:329-332
 
 /**
- * A native extensions dir (discovery/helpers.ts:833-913): direct *.ts/*.js files, or packages in subdirectories.
+ * A native extensions dir (discovery/helpers.ts:810-935): direct *.ts/*.js files, or packages in subdirectories.
  * `source` reads it as a chezmoi source dir: entries map to their target names and must deploy as stored.
  */
 function checkExtensionsDir(dir: string, source = false): void {
@@ -565,9 +611,8 @@ function checkExtensionsDir(dir: string, source = false): void {
 		const kind = kindOf(p);
 		const target = source ? chezmoiTarget(e) : { name: e.name, opaque: false };
 		if (kind === "dir") errors.push(`UNSUPPORTED extension package ${p} (not mirrored)`);
-		else if (kind !== "file" || !HOOK_FILE.test(target.name)) continue;
 		else if (target.opaque) errors.push(`UNSUPPORTED source ${p} (chezmoi template, symlink or script not mirrored)`);
-		else {
+		else if (kind === "file" && HOOK_FILE.test(target.name)) {
 			const digest = createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 			if (!REVIEWED_EXTENSIONS[digest]) errors.push(`UNSUPPORTED extension ${p} sha256 ${digest} is not a reviewed module`);
 		}
@@ -583,7 +628,7 @@ function flagCode(dir: string, file: RegExp, what: string): void {
 	}
 }
 
-/** discovery/builtin.ts:533-554,566-577: a config dir's settings.json `extensions` list loads more modules. */
+/** discovery/builtin.ts:534-571: a config dir's settings.json `extensions` list loads more modules. */
 function checkSettingsJson(file: string): void {
 	if (kindOf(file) !== "file") return;
 	let data: any;
@@ -596,14 +641,11 @@ function checkSettingsJson(file: string): void {
 }
 
 /**
- * Code a child session loads beyond the built-in tools: native extension modules and settings.json lists
- * (discovery/builtin.ts:481-579), hooks loaded as extensions (extensibility/extensions/loader.ts:617-629 over discovery/builtin.ts:704-756,
- * discovery/claude.ts:377-422, discovery/codex.ts:401-448) and custom tools (extensibility/custom-tools/loader.ts:239-282 over discovery/builtin.ts:767-872,
- * discovery/claude.ts:428-475, discovery/codex.ts:454-488). Subagents inherit them (sdk.ts:704-731,2654-2658) and their tools join even an
- * explicit tool list (sdk.ts:4159-4172). Roots are over-approximated: provider toggles are ignored.
+ * discovery/builtin.ts:523-609,695-831 and extensibility/{extensions,custom-tools}/loader.ts
+ * (894-946 and 329-351). Only native and plugin roots supply hooks and executable tools.
+ * sdk.ts:5374-5388 activates extension tools alongside explicit lists.
  */
 function checkLiveCode(settings: any, agentDir: string, cwd: string): void {
-	const home = os.homedir();
 	const native = [agentDir];
 	if (nonEmptyDir(path.join(cwd, ".omp"))) native.push(path.join(cwd, ".omp"));
 	for (const d of native) {
@@ -612,25 +654,15 @@ function checkLiveCode(settings: any, agentDir: string, cwd: string): void {
 		for (const kind of ["pre", "post"]) flagCode(path.join(d, "hooks", kind), HOOK_FILE, "hook");
 		flagCode(path.join(d, "tools"), TOOL_FILE, "custom tool");
 	}
-	for (const d of [claudeDir(), path.join(cwd, ".claude")]) {
-		for (const kind of ["pre", "post"]) flagCode(path.join(d, "hooks", kind), HOOK_FILE, "hook");
-		flagCode(path.join(d, "tools"), TOOL_FILE, "custom tool");
-	}
-	for (const d of [path.join(home, ".codex"), path.join(cwd, ".codex")]) {
-		flagCode(path.join(d, "hooks"), HOOK_FILE, "hook");
-		flagCode(path.join(d, "tools"), TOOL_FILE, "custom tool");
-	}
 	checkConfiguredExtensions(settings);
-	// extensibility/custom-commands/loader.ts:102-115 with config.ts:84-156: <agentDir>/commands (the user .omp root of the active
-	// profile), Claude's config dir, ~/.codex, ~/.gemini, and <cwd>/{.omp,.claude,.codex,.gemini}. Foreign user
-	// roots load only when opted in (capability/index.ts:363-373); they are scanned regardless.
-	const roots = [agentDir, claudeDir(), path.join(home, ".codex"), path.join(home, ".gemini"), ...[".omp", ".claude", ".codex", ".gemini"].map(d => path.join(cwd, d))];
+	// config.ts:101-125. Only the active agent directory and cwd/.omp supply command modules.
+	const roots = [agentDir, path.join(cwd, ".omp")];
 	const modules: string[] = [];
 	for (const root of new Set(roots.map(r => path.resolve(r, "commands")))) {
 		for (const e of entriesOf(root)) {
 			const dir = path.join(root, e.name);
-			// extensibility/custom-commands/loader.ts:128-129 takes only real directories (Dirent.isDirectory): a symlinked command dir never loads.
-			if (e.name.startsWith(".") || !e.isDirectory()) continue;
+			// extensibility/custom-commands/loader.ts:130-145 also probes linked packages.
+			if (e.name.startsWith(".") || (!e.isDirectory() && !e.isSymbolicLink())) continue;
 			const index = COMMAND_INDEX.map(f => path.join(dir, f)).find(f => fs.existsSync(f));
 			if (index) modules.push(index);
 		}
@@ -639,20 +671,24 @@ function checkLiveCode(settings: any, agentDir: string, cwd: string): void {
 }
 
 /**
- * TS custom commands (extensibility/custom-commands/loader.ts:117-139): each non-dot subdirectory's first
+ * TS custom commands (extensibility/custom-commands/loader.ts:111-145): each non-dot subdirectory's first
  * index.{ts,js,mjs,cjs}. Bundled commands load first and a user/project module with the same command name replaces
- * one (:155-179, :205-229); modules are imported in every session that loads custom commands, subagents included
- * (sdk.ts:1876-1879 skips them only for restricted sessions).
+ * one (:155-186, :205-236); modules are imported in every session that loads custom commands, subagents included
+ * (sdk.ts:2455-2459 skips them only for restricted sessions).
  */
 const COMMAND_INDEX = ["index.ts", "index.js", "index.mjs", "index.cjs"];
 function checkCommandModules(modules: string[]): void {
 	for (const m of modules) {
+		if (kindOf(m) !== "file") {
+			errors.push(`UNSUPPORTED custom command ${m} is not a file`);
+			continue;
+		}
 		const digest = createHash("sha256").update(fs.readFileSync(m)).digest("hex");
 		if (!REVIEWED_COMMANDS[digest]) errors.push(`UNSUPPORTED custom command ${m} sha256 ${digest} is not a reviewed module`);
 	}
 }
 
-/** extensibility/extensions/loader.ts:641-658: the merged `extensions` setting adds explicit module paths. */
+/** extensibility/extensions/loader.ts:781-821: the merged `extensions` setting adds explicit module paths. */
 function checkConfiguredExtensions(settings: any): void {
 	if (Array.isArray(settings.extensions) && settings.extensions.length) errors.push(`UNSUPPORTED extensions configured: ${settings.extensions.join(", ")}`);
 }
@@ -740,9 +776,8 @@ function canonicalSource(dir: string, name: string, canonical: string): string {
 /**
  * Root mode: the same native surfaces in a chezmoi source agent dir; any template, symlink or script entry there
  * fails closed. The local profile's symlink_extensions.tmpl links the default profile's extensions dir, which is
- * checked in its place. Custom command modules are also collected from every other native command root the source
- * deploys (config.ts:84-156): user roots ~/.claude, ~/.codex, ~/.gemini whatever their opt-in, and project roots
- * <dir>/{.omp,.claude,.codex,.gemini} anywhere under the source home (a launch from that dir loads them). An opaque
+ * checked in its place. config.ts:101-125 also loads <cwd>/.omp/commands. Screen all possible
+ * launch directories under the source home. An opaque
  * entry with one of those names fails closed; other source symlinks are not followed (the live check scans the
  * launch cwd). Every other launch input a deployed dir would give omp (project .omp config, settings and extensions,
  * hooks, tools, dotenv files, foreign provider files whose provider is enabled) fails closed.
@@ -781,7 +816,7 @@ function checkSourceCode(settings: any, agentDir: string, defaultAgentDir: strin
 			const t = chezmoiTarget(e);
 			const dir = path.join(commands, e.name);
 			if (t.name.startsWith(".")) continue;
-			// The loader takes only real directories (Dirent.isDirectory()); a deployed symlink still fails closed here.
+			// Linked command directories load too. Their deployed target cannot be certified here.
 			if (t.symlink || (t.opaque && kindOf(dir) === "dir")) {
 				opaque(dir);
 				continue;
@@ -794,35 +829,29 @@ function checkSourceCode(settings: any, agentDir: string, defaultAgentDir: strin
 		}
 	};
 	if (commandsDir) collect(commandsDir);
-	const ROOTS = [".omp", ".claude", ".codex", ".gemini"];
+
 	// Plugin registries the deployed home would hold, as in failClosedOnPluginRoots: ~/.omp, profile and XDG plugin
-	// dirs (utils/src/dirs.ts:342-434,669-674), project .omp/plugins (discovery/helpers.ts:1091-1135) and
-	// ~/.claude/plugins. Their agents are not mirrored, so a source entry deploying one fails closed, as does an opaque
+	// dirs (utils/src/dirs.ts:438-485,878-887), project .omp/plugins (discovery/helpers.ts:1125-1175). Their agents are not mirrored, so a source entry deploying one fails closed, as does an opaque
 	// entry on the way to one or a chezmoi external (which can deploy anywhere). Any omp[/profiles/<p>]/plugins target
 	// counts, so a relocated XDG_DATA_HOME inside home is covered too; opaque entries are screened on the default
 	// ~/.local/share chain, the XDG_DATA_HOME the managed dot_zshenv exports.
-	const PLUGIN_TARGET = /^(.*\/)?\.?omp\/(profiles\/[^/]+\/)?plugins$|^\.claude\/plugins$/;
+	const PLUGIN_TARGET = /^(.*\/)?\.?omp\/(profiles\/[^/]+\/)?plugins$/;
 	const PLUGIN_PATH = /^(.*\/)?\.omp\/profiles(\/[^/]+)?$|^\.local(\/share(\/omp(\/profiles(\/[^/]+)?)?)?)?$/;
 	// Launching omp from any deployed dir D reads D's project inputs, and the live check screens only its own cwd:
-	// <D>/.omp config, settings and extensions (omp-extension-roots.ts:221-235,283), foreign provider project files
-	// (loadSettings and the mcpServers list mirrored at checkLiveCode), .claude/.codex hooks and tools, and <D>/.env
+	// <D>/.omp config, settings and extensions (discovery/omp-extension-roots.ts:219-241,283-315), foreign provider project files
+	// (see mcpServers), and <D>/.env
 	// (effectiveEnv). So a deployed .omp dir holds only commands (plus agent and profiles in ~/.omp), hooks, tools and
 	// dotenv files fail closed, and a foreign provider file fails closed unless the certified settings disable it.
-	const disabled: string[] = settings.disabledProviders ?? [];
+	const disabled: string[] = gate(settings, "disabledProviders");
 	const PROVIDER_FILES: [string, RegExp][] = [
-		["claude", /(^|\/)\.claude\/(settings\.json|\.?mcp\.json)$/],
-		["cursor", /(^|\/)\.cursor\/(settings|mcp)\.json$/],
-		["gemini", /(^|\/)\.gemini\/settings\.json$/],
+		["claude", /(^|\/)\.claude\/\.?mcp\.json$/],
 		["codex", /(^|\/)\.codex\/config\.toml$/],
-		["opencode", /(^|\/)(opencode\.jsonc?|\.opencode)$/],
-		["windsurf", /(^|\/)\.windsurf\/mcp_config\.json$/],
-		["vscode", /(^|\/)\.vscode\/mcp\.json$/],
+		["opencode", /(^|\/)opencode\.jsonc?$/],
 		["mcp-json", /(^|\/)\.?mcp\.json$/],
 	];
 	const launchInput = (frel: string): string | undefined => {
 		const omp = frel.match(/^(.*\/)?\.omp\/([^/]+)$/);
 		if (omp && omp[2] !== "commands" && !(omp[1] === undefined && (omp[2] === "agent" || omp[2] === "profiles"))) return "a project .omp input";
-		if (/(^|\/)\.(claude|codex)\/(hooks|tools)$/.test(frel)) return "project hooks or tools";
 		if (/(^|\/)\.env(\.[^/]*)?$/.test(frel)) return "a dotenv file";
 		for (const [provider, re] of PROVIDER_FILES) if (re.test(frel) && !disabled.includes(provider)) return `a ${provider} provider input`;
 		return undefined;
@@ -858,7 +887,7 @@ function checkSourceCode(settings: any, agentDir: string, defaultAgentDir: strin
 				errors.push(`UNSUPPORTED agent root ${p} (deploys plugin registry ~/${rel}; extension/plugin agents not mirrored)`);
 				continue;
 			}
-			// task/discovery.ts:100-107: project agents come from .omp/agents in cwd or any ancestor, home included.
+			// task/discovery.ts:153-156: project agents come from .omp/agents in cwd or any ancestor, home included.
 			if (/^(.*\/)?\.omp\/agents$/.test(frel)) {
 				errors.push(`UNSUPPORTED source ${p} (deploys project agents dir ~/${rel}; not mirrored)`);
 				continue;
@@ -872,7 +901,7 @@ function checkSourceCode(settings: any, agentDir: string, defaultAgentDir: strin
 				errors.push(`UNSUPPORTED source ${p} (deploys ~/${rel}, ${launch}; not mirrored)`);
 				continue;
 			}
-			if (ROOTS.includes(fold(t.name))) {
+			if (fold(t.name) === ".omp") {
 				if (t.opaque) {
 					opaque(p);
 					continue;
@@ -891,7 +920,7 @@ function checkSourceCode(settings: any, agentDir: string, defaultAgentDir: strin
 	checkCommandModules(modules);
 }
 
-/** task/discovery.ts:86-177: project, user, (plugins), bundled; first definition of a name wins. */
+/** task/discovery.ts:151-209: project, user, (plugins), bundled; first definition of a name wins. */
 function discover(dirs: { dir: string; source: Agent["source"]; sourceTree?: boolean }[]): Agent[] {
 	const found = new Map<string, Agent>();
 	for (const { dir, source, sourceTree } of dirs) {
@@ -916,7 +945,7 @@ function discover(dirs: { dir: string; source: Agent["source"]; sourceTree?: boo
 
 // ---------------------------------------------------------------- model selection
 
-/** tui/src/overlays/model-selector.ts:23-53 with MAX_THINKING_SUFFIX_OPTIONS (max and auto allowed). */
+/** config/model-selector.ts:23-56 with MAX_THINKING_SUFFIX_OPTIONS (max and auto allowed). */
 function splitSuffix(pattern: string, minColon = -1): { base: string; level?: string } {
 	const at = pattern.lastIndexOf(":");
 	if (at <= minColon) return { base: pattern };
@@ -925,7 +954,7 @@ function splitSuffix(pattern: string, minColon = -1): { base: string; level?: st
 	return level ? { base: pattern.slice(0, at), level } : { base: pattern };
 }
 
-/** config/model-resolver.ts:1047-1050 */
+/** config/model-resolver.ts:1278-1281 */
 function rolePrefixLength(v: string): number | undefined {
 	if (v === "*" || v.startsWith("*:")) return 0;
 	if (v.startsWith("@")) return 1;
@@ -933,7 +962,7 @@ function rolePrefixLength(v: string): number | undefined {
 	return undefined;
 }
 
-/** config/model-resolver.ts:1052-1060: only prefixed selectors are role aliases. */
+/** config/model-resolver.ts:1283-1291: only prefixed selectors are role aliases. */
 function roleAlias(v: string, settings: any): string | undefined {
 	const n = v.trim();
 	const len = rolePrefixLength(n);
@@ -944,13 +973,13 @@ function roleAlias(v: string, settings: any): string | undefined {
 
 const patternList = (v: string | string[] | undefined) => (v === undefined ? [] : (Array.isArray(v) ? v : [v]).flatMap(p => p.split(",")).map(p => p.trim()).filter(Boolean));
 
-/** config/model-resolver.ts:1138-1144: priority.json defaults are not mirrored; reaching them fails closed. */
+/** config/model-resolver.ts:1372-1379: roleDefaultModels() defaults are not mirrored; reaching them fails closed. */
 function priorityDefaults(role: string): string[] {
-	if (ROLE_IDS.has(role)) errors.push(`MODEL role ${role} falls back to priority.json defaults (not mirrored)`);
+	if (ROLE_IDS.has(role)) errors.push(`MODEL role ${role} falls back to roleDefaultModels() defaults (not mirrored)`);
 	return [];
 }
 
-/** config/model-resolver.ts:1146-1178 */
+/** config/model-resolver.ts:1382-1414 */
 function resolveNested(value: string, outerRole: string, settings: any, visited: Set<string>): string[] {
 	const out: string[] = [];
 	for (const pattern of patternList(value)) {
@@ -963,7 +992,7 @@ function resolveNested(value: string, outerRole: string, settings: any, visited:
 	return out;
 }
 
-/** config/model-resolver.ts:1191-1238 */
+/** config/model-resolver.ts:1426-1473 */
 function resolveRolePattern(value: string, settings: any, visited = new Set<string>()): string[] | undefined {
 	const normalized = value.trim();
 	if (!normalized) return undefined;
@@ -980,25 +1009,28 @@ function resolveRolePattern(value: string, settings: any, visited = new Set<stri
 	if (configured) resolved = resolveNested(configured, role, settings, visited);
 	else if (fallback) resolved = fallback;
 	else if (ROLE_IDS.has(role) && (role === "smol" || role === "slow") && getModelRole(settings, "default"))
-		resolved = resolveNested(getModelRole(settings, "default")!, role, settings, visited); // :1179-1188
+		resolved = resolveNested(getModelRole(settings, "default")!, role, settings, visited); // :1416-1424
 	else resolved = [];
 	if (resolved.length === 0) resolved = priorityDefaults(role);
 	if (resolved.length === 0) return undefined;
 	return level ? resolved.map(p => `${p}:${level}`) : resolved;
 }
 
-/** config/model-resolver.ts:1253-1262 */
+/** config/model-resolver.ts:1490-1502 */
 const resolvePatterns = (v: string | string[] | undefined, settings: any) => patternList(v).flatMap(p => resolveRolePattern(p, settings) ?? []);
 
-/** config/model-resolver.ts:1091-1100 */
+/** config/model-resolver.ts:1322-1331 */
 const INHERITS = new Set(["default", "@default", "*", "pi/default", "@task", "pi/task"]);
 
 /**
- * config/model-resolver.ts:1332-1379. A per-call requestModel (task.perCallModel) outranks every layer here; the
+ * config/model-resolver.ts:1523-1555. A per-call requestModel (task.perCallModel) outranks every layer here; the
  * checker has no caller input to model it, so main() fails closed unless that setting is off.
  */
 function candidatePatterns(agent: Agent, settings: any, parent: string): { patterns: string[]; via: string } {
-	const override = resolvePatterns(settings.task.agentModelOverrides?.[agent.name], settings);
+	const overrides = gate(settings, "task.agentModelOverrides");
+	const raw = Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined;
+	if (raw != null && !validPatterns(raw)) errors.push(`UNSUPPORTED invalid model override for ${agent.name}`);
+	const override = validPatterns(raw) ? resolvePatterns(raw, settings) : [];
 	if (override.length) return { patterns: override, via: "override" };
 	const declared = patternList(agent.model);
 	const configured = resolvePatterns(agent.model, settings);
@@ -1008,7 +1040,7 @@ function candidatePatterns(agent: Agent, settings: any, parent: string): { patte
 }
 
 /**
- * task/executor.ts:4385-4391 with config/model-resolver.ts:1353-1365 and task/prewalk.ts: the prewalk target
+ * task/executor.ts:6070-6106 with config/model-resolver.ts:1580-1625 and task/prewalk.ts: the prewalk target
  * pattern, or undefined when the child keeps its model. task.agentPrewalk decides first ("off"/"false" wins,
  * "on"/"true" takes the agent's own target or @smol, anything else is the target); then the agent's `prewalk`;
  * the bundled task agent follows task.prewalk.
@@ -1017,6 +1049,7 @@ function prewalkPattern(agent: Agent, settings: any): string | undefined {
 	const own = typeof agent.prewalk === "string" && agent.prewalk.trim() ? agent.prewalk.trim() : undefined;
 	const fallback = agent.prewalk ?? (gate(settings, "task.prewalk") === true && agent.source === "bundled" && agent.name === "task" ? true : undefined);
 	const raw = gate(settings, "task.agentPrewalk")?.[agent.name];
+	if (raw != null && typeof raw !== "string") errors.push(`UNSUPPORTED ${agent.name} invalid task.agentPrewalk`);
 	const override = typeof raw === "string" ? raw.trim() : undefined;
 	if (override) {
 		const lowered = override.toLowerCase();
@@ -1032,41 +1065,50 @@ interface Match {
 	model: string;
 	level?: string;
 	explicit: boolean;
-	warning?: string;
 }
 
-/** config/model-resolver.ts:909-992 restricted to exact provider/id matches; fuzzy matching fails closed. */
-function matchPattern(pattern: string, catalog: any[] | undefined): Match | "fuzzy" | undefined {
-	const exact = (p: string) => (catalog ? catalog.some(m => `${m.provider}/${m.id}` === p) : /^[^/\s:]+\/[^\s:]+$/.test(p));
-	if (exact(pattern)) return { model: pattern, explicit: false };
+/** config/model-resolver.ts:554-582,884-911,956-981,1107-1152. Literal ids win
+ * before suffixes. A qualified miss can still denote a collapsed wire route,
+ * spelling variant or upstream pin, none of which the catalog fully describes. */
+function matchPattern(pattern: string, catalog: any[] | undefined): Match | "unsupported" {
+	if (!catalog) {
+		if (/^[^/\s:]+\/[^\s:]+$/.test(pattern)) return { model: pattern, explicit: false };
+	} else {
+		const slash = pattern.indexOf("/");
+		const provider = pattern.slice(0, slash).trim().toLowerCase();
+		const id = pattern.slice(slash + 1).trim();
+		const candidates = catalog.filter(m => (slash < 0 || m.provider.toLowerCase() === provider) && m.id.toLowerCase() === id.toLowerCase());
+		const exact = slash < 0 ? [] : candidates.filter(m => m.id === id);
+		const matches = exact.length ? exact : candidates;
+		if (matches.length > 1) return "unsupported";
+		if (matches.length) return { model: `${matches[0].provider}/${matches[0].id}`, explicit: false };
+		if (slash >= 0 && catalog.some(m => m.id.toLowerCase() === pattern.toLowerCase())) return "unsupported";
+	}
 	const { base, level } = splitSuffix(pattern);
-	if (level) {
-		const inner = matchPattern(base, catalog);
-		if (inner && inner !== "fuzzy") return inner.warning ? inner : { model: inner.model, level, explicit: true };
-		return inner;
-	}
-	const colon = pattern.lastIndexOf(":");
-	if (colon !== -1) {
-		const inner = matchPattern(pattern.slice(0, colon), catalog);
-		if (inner && inner !== "fuzzy") return { model: inner.model, explicit: false, warning: `invalid thinking suffix in ${pattern}` };
-	}
-	return "fuzzy";
+	if (!level) return "unsupported";
+	const inner = matchPattern(base, catalog);
+	return inner === "unsupported" ? inner : { model: inner.model, level, explicit: true };
 }
-
 
 const modelOf = (catalog: any[] | undefined, id: string | undefined) => catalog?.find(m => `${m.provider}/${m.id}` === id);
-/** catalog/src/model-thinking.ts:23-28 getSupportedEfforts: the declared order, unfiltered. */
+/** catalog/src/model-thinking.ts:33-38 getSupportedEfforts: the declared order, unfiltered. */
 const ladderOf = (m: any): string[] => (m?.reasoning ? (m.thinking ?? []) : []);
 
 /**
- * catalog/src/model-thinking.ts:56-86 clampThinkingLevelForModel for a model present in the catalog. An unserved
- * level may first follow thinking.effortMap (:67-71), which `omp models --json` omits, so that branch fails closed.
+ * catalog/src/model-thinking.ts:71-116 clampThinkingLevelForModel for a model present in the catalog. An unserved
+ * level may first follow thinking.effortMap (:92-101), which `omp models --json` omits. Require validated thinking metadata for that branch.
  */
-function clampLevel(level: string, m: any): string | undefined {
+function clampLevel(level: string, m: any, thinking: any): string | undefined {
 	if (!m?.reasoning) return undefined;
 	const levels = ladderOf(m);
 	if (levels.includes(level)) return level;
-	if (levels.length) errors.push(`UNSUPPORTED thinking ${level} is not served by ${m.provider}/${m.id}; native may alias it through thinking.effortMap, which models --json omits`);
+	if (level === "persistent") {
+		if (!thinking && levels.length) errors.push(`UNSUPPORTED persistent fallback for ${m.provider}/${m.id}: catalog omits defaultLevel`);
+		return levels.includes(thinking?.defaultLevel) ? thinking.defaultLevel : undefined;
+	}
+	const alias = thinking?.effortMap?.[level];
+	if (alias && alias !== "persistent" && levels.includes(alias) && (thinking.effortMap[alias] ?? alias) === alias) return alias;
+	if (!thinking && levels.length) errors.push(`UNSUPPORTED thinking ${level} is not served by ${m.provider}/${m.id}; native may alias it through thinking.effortMap, which models --json omits`);
 	const requested = EFFORTS.indexOf(level);
 	if (requested === -1) return undefined;
 	// The native loop stops at the first effort above the request, so an unsorted ladder clamps as declared.
@@ -1075,22 +1117,22 @@ function clampLevel(level: string, m: any): string | undefined {
 		if (EFFORTS.indexOf(effort) > requested) break;
 		clamped = effort;
 	}
-	return clamped ?? levels[0];
+	return clamped ?? minimum(levels);
 }
 
 /**
  * --catalog evidence, written by omp-baseline or omp-agent-smoke from native runs in the configuration being
- * checked: `omp models --json` (cli/models-cli.ts:227-237) with its stderr, `omp config list --json`
- * (cli/config-cli.ts:163-168,200-221: every setting's effective value after Settings.init, i.e. migrations, the
+ * checked: `omp models --json` (cli/models-cli.ts:68-88,174-182) with its stderr, `omp config list --json`
+ * (cli/config-cli.ts:87-95,130-134: every setting's effective value after Settings.init, i.e. migrations, the
  * config.yaml fallback, project null-role clearing, path-scoped rows, overlays and env overrides), and the omp
- * version, profile and models.yml covered. Native loading rejects an invalid models.yml whole
- * (config/model-registry.ts:1723-1735) and the JSON listing reports that only on stderr, so the evidence, not a
+ * version, profile and models.yml covered. Both whole-file rejection and skipped entries are reported
+ * only on stderr, so the evidence, not a
  * schema mirror, decides whether models.yml supplies any default. Evidence for another version, profile or
  * models.yml is rejected; evidence whose settings disagree with this mirror fails per setting (compareSettings).
  */
 function loadCatalog(file: string, version: string | undefined, profile: string, modelsFile: string, disabled: string[]) {
 	const reject = (msg: string) => {
-		errors.push(`CATALOG ${file} ${msg}`);
+		errors.push(`UNSUPPORTED CATALOG ${file} ${msg}`);
 		return { catalog: undefined, modelsValid: false, native: undefined };
 	};
 	let ev: any;
@@ -1105,8 +1147,13 @@ function loadCatalog(file: string, version: string | undefined, profile: string,
 	if (ev.profile !== profile) return reject(`was captured for profile ${ev.profile}, checking ${profile}`);
 	const current = fs.existsSync(modelsFile) ? fs.readFileSync(modelsFile, "utf8") : null;
 	if (ev.modelsYml !== current) return reject(`was captured from a different ${modelsFile}`);
+	if (ev.models.some((m: any) => typeof m?.id !== "string" || typeof m.provider !== "string" || typeof m.reasoning !== "boolean" ||
+		(m.thinking != null && (!Array.isArray(m.thinking) || m.thinking.some((v: string) => !EFFORTS.includes(v))))))
+		return reject("UNSUPPORTED model evidence or thinking ladder");
+	// cli/models-cli.ts:68-87,173-182. Both full and partial rejection still exit zero.
 	const rejected = ev.stderr.match(/models\.yml validation failed[^\n]*\n?([^\n]*)/);
-	if (rejected) errors.push(`MODELS ${modelsFile} rejected by native loading, custom models and overrides discarded: ${rejected[1].trim()}`);
+	if (rejected?.[0].includes("entries named below were skipped")) errors.push(`UNSUPPORTED models.yml partially rejected: ${rejected[1].trim()}`);
+	else if (rejected) errors.push(`MODELS ${modelsFile} rejected by native loading, custom models and overrides discarded: ${rejected[1].trim()}`);
 	return { catalog: ev.models.filter((m: any) => !disabled.includes(m.provider)) as any[], modelsValid: !rejected, native: ev.settings as Record<string, any> };
 }
 
@@ -1123,29 +1170,30 @@ const roleMap = (v: any) =>
 
 /**
  * Every setting this mirror reads must equal the native effective value, compared before the PI_*_MODEL role
- * overrides that only main.ts:1953-1963 applies (`config list` never does). A mismatch means a settings input
+ * overrides that only main.ts:1971-1981 applies (`config list` never does). A mismatch means a settings input
  * the mirror does not model, so the run fails instead of trusting either side.
  */
 function compareSettings(settings: any, native: Record<string, any>): void {
-	const ids = [...Object.keys(GATE_DEFAULTS), "modelRoles", "task.agentModelOverrides", "task.disabledAgents", "task.maxEffort", "disabledProviders", "extensions"];
-	for (const id of ids) {
-		if (!native[id] || !("value" in native[id])) {
-			errors.push(`SETTINGS ${id} missing from native evidence`);
+	for (const id of Object.keys(GATE_DEFAULTS)) {
+		if (!isRecord(native[id]) || !("value" in native[id])) {
+			errors.push(`UNSUPPORTED SETTINGS ${id} missing from native evidence`);
 			continue;
 		}
 		const mine = id === "modelRoles" ? roleMap(settings.modelRoles) : gate(settings, id);
 		const theirs = id === "modelRoles" ? roleMap(native[id].value) : native[id].value;
-		if (canon(mine) !== canon(theirs)) errors.push(`SETTINGS ${id} mirror ${canon(mine)} native ${canon(theirs)}`);
+		// Equal-length model patterns break ties in record order.
+		const key = id === "task.maxEffortByModel" ? JSON.stringify : canon;
+		if (key(mine) !== key(theirs)) errors.push(`UNSUPPORTED SETTINGS ${id} mirror ${canon(mine)} native ${canon(theirs)}`);
 	}
 }
 
 /**
- * thinking.defaultLevel from models.yml. config/model-patch.ts:289-294,354-359: a modelOverride's thinking
+ * Thinking metadata from models.yml. config/model-patch.ts:304-306,377-386: a modelOverride's thinking
  * replaces the custom model's thinking object whole, so its own defaultLevel (or none) is what counts; an
  * override's reasoning alone drops an unverified thinking object.
  * `omp models --json` omits it and discovered providers (e.g. openai-codex) set it at runtime.
  */
-function modelDefaultLevel(models: any, id: string | undefined): string | undefined {
+function modelThinking(models: any, id: string | undefined) {
 	if (!id) return undefined;
 	const slash = id.indexOf("/");
 	const provider = models?.providers?.[id.slice(0, slash)];
@@ -1154,103 +1202,208 @@ function modelDefaultLevel(models: any, id: string | undefined): string | undefi
 	const custom = Array.isArray(provider?.models) ? provider.models.find((m: any) => m?.id === modelId) : undefined;
 	const thinking =
 		override?.thinking !== undefined ? override.thinking : override?.reasoning !== undefined && custom?.thinking?.unverified ? undefined : custom?.thinking;
-	const level = thinking?.defaultLevel;
-	return typeof level === "string" ? level : undefined;
+	// A persistent patch is rebuilt by the catalog, not taken verbatim (:377-386).
+	return thinking?.efforts?.includes("persistent") ? undefined : thinking;
 }
 
-/** tui/src/thinking.ts:295-329 resolveTaskEffortLevel */
-function taskEffort(agent: string, m: any, effort: string, ceiling: string): string | undefined {
-	const supported = m ? ladderOf(m) : EFFORTS;
-	if (!supported.length) return undefined;
-	const pick = effort === "lo" ? supported[0] : effort === "hi" ? supported.at(-1)! : supported[(supported.length - 1) >> 1];
-	const cap = supported.findLast(l => EFFORTS.indexOf(l) <= EFFORTS.indexOf(ceiling));
-	if (cap === undefined) {
-		errors.push(`EFFORT ${agent} has no supported effort at or below task.maxEffort=${ceiling}`);
-		return undefined;
-	}
-	return EFFORTS.indexOf(pick) > EFFORTS.indexOf(cap) ? cap : pick;
+// catalog/src/model-thinking.ts:40-47,200-206. Persistent is opt-in, never a depth.
+const minimum = (levels: string[]) => EFFORTS.find(e => e !== "persistent" && levels.includes(e));
+
+/** task/settings.ts:715-771, utils/model-patterns.ts:13-26,49-56. Only caller hints
+ * (or unsupported per-call models) take the configured hard ceiling. */
+function taskCeiling(settings: any, model: string) {
+	const global = gate(settings, "task.maxEffort");
+	const byModel = Object.entries<string>(gate(settings, "task.maxEffortByModel"))
+		.map(([key, value]) => ({ key: key.toLowerCase(), level: typeof value === "string" && parseSelector(value, EFFORTS) }))
+		.filter(p => p.level && p.level !== "persistent" && model.toLowerCase().includes(p.key))
+		.sort((a, b) => b.key.length - a.key.length)[0]?.level;
+	return byModel && EFFORTS.indexOf(byModel) < EFFORTS.indexOf(global) ? byModel : global;
 }
 
-/**
- * task/executor.ts:4335-4353, then sdk.ts:2084-2120 (a subagent's model is explicit, so the default role's
- * selector is skipped: selected model's thinking.defaultLevel, then defaultThinkingLevel unless the model's
- * thinking is unverified, tui/src/thinking.ts:139-141) and tui/src/thinking.ts:122-133 resolveThinkingLevelForModel.
- */
-function resolveThinking(agent: Agent, match: Match | undefined, settings: any, models: any, catalog: any[] | undefined, effort?: string) {
-	const m = modelOf(catalog, match?.model);
-	if (effort && gate(settings, "task.enableEffort") === true) {
-		if (!catalog) errors.push(`UNVERIFIED ${agent.name} effort mapping needs --catalog`);
-		else {
-			const level = taskEffort(agent.name, m, effort, settings.task.maxEffort ?? "max");
-			if (level) return { level, layer: "caller-effort", clamp: "catalog" };
+// thinking/levels.ts:146-166. The listing omits requiresEffort and suppressWhenOff.
+// An explicit thinking block in a validated model patch can settle that question.
+function offLevel(m: any, models: any) {
+	if (!m || !ladderOf(m).length) return "off";
+	const thinking = modelThinking(models, `${m.provider}/${m.id}`);
+	if (!thinking) errors.push(`UNSUPPORTED ${m.provider}/${m.id} thinking off: models --json omits requiresEffort/suppressWhenOff`);
+	return thinking?.requiresEffort && !thinking.suppressWhenOff ? ladderOf(m)[0] : "off";
+}
+
+/** main.ts:1451-1519, config/model-resolver.ts:137-170,2186-2286. The first
+ * enabledModels entry covering the startup model can override its role's suffix.
+ * Task overrides use the registry directly (config/model-resolver.ts:2070-2100). */
+function scopedParent(match: Match, settings: any, catalog?: any[]): Match {
+	const scope = gate(settings, "enabledModels");
+	if (!scope.length) return match;
+	for (const pattern of scope) {
+		if (typeof pattern !== "string") continue; // path-scoped input already reported
+		if (/[*?\[]/.test(pattern)) {
+			const { base, level } = splitSuffix(pattern);
+			const covers = (p: string, model: string) => {
+				const glob = new Bun.Glob(p.toLowerCase());
+				const id = model.toLowerCase();
+				return glob.match(id) || glob.match(id.slice(id.indexOf("/") + 1)) ||
+					p.toLowerCase() === id.split("/")[0] + "/*"; // utils/model-patterns.ts:34-46
+			};
+			if ((level === "max" || level === "auto") && catalog?.some(m => covers(pattern, `${m.provider}/${m.id}`))) {
+				if (covers(pattern, match.model)) return match;
+			} else if (covers(base, match.model)) return level && level !== "auto" ? { ...match, level } : match;
+		} else {
+			const first = resolvePatterns(pattern, settings)[0];
+			const entry = first && matchPattern(first, catalog);
+			if (!entry || entry === "unsupported") {
+				errors.push(`MODEL enabledModels ${pattern} needs runtime scope matching`);
+				return match;
+			}
+			if (entry.model === match.model) return entry.explicit && entry.level !== "auto" ? entry : match;
 		}
 	}
+	errors.push(`MODEL parent ${match.model} outside enabledModels: startup fallback not mirrored`);
+	return match;
+}
+
+/** task/structured-subagent.ts:841-843 and sdk.ts:2750-2773,3020-3025,3169.
+ * The parent passes its active identity without a suffix and its effective level separately. */
+function parentSession(override: string | undefined, settings: any, models: any, catalog?: any[]) {
+	const pattern = override ?? getModelRole(settings, "default") ?? "";
+	const first = resolvePatterns(pattern, settings)[0];
+	const match = first && matchPattern(first, catalog);
+	if (!match || match === "unsupported") {
+		errors.push(`MODEL parent pattern ${pattern} unresolved or ambiguous`);
+		return { model: "", level: undefined };
+	}
+	const parent = override ? match : scopedParent(match, settings, catalog);
+	const model = parent.model;
+	if (!gate(settings, "task.capEffortAtParent")) return { model, level: undefined };
+	const m = modelOf(catalog, model);
+	const configured = gate(settings, "defaultThinkingLevel");
+	const thinking = modelThinking(models, model);
+	const level = parent.level ?? (["auto", "persistent"].includes(configured) ? configured : thinking?.defaultLevel);
+	if (!level || level === "auto") {
+		errors.push(`UNSUPPORTED parent effort for ${pattern}: runtime thinking needed for task.capEffortAtParent`);
+		return { model, level: undefined };
+	}
+	if (level === "off") return { model, level: offLevel(m, models) };
+	return { model, level: level === "inherit" ? undefined : m ? clampLevel(level, m, thinking) : level };
+}
+
+/** task/executor.ts:5964-6015, thinking/levels.ts:361-456 and session/model-controls.ts:245-259.
+ * Parent effort is a soft ceiling with a model floor. Parent off outranks all hints. */
+function resolveThinking(agent: Agent, match: Match | undefined, settings: any, models: any, catalog: any[] | undefined, parent?: string, effort?: string) {
+	const m = modelOf(catalog, match?.model);
+	const levels = ladderOf(m);
+	const thinking = modelThinking(models, match?.model);
+	const supported = levels.filter(l => l !== "persistent");
+	const hint = gate(settings, "task.enableEffort") && effort;
+	const hard = hint && taskCeiling(settings, match?.model ?? "");
+	if (hint && !catalog) errors.push(`UNSUPPORTED UNVERIFIED ${agent.name} effort mapping needs --catalog`);
+	if (hard && levels.length && !levels.some(l => EFFORTS.indexOf(l) <= EFFORTS.indexOf(hard)))
+		errors.push(`EFFORT ${agent.name} has no supported effort at or below task.maxEffort=${hard}`);
+	if (parent === "off") return { level: offLevel(m, models), layer: "parent-off", clamp: "parent" };
+
 	let level: string;
 	let layer: string;
-	if (match?.explicit) [level, layer] = [match.level!, "selector-suffix"];
+	if (hint && supported.length) {
+		level = hint === "lo" ? supported[0] : hint === "hi" ? supported.at(-1)! : supported[(supported.length - 1) >> 1];
+		layer = "caller-effort";
+	} else if (match?.explicit) [level, layer] = [match.level!, "selector-suffix"];
 	else if (agent.thinking) [level, layer] = [agent.thinking, "frontmatter"];
 	else {
-		const fallback = modelDefaultLevel(models, match?.model);
+		// sdk.ts:2750-2773, thinking/levels.ts:193-216. The catalog omits provider defaults.
+		const configured = gate(settings, "defaultThinkingLevel");
+		const fallback = ["auto", "persistent"].includes(configured) ? configured : thinking?.defaultLevel;
 		if (!fallback) {
-			// The global default applies only when the model has no defaultLevel, which is not knowable offline.
-			errors.push(`UNVERIFIED ${agent.name} thinking falls to the model default of ${match?.model ?? "an unresolved model"}; no thinking.defaultLevel in a natively validated models.yml`);
+			if (gate(settings, "task.disabledAgents").includes(agent.name)) return { level: null, layer: "disabled", clamp: "none" };
+			errors.push(`UNSUPPORTED UNVERIFIED ${agent.name} thinking falls to the model default of ${match?.model ?? "an unresolved model"}; no thinking.defaultLevel in a natively validated models.yml`);
 			return { level: null, layer: "model-default", clamp: "unverified" };
 		}
 		[level, layer] = [fallback, "model-default"];
 	}
-	if (level === "auto" || level === "inherit") return { level, layer, clamp: "runtime" };
-	if (level === "off") return { level, layer, clamp: "none" };
-	// Without catalog evidence the clamp is unknown (a models.yml override can narrow any ladder); native passes
-	// the request through only for a model the registry lacks.
+	if (level === "auto") {
+		errors.push(`UNSUPPORTED ${agent.name} automatic per-turn thinking`);
+		return { level: null, layer, clamp: "runtime" };
+	}
+	if (level === "inherit") return { level: null, layer, clamp: "none" };
+	if (level === "off") return { level: offLevel(m, models), layer, clamp: "none" };
 	if (!m) return { level, layer, clamp: "unverified" };
-	return { level: clampLevel(level, m) ?? "off", layer, clamp: "catalog" };
+	const resolved = clampLevel(level, m, thinking);
+	if (!resolved) return { level: null, layer, clamp: "catalog" };
+	const parentCap = parent ? Math.max(EFFORTS.indexOf(parent), EFFORTS.indexOf(minimum(levels) ?? "")) : undefined;
+	const ceiling = Math.min(parentCap ?? Infinity, hard ? EFFORTS.indexOf(hard) : Infinity);
+	const cap = (hint ? supported : levels).findLast(l => EFFORTS.indexOf(l) <= ceiling);
+	if (cap && EFFORTS.indexOf(resolved) > ceiling)
+		return { level: cap, layer, clamp: ceiling === parentCap ? "parent" : "catalog" };
+	return { level: resolved, layer, clamp: "catalog" };
 }
 
-/**
- * Settings this mirror reads beyond schema defaults: gates affecting tools, structured results and prewalk;
- * additional settings are included so native effective-value evidence covers the 18.12.1 contract.
- */
+/** Effective values compared with config list. See task/settings.ts:343-385,545-548,715-771,
+ * tools/settings.ts:1220-1237,1457-1522,1565-1568, eval/settings.ts:11-51 and mcp/settings.ts:9-29. */
 const GATE_DEFAULTS: Record<string, unknown> = {
-	"task.enableEffort": false, "task.perCallModel": "off",
+	modelRoles: {}, enabledModels: [], disabledProviders: [], extensions: [],
+	"task.agentModelOverrides": {}, "task.disabledAgents": [], "task.maxEffort": "max",
+	"task.capEffortAtParent": true, "task.maxEffortByModel": {}, "task.agentMcp": {}, "task.agentPrewalkAuto": {},
+	"models.offline": false, defaultThinkingLevel: "high", "task.enableEffort": false, "task.perCallModel": "off",
 	"todo.enabled": true, "glob.enabled": true, "grep.enabled": true, "astGrep.enabled": false, "astEdit.enabled": true,
 	"advisor.continueSeverity": "concern", "lsp.requestTimeout": 10, "sharpshooter.minPromptLength": 16, "statusLine.segmentOptions": {},
-	"find.enabled": "auto", "debug.enabled": true, "launch.enabled": true, "checkpoint.enabled": false, "github.enabled": false,
-	"fetch.enabled": true, "web_search.enabled": true, "security.enabled": false, "ask.enabled": true, "async.enabled": true, "tools.xdev": true,
-	"lsp.enabled": true, "task.enableLsp": false, "bash.enabled": true, "ida.enabled": true, "goal.enabled": true,
-	externalThinking: false, "autolearn.enabled": false, "task.maxRecursionDepth": 2, "memory.backend": "off",
+	"find.enabled": "auto", "debug.enabled": true, "checkpoint.enabled": false, "github.enabled": false,
+	"fetch.enabled": true, "web_search.enabled": true, "security.enabled": false, "ask.enabled": true, "tools.commands": true,
+	"tools.commandDocs": "catalog", "tools.commandInline": [], "tools.commandNotices": false,
+	"edit.mode": "sloppy", "gitlab.enabled": false, "dev.autoqa": true, "dev.autoqaConsent": "unset",
+	"lsp.enabled": true, "task.enableLsp": false, "bash.enabled": true, "goal.enabled": true,
+	externalThinking: false, "autolearn.enabled": false, "task.maxRecursionDepth": 1, "memory.backend": "off",
 	"compaction.experimentalContextManagement": false, "eval.py": true, "eval.js": true,
-	enabledProviders: [], "task.prewalk": false, "task.agentPrewalk": {}, "prewalk.auto": "off", "prewalk.autoTarget": "@smol", "retry.enabled": true, "retry.modelFallback": true,
+	"eval.tools.enabled": false, "mcp.enableProjectConfig": true, "mcp.allowedServers": [],
+	"task.prewalk": false, "task.agentPrewalk": {}, "prewalk.auto": "off", "prewalk.autoTarget": "@smol", "retry.enabled": true, "retry.modelFallback": true,
 	"retry.usageAwareFallback": false, "task.structured": false,
+	"advisor.enabled": false, "task.agentAdvisor": {}, "speechgen.enabled": false, "generate_image.enabled": false,
 };
-/** Setting env overrides the mirror applies (eval/settings.ts:12,25); no other read setting declares one. */
-const SETTING_ENV: Record<string, string> = { "eval.py": "PI_PY", "eval.js": "PI_JS" };
+// config/registry.ts:625-669,689-716. Invalid values use the declared default.
+const ENUMS: Record<string, string[]> = {
+	"task.maxEffort": EFFORTS.filter(e => e !== "persistent"), "task.perCallModel": ["off", "eval", "on"],
+	defaultThinkingLevel: [...EFFORTS, "auto"], "find.enabled": ["auto", "on", "off"],
+	"tools.commandDocs": ["inline", "builtins", "catalog"], "dev.autoqaConsent": ["unset", "granted", "denied"],
+	"edit.mode": ["apply_patch", "hashline", "patch", "replace", "sloppy", "magic", "none"],
+	"memory.backend": ["off", "local", "hindsight", "mnemopi", "sharpshooter"],
+	"prewalk.auto": ["off", "suggest", "on", "escalate"], "advisor.continueSeverity": ["nit", "concern", "blocker"],
+};
+// eval/settings.ts:11-28, tools/settings.ts:1519-1522 and edit/settings.ts:19-50.
+const SETTING_ENV: Record<string, string> = { "eval.py": "PI_PY", "eval.js": "PI_JS", "dev.autoqa": "PI_AUTO_QA" };
 
-/** Effective value: env override, then the merged layers (null counts as unset, config/settings.ts:488-493), then default. */
+/** Effective value: env override, then the merged layers (null counts as unset, config/settings.ts:729-733), then default. */
 function gate(settings: any, id: string): any {
 	const env = SETTING_ENV[id] ? envFlag(SETTING_ENV[id]) : undefined;
 	if (env !== undefined) return env;
+	if (id === "edit.mode" && ENV.PI_EDIT_VARIANT) {
+		let mode = ENV.PI_EDIT_VARIANT.trim();
+		if (mode.startsWith('"')) try { mode = JSON.parse(mode); } catch {}
+		if (ENUMS[id].includes(mode)) return mode;
+	}
 	let v = settings;
-	for (const k of id.split(".")) v = v && typeof v === "object" ? v[k] : undefined;
-	return v === undefined || v === null ? GATE_DEFAULTS[id] : v;
+	for (const k of id.split(".")) v = isRecord(v) ? v[k] : undefined;
+	const d = GATE_DEFAULTS[id];
+	if (ENUMS[id]) return ENUMS[id].includes(v) ? v : d;
+	if (Array.isArray(d)) return Array.isArray(v) ? v : d;
+	if (isRecord(d)) return isRecord(v) ? v : d;
+	return typeof v === typeof d ? v : d;
 }
 
 /**
- * Tools a depth-1 child of a top-level session can call. task/executor.ts:4085-4122 builds the list,
- * tools/index.ts:621-809 resolveBuiltinToolPlan auto-includes and gates it, :849-931 createTools drops
- * factories that return null and adds the xd:// write transport. A gate that depends on runtime state
- * (installed binaries, judge role, model support, prewalk) is reported as conditional, never as callable.
+ * task/executor.ts:5590,5672-5708,6215-6224 and task/structured-subagent.ts:312-331,539-545.
+ * task.structured permits schemas. Only a supplied schema gives a child yield (task/executor.ts:887-889).
  */
-function grants(agent: Agent, settings: any, restricted: boolean, mcpServers: string[]) {
+function grants(agent: Agent, settings: any, restricted: boolean, mcpServers: string[], callerSchema: boolean) {
 	const on = (id: string) => gate(settings, id) === true;
-	// v18.12.1 task/index.ts:781-785, task/structured-subagent.ts:403-405 apply to seance too:
-	// task.structured off removes yield unless frontmatter opts in; bundled seance has no such opt-in
-	// (prompts/agents/seance.md:1-6), and task/seance-policy.ts:6-37 does not override requireYieldTool.
-	const structured = on("task.structured") || agent.structured === true;
+	// sdk.ts:4642-4684,5374-5388 adds these tools beside an explicit list, and task/executor.ts:5628-5661
+	// gives a child a second model. Neither is mirrored.
+	for (const id of ["speechgen.enabled", "generate_image.enabled", "advisor.enabled"]) if (on(id)) errors.push(`UNSUPPORTED ${id} is not mirrored`);
+	if (Object.keys(gate(settings, "task.agentAdvisor")).length) errors.push("UNSUPPORTED task.agentAdvisor is not mirrored");
+	const structured = (on("task.structured") && callerSchema) ||
+		((on("task.structured") || agent.structured === true) && (agent.output !== undefined || agent.bundledSchema === true));
 	const maxDepth = Number(gate(settings, "task.maxRecursionDepth"));
-	const canSpawn = (depth: number) => maxDepth < 0 || depth < maxDepth; // task/types.ts:246-248
+	const canSpawn = (depth: number) => maxDepth < 0 || depth < maxDepth; // task/types.ts:291-293
 	const childDepth = 1;
 	const atMax = maxDepth >= 0 && childDepth >= maxDepth;
-	// task/executor.ts:4090-4099: unstructured runs drop a declared yield.
+	// task/executor.ts:5676-5680: unstructured runs drop a declared yield.
 	let names = agent.tools ? (structured ? [...agent.tools] : agent.tools.filter(t => t !== "yield")) : undefined;
 	if (names && agent.spawns !== undefined && !names.includes("task") && !atMax) names.push("task");
 	if (atMax && names) names = names.filter(t => t !== "task");
@@ -1261,55 +1414,61 @@ function grants(agent: Agent, settings: any, restricted: boolean, mcpServers: st
 	}
 	if (names && !restricted && !names.includes("wait") && (names.includes("task") || names.includes("bash"))) names.push("wait");
 
-	// executor.ts passes `names` as the session's explicit toolNames; `requested` is the createTools plan.
-	const requested = restricted ? [...(names ?? [])] : names && [...names];
-	const backend = gate(settings, "memory.backend");
+	// tools/registry.ts:739-936, sdk.ts:5311-5388. Only the context pair, checkpoint
+	// pair and yield widen an explicit active list at depth one. Other auto-includes
+	// remain inactive. Restricted sessions without a list start empty.
+	const requested = restricted ? [...(names ?? [])] : names;
 	const contextNotes = on("compaction.experimentalContextManagement");
-	if (requested && on("checkpoint.enabled")) {
-		if (requested.includes("checkpoint") && !requested.includes("rewind")) requested.push("rewind");
-		else if (requested.includes("rewind") && !requested.includes("checkpoint")) requested.push("checkpoint");
+	if (requested) {
+		if (on("checkpoint.enabled") && requested.some(n => ["checkpoint", "rewind"].includes(n)))
+			requested.push("checkpoint", "rewind");
+		if (!restricted && contextNotes && requested.includes("read") && requested.includes("grep"))
+			requested.push("context_notes", "new_context");
+		if (structured) requested.push("yield");
 	}
-	if (requested && !restricted) {
-		const add = (t: string) => !requested.includes(t) && requested.push(t);
-		if (contextNotes && requested.includes("read") && requested.includes("grep")) ["context_notes", "new_context"].forEach(add);
-		if (requested.includes("grep") && on("astGrep.enabled")) add("ast_grep");
-		if (requested.includes("edit") && on("astEdit.enabled")) add("ast_edit");
-		if (["hindsight", "mnemopi"].includes(backend)) ["recall", "retain", "reflect"].forEach(add);
-		if (backend === "mnemopi") add("memory_edit");
-		if (on("externalThinking")) add("think");
-		// Goal mode and autolearn auto-includes apply only to an active goal or taskDepth 0.
-	}
-	// task/executor.ts:4486 requireYieldTool: structured, and tools/index.ts:796-798 then adds yield.
-	if (structured && requested && !requested.includes("yield")) requested.push("yield");
+	// task/executor.ts:1522-1526,5652.
+	const backend = agent.memory === false ? "off" : gate(settings, "memory.backend");
+	const learn = agent.memory !== false && on("autolearn.enabled");
+	const canPrewalk = !names || names.some(n => ["edit", "write", "bash"].includes(n)); // session/prewalk.ts:45-48,85-89
+	const prewalk = canPrewalk ? prewalkPattern(agent, settings) : undefined;
+	const auto = gate(settings, "task.agentPrewalkAuto")?.[agent.name];
+	if (canPrewalk && !prewalk && !restricted && auto != null && (typeof auto !== "string" || !/^(off|false)?$/i.test(auto.trim())))
+		errors.push(`UNSUPPORTED ${agent.name} task.agentPrewalkAuto depends on assignment judgment`);
 
-	// tools/index.ts:733-795 isToolAllowed plus each factory's createIf; a string is a runtime condition.
 	const lazyEval = !on("eval.js") && on("eval.py");
 	const allowed = (name: string): boolean | string => {
 		switch (name) {
 			case "goal":
-				return on("goal.enabled") && !restricted ? "goal state of the child session" : false;
+				return false; // sdk.ts:5356-5361
 			case "lsp":
-				return on("task.enableLsp") && on("lsp.enabled"); // task/index.ts:910-911 child enableLsp/enableIrc
+				// task.enableLsp gates write diagnostics only (task/executor.ts:1512-1520).
+				return !restricted && on("lsp.enabled"); // sdk.ts:2923, task/index.ts:1014
+			case "edit":
+				return gate(settings, "edit.mode") !== "none";
 			case "bash":
-				return on("bash.enabled");
+				return gate(settings, "edit.mode") === "none" || on("bash.enabled");
 			case "eval":
 				return on("eval.js") || (lazyEval ? "python kernel preflight" : false);
 			case "debug":
 				return on("debug.enabled");
-			case "ida":
-				return on("ida.enabled") ? "IDA install located" : false;
-			case "todo": // tools/index.ts:749-750: yield-gated children keep todo only with prewalk armed
-				return on("todo.enabled") ? (structured ? "prewalk armed" : true) : false;
+			case "video_read":
+				return requested ? true : "model supports native video reads"; // tools/registry.ts:751,928-934
+			case "todo":
+				// task/executor.ts:6403-6406,6436-6444 strips parent-owned todo
+				// after registration. Only an armed prewalk keeps its own list.
+				return prewalk ? "prewalk armed" : false;
 			case "glob":
 				return on("glob.enabled");
 			case "grep":
 				return on("grep.enabled");
 			case "find": {
-				const mode = gate(settings, "find.enabled"); // tools/jfind/index.ts:46-50
+				const mode = gate(settings, "find.enabled"); // tools/jfind/index.ts:69-74
 				return mode === "auto" ? "native judge role" : mode === "on";
 			}
 			case "github":
 				return on("github.enabled") ? "gh available" : false;
+			case "gitlab":
+				return on("gitlab.enabled") ? "glab available" : false;
 			case "ast_grep":
 				return on("astGrep.enabled");
 			case "ast_edit":
@@ -1321,15 +1480,13 @@ function grants(agent: Agent, settings: any, restricted: boolean, mcpServers: st
 			case "think":
 				return on("externalThinking") ? "model supports external thinking" : false;
 			case "ask":
-				return false; // tools/ask.ts:580-582: children run with hasUI false (task/executor.ts:4496)
+				return false; // tools/ask.ts:515-517, task/executor.ts:6233
 			case "context_notes":
 			case "new_context":
 				return contextNotes ? "experimental context session" : false;
 			case "checkpoint":
 			case "rewind":
 				return on("checkpoint.enabled") && requested !== undefined;
-			case "wait": // irc/messaging.ts:17-21; task/index.ts:910-911; tools/index.ts:768-773: enabled at depth 1 when the parent can spawn
-				return on("async.enabled") || canSpawn(0) || on("launch.enabled");
 			case "retain":
 			case "recall":
 			case "reflect":
@@ -1337,9 +1494,9 @@ function grants(agent: Agent, settings: any, restricted: boolean, mcpServers: st
 			case "memory_edit":
 				return backend === "mnemopi";
 			case "manage_skill":
-				return on("autolearn.enabled") && requested !== undefined;
+				return learn && requested !== undefined;
 			case "learn":
-				if (!on("autolearn.enabled") || requested === undefined) return false;
+				if (!learn || requested === undefined) return false;
 				return ["mnemopi", "local"].includes(backend) || (backend === "hindsight" ? "hindsight configured" : false);
 			case "task":
 				return canSpawn(childDepth);
@@ -1347,85 +1504,61 @@ function grants(agent: Agent, settings: any, restricted: boolean, mcpServers: st
 				return true;
 		}
 	};
-	// `registered` is the createTools registry; `callable` is the session's active set.
-	const registered: string[] = [];
+	const callable: string[] = [];
 	const conditional: string[] = [];
-	const add = (t: string) => !registered.includes(t) && registered.push(t);
-	for (const name of requested ?? [...BUILTIN_TOOLS, "think", ...(structured ? ["yield"] : [])]) {
+	for (const name of new Set(requested ?? [...BUILTIN_TOOLS, "think", ...(structured ? ["yield"] : []), "video_read"])) {
 		if (!CANONICAL_TOOLS.has(name)) {
 			errors.push(`UNSUPPORTED ${agent.name} tool ${name} is not built in (custom and extension tools are not mirrored)`);
 			continue;
 		}
 		const verdict = allowed(name);
-		if (verdict === true) add(name);
-		else if (verdict) conditional.push(name);
+		if (verdict === true) callable.push(name);
+		else if (verdict) conditional.push(`${name} (${verdict})`);
 	}
-	// :861-888 device-only write (xd:// devices and the local:// session scratch, no other filesystem writes) when
-	// read is granted without write; :907-922 then a deferrable tool (ast_edit) gets a full write only if no write
-	// exists yet.
-	const deviceWrite =
-		!restricted && on("tools.xdev") && requested !== undefined && registered.includes("read") && !registered.includes("write");
-	if (!restricted && !deviceWrite && registered.includes("ast_edit") && !registered.includes("write")) add("write");
-	// sdk.ts:4092-4157: an explicit list activates only the requested names (plus yield when structured), the
-	// session-managed force-includes (sdk.ts:1377-1378,4106-4115, unrestricted only) and the checkpoint/rewind pair; other registry
-	// auto-includes stay inactive. Without a list every registered tool is active. goal never starts active.
-	let active = (n: string) => n !== "goal";
-	if (names !== undefined) {
-		const explicit = new Set([...names, ...(structured ? ["yield"] : [])]);
-		if (!restricted) for (const n of SESSION_MANAGED) explicit.add(n);
-		if (registered.includes("checkpoint") && !explicit.has("rewind")) explicit.add("rewind");
-		else if (registered.includes("rewind") && !explicit.has("checkpoint")) explicit.add("checkpoint");
-		active = n => n !== "goal" && explicit.has(n);
+	// sdk.ts:5450-5483, tools/tool-commands.ts:54-98. Bash mounts discoverable
+	// tools only when not explicitly requested. Enabled names include the mounts.
+	const commands = !restricted && on("tools.commands") && callable.includes("bash");
+	const discoverable = ["security_scan", "ast_grep", "ast_edit", "debug", "github", "gitlab", "lsp",
+		"checkpoint", "rewind", "memory_edit", "retain", "recall", "reflect"];
+	const mounts = (n: string) => commands && !requested && discoverable.includes(n);
+	const mounted = callable.filter(mounts);
+	const conditionalMounted = conditional.map(c => c.split(" ")[0]).filter(mounts);
+	// exec/tool-command-host.ts:121-133, tools/resolve.ts:210-254. Special commands
+	// are separate from mountedTools. Without the transport only applicable tools
+	// appear (tools/registry.ts:1029-1042, tools/special-tools.ts:14-27).
+	const specialCommands = commands ? ["resolve", "reject", "propose"] : [];
+	if (!restricted) {
+		if (!commands && callable.includes("ast_edit")) callable.push("resolve", "reject");
+		// tools/report-tool-issue.ts:224-239. Explicit configuration beats a prior denial.
+		const explicit = settings.dev?.autoqa != null || envFlag("PI_AUTO_QA") !== undefined;
+		if (on("dev.autoqa") && (explicit || gate(settings, "dev.autoqaConsent") !== "denied"))
+			(commands ? specialCommands : callable).push("report_issue");
 	}
-	const callable = registered.filter(active);
-	if (deviceWrite) callable.push("write(xd-devices-only)");
-	const reasons = conditional.filter(active).map(n => `${n} (${allowed(n)})`);
-	// task/executor.ts:3815-3822,4415-4416: unless restricted, children get proxies for whatever tools the parent's MCP manager
-	// holds at dispatch (task/executor.ts:963-974), named from each server's tools/list, so they are never certified.
-	return { declared: agent.tools ? [...agent.tools] : null, callable, conditional: reasons, mcp: restricted ? [] : mcpServers };
+	// task/executor.ts:6142-6157. An override replaces the frontmatter server list.
+	const overrides = gate(settings, "task.agentMcp");
+	const servers = Object.hasOwn(overrides, agent.name) ? parseMcp(overrides[agent.name]) : agent.mcp;
+	const mcp = restricted ? [] : mcpServers.filter(n => !servers || servers.includes(n));
+	return { declared: agent.tools ?? null, structured, callable, mounted, conditionalMounted, specialCommands, conditional, mcp, prewalk };
 }
 
-const FOREIGN_USER = new Set(["cursor", "codex", "claude", "claude-plugins", "gemini", "opencode", "windsurf", "github"]);
+// Project-only adapters (discovery/claude.ts:43-51, discovery/codex.ts:28-36,
+// discovery/opencode.ts:110-120,198-223, discovery/mcp-json.ts:177-184, capability/index.ts:345-350). User-level foreign config is never imported.
+const PROJECT_MCP: [string, string][] = [
+	["claude", ".claude/.mcp.json"], ["claude", ".claude/mcp.json"], ["codex", ".codex/config.toml"],
+	["opencode", "opencode.json"], ["opencode", "opencode.jsonc"],
+	["opencode", ".opencode/opencode.json"], ["opencode", ".opencode/opencode.jsonc"],
+	["mcp-json", "mcp.json"], ["mcp-json", ".mcp.json"],
+];
 
-/**
- * MCP servers a fresh session may connect: a superset, reported as runtime-deferred. Native files
- * (discovery/builtin.ts:234-242) <cwd>/.omp/{mcp.json,.mcp.json} then <agentDir>/{mcp.json,.mcp.json}, minus the
- * user file's disabledServers and `enabled: false` rows it does not force on (mcp/config.ts:103-175); project
- * gating, semantic dedupe and the Exa/browser filters only shrink it. Other providers' MCP files are not
- * mirrored and fail closed when their provider would read them (capability/index.ts:306-319,351-373; user
- * files of foreign providers are opt-in through enabledProviders).
- */
+/** discovery/builtin.ts:141-166,254-282 and mcp/config.ts:69-92,188-246.
+ * Superset before runtime interpolation, validation, equivalence and built-in filters. */
 function mcpServers(settings: any, agentDir: string, cwd: string): string[] {
-	const disabled = new Set<string>(settings.disabledProviders);
-	const enabled = new Set<string>(gate(settings, "enabledProviders"));
-	const userOn = (id: string) =>
-		!disabled.has(id) &&
-		(!FOREIGN_USER.has(id) || enabled.has(id) || enabled.has("*") || enabled.has("all") || (id === "claude" && !!ENV.CLAUDE_CONFIG_DIR?.trim()));
-	const home = os.homedir();
-	const foreign: [string, string, boolean][] = [
-		["claude", path.join(ENV.CLAUDE_CONFIG_DIR?.trim() ? claudeDir() : home, ".claude.json"), true],
-		["claude", path.join(claudeDir(), "mcp.json"), true],
-		["claude", path.join(cwd, ".claude", ".mcp.json"), false],
-		["claude", path.join(cwd, ".claude", "mcp.json"), false],
-		["codex", path.join(home, ".codex", "config.toml"), true],
-		["codex", path.join(cwd, ".codex", "config.toml"), false],
-		["gemini", path.join(home, ".gemini", "settings.json"), true],
-		["gemini", path.join(cwd, ".gemini", "settings.json"), false],
-		["cursor", path.join(home, ".cursor", "mcp.json"), true],
-		["cursor", path.join(cwd, ".cursor", "mcp.json"), false],
-		["windsurf", path.join(home, ".codeium", "windsurf", "mcp_config.json"), true],
-		["windsurf", path.join(cwd, ".windsurf", "mcp_config.json"), false],
-		["vscode", path.join(cwd, ".vscode", "mcp.json"), false],
-		["mcp-json", path.join(cwd, "mcp.json"), false],
-		["mcp-json", path.join(cwd, ".mcp.json"), false],
-	];
-	for (const name of ["opencode.json", "opencode.jsonc"]) {
-		foreign.push(["opencode", path.join(home, ".config", "opencode", name), true]);
-		foreign.push(["opencode", path.join(cwd, name), false]);
-		foreign.push(["opencode", path.join(cwd, ".opencode", name), false]);
-	}
-	for (const [id, file, user] of foreign) {
-		if ((user ? userOn(id) : !disabled.has(id)) && fs.existsSync(file)) errors.push(`UNSUPPORTED mcp source ${file} (provider ${id} not mirrored)`);
+	const disabled = new Set<string>(gate(settings, "disabledProviders"));
+	const project = gate(settings, "mcp.enableProjectConfig");
+	const allowed: string[] = gate(settings, "mcp.allowedServers");
+	if (project) for (const [id, rel] of PROJECT_MCP) {
+		const file = path.join(cwd, rel);
+		if (!disabled.has(id) && fs.existsSync(file)) errors.push(`UNSUPPORTED mcp source ${file} (provider ${id} not mirrored)`);
 	}
 	const names = new Set<string>();
 	if (disabled.has("native")) return [];
@@ -1435,7 +1568,10 @@ function mcpServers(settings: any, agentDir: string, cwd: string): string[] {
 	} catch {}
 	const off = new Set<string>(Array.isArray(lists.disabledServers) ? lists.disabledServers : []);
 	const forced = new Set<string>(Array.isArray(lists.enabledServers) ? lists.enabledServers : []);
-	for (const file of [path.join(cwd, ".omp", "mcp.json"), path.join(cwd, ".omp", ".mcp.json"), path.join(agentDir, "mcp.json"), path.join(agentDir, ".mcp.json")]) {
+	const claimed = new Set<string>();
+	const platforms = new Set("aix android cygwin darwin freebsd haiku linux netbsd openbsd sunos win32".split(" "));
+	const dirs = project ? [path.join(cwd, ".omp"), agentDir] : [agentDir];
+	for (const file of dirs.flatMap(dir => [path.join(dir, "mcp.json"), path.join(dir, ".mcp.json")])) {
 		let cfg: any;
 		try {
 			cfg = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -1443,17 +1579,21 @@ function mcpServers(settings: any, agentDir: string, cwd: string): string[] {
 			continue;
 		}
 		for (const [name, s] of Object.entries<any>(cfg?.mcpServers ?? {})) {
-			if (!off.has(name) && (s?.enabled !== false || forced.has(name))) names.add(name);
+			if (claimed.has(name) || off.has(name) || (allowed.length && !allowed.includes(name))) continue;
+			claimed.add(name);
+			const excluded = Array.isArray(s?.platforms) && s.platforms.every((p: string) => platforms.has(p)) && !s.platforms.includes(process.platform);
+			const inactive = s?.enabled === false || (typeof s?.enabled === "string" && /^(false|0)$/i.test(s.enabled));
+			if (forced.has(name) || !(excluded || inactive)) names.add(name);
 		}
 	}
 	return [...names].sort();
 }
 
 /**
- * config/prompt-templates.ts:77-151 loads <agentDir>/prompts/**\/*.md recursively; discovery/builtin.ts:370-391 loads
+ * config/prompt-templates.ts:105-163 loads <agentDir>/prompts/**\/*.md recursively; discovery/builtin.ts:386-408 loads
  * <agentDir>/commands/*.md only (subdirectories are command modules, checked by checkSourceCode). Dot names are
- * skipped and symlinked dirs are not entered (glob defaults). prompt-templates.ts:118-137 keeps description;
- * extensibility/slash-commands.ts:31-91 adds argument-hint. Root mode reads the chezmoi source by target name: an
+ * skipped and symlinked dirs are not entered (glob defaults). config/prompt-templates.ts:134-157 keeps description;
+ * extensibility/slash-commands.ts:46-59 adds argument-hint and side. Root mode reads the chezmoi source by target name: an
  * entry chezmoi does not deploy as stored (template, symlink, script) on a loaded path fails closed.
  */
 function checkInert(agentDir: string, live: boolean): void {
@@ -1482,7 +1622,7 @@ function checkInert(agentDir: string, live: boolean): void {
 	};
 	const kinds: [string, boolean, Set<string>][] = [
 		["prompts", true, new Set(["description"])],
-		["commands", false, new Set(["description", "argumentHint"])],
+		["commands", false, new Set(["description", "argumentHint", "side"])],
 	];
 	for (const [kind, recursive, consumed] of kinds) {
 		for (const e of entriesOf(agentDir)) {
@@ -1541,31 +1681,37 @@ function main(): number {
 	else if (!MIRRORED_OMP.includes(version)) errors.push(`VERSION mirror not verified for omp ${version}`);
 
 	const settings = loadSettings(opts, agentDir, !!live);
-	const disabled: string[] = settings.disabledProviders;
-	// config/model-registry.ts:542: custom models and modelOverrides come from <agentDir>/models.yml.
+	const disabled: string[] = gate(settings, "disabledProviders");
+	const restricted = one("--dispatch") === "restricted";
+	// config/model-registry.ts:1032, config/config-file.ts:156-188: custom models and modelOverrides come from <agentDir>/models.yml.
 	const modelsFile = live ? path.join(agentDir, "models.yml") : canonicalSource(agentDir, "models.yml", "private_models.yml");
+	if (!fs.existsSync(modelsFile)) for (const alt of ["models.yaml", "models.json"]) {
+		if (live && fs.existsSync(path.join(agentDir, alt))) errors.push(`UNSUPPORTED ${alt} fallback not covered by catalog evidence`);
+		if (root) canonicalSource(agentDir, alt, "");
+	}
 	const catalogFile = one("--catalog");
 	const { catalog, modelsValid, native } = catalogFile
 		? loadCatalog(catalogFile, version, profile, modelsFile, disabled)
 		: { catalog: undefined, modelsValid: false, native: undefined };
 	if (native) compareSettings(settings, native);
-	else if (!catalogFile) errors.push("UNVERIFIED settings merge not confirmed: needs native evidence (--catalog)");
-	// task/settings.ts:308-337: any mode but "off" lets a caller pick the child's model (and :level) per call.
+	else if (!catalogFile) errors.push("UNSUPPORTED UNVERIFIED settings merge not confirmed: needs native evidence (--catalog)");
+	// task/settings.ts:382-411: any mode but "off" lets a caller pick the child's model (and :level) per call.
 	if (gate(settings, "task.perCallModel") !== "off") errors.push(`UNSUPPORTED task.perCallModel=${canon(gate(settings, "task.perCallModel"))}: per-call models are not mirrored`);
 	const models = modelsValid && fs.existsSync(modelsFile) ? readSettingsFile(modelsFile) : {};
-	// main.ts:1953-1963 with config/settings.ts:1904-1913: non-empty PI_SMOL/SLOW/PLAN_MODEL replace those roles.
+	// main.ts:1971-1981 with config/settings.ts:2528-2539: non-empty PI_SMOL/SLOW/PLAN_MODEL replace those roles.
 	for (const role of ["smol", "slow", "plan"]) {
 		const v = ENV[`PI_${role.toUpperCase()}_MODEL`];
 		if (v) settings.modelRoles = { ...settings.modelRoles, [role]: v };
 	}
-	// task/settings.ts:255-258: task.structured defaults off. With it off, task/index.ts:781-782 drops the caller's
-	// outputSchema/schemaMode even for an agent declaring structured: true (task/structured-subagent.ts:241-254 then uses
-	// only the agent's own output schema, mode from the session, default permissive), so caller-schema outputs go
-	// unenforced. This global setting is checked per contract agent below.
-	// session/turn-recovery.ts:2104-2187,2283-2286: on provider errors a retrying child may switch models.
+	// main.ts:1967-1970, config/model-presets.ts:86-102, task/executor.ts:5845-5851.
+	if (typeof settings.modelPreset === "string" && Object.hasOwn(settings.modelPresets ?? {}, settings.modelPreset)) errors.push("UNSUPPORTED session modelPreset");
+	if (gate(settings, "models.offline")) errors.push("UNSUPPORTED models.offline restricts the child to the active parent provider");
+	if (gate(settings, "eval.tools.enabled")) errors.push("UNSUPPORTED eval.tools.enabled allows runtime-defined child tools (eval/settings.ts:49-58)");
+	if (gate(settings, "task.maxRecursionDepth") === 0) errors.push("UNSUPPORTED task.maxRecursionDepth=0 disables dispatch");
+	// session/turn-recovery.ts:2633-2688,3166,3831. Provider errors may switch models.
 	const retrySwitches = gate(settings, "retry.enabled") !== false && (gate(settings, "retry.modelFallback") !== false || gate(settings, "retry.usageAwareFallback") === true);
 
-	const dirs: { dir: string; source: Agent["source"] }[] = [];
+	const dirs: { dir: string; source: Agent["source"]; sourceTree?: boolean }[] = [];
 	if (root) {
 		if (one("--project-agents")) dirs.push({ dir: path.resolve(one("--project-agents")!), source: "project" });
 		dirs.push({ dir: canonicalSource(agentDir, "agents", "private_agents"), source: "user", sourceTree: true });
@@ -1575,19 +1721,21 @@ function main(): number {
 		if (project) dirs.push({ dir: project, source: "project" });
 		dirs.push({ dir: path.join(agentDir, "agents"), source: "user" });
 		failClosedOnPluginRoots(cwd, profile);
-		checkLiveCode(settings, agentDir, cwd);
+		if (!restricted) checkLiveCode(settings, agentDir, cwd);
 	}
 	const agents = discover(dirs);
 	const byName = new Map(agents.map(a => [a.name, a]));
-	const parent = one("--parent") ?? getModelRole(settings, "default") ?? "";
-	const restricted = one("--dispatch") === "restricted";
-	const mcp = live ? mcpServers(settings, agentDir, cwd) : [];
+	const parent = parentSession(one("--parent"), settings, models, catalog);
+	const mcp = live && !restricted ? mcpServers(settings, agentDir, cwd) : [];
 	// URL reads share the read tool. Its name alone cannot attest that fetching works.
 	for (const key of ["web_search.enabled", "fetch.enabled"]) {
 		if (gate(settings, key) !== true) errors.push(`RUNTIME ${key} is off`);
 	}
 	const contracts = profile === "default" ? CONTRACTS : {};
+	// session/prewalk.ts:349-375,435-464. Both modes can switch the parent model.
 	const prewalkAuto = gate(settings, "prewalk.auto");
+	if (prewalkAuto === "on" || prewalkAuto === "escalate")
+		errors.push(`UNSUPPORTED automatic prewalk is on (prewalk.autoTarget ${gate(settings, "prewalk.autoTarget")})`);
 
 	for (const [name, c] of Object.entries(contracts)) {
 		const a = byName.get(name);
@@ -1596,44 +1744,27 @@ function main(): number {
 	}
 
 	const reports = agents.map(agent => {
-		// v18.12.1 task/seance.ts:44-45, task/structured-subagent.ts:379-381,429-437:
-		// a shadow named seance is ordinary; only the bundled definition uses the source session.
-		const bundledSeance = agent.name === "seance" && agent.source === "bundled";
-		const { patterns, via } = bundledSeance
-			? { patterns: [], via: "source-session (runtime-only)" }
-			: candidatePatterns(agent, settings, parent);
-
-		let match: Match | undefined;
-		let pattern: string | undefined;
-		for (const p of patterns) {
-			const r = matchPattern(p, catalog);
-			if (r === "fuzzy") {
-				errors.push(`MODEL ${agent.name} pattern ${p} needs fuzzy matching (not mirrored)`);
-				break;
-			}
-			if (r) {
-				[match, pattern] = [r, p];
-				break;
-			}
-		}
-		const thinking = bundledSeance
-			? { level: null, layer: "source-session", clamp: "runtime" }
-			: resolveThinking(agent, match, settings, models, catalog, one("--effort"));
-		// v18.12.1 task/executor.ts:4521-4522, task/seance-policy.ts:8-12: bundled-only tool/MCP isolation.
-		const tools = grants(agent, settings, restricted || bundledSeance, bundledSeance ? [] : mcp);
-		const prewalk = prewalkPattern(agent, settings);
-		const c = contracts[agent.name];
+		const { patterns, via } = candidatePatterns(agent, settings, parent.model);
+		// A miss cannot be skipped safely: only the native resolver can exclude
+		// an alias before falling through to a later selector.
+		const pattern = patterns[0];
+		const candidate = pattern && matchPattern(pattern, catalog);
+		const match = candidate && candidate !== "unsupported" ? candidate : undefined;
+		if (!match) errors.push(`MODEL ${agent.name} ${pattern ? `pattern ${pattern} unresolved or ambiguous` : "has no model candidate"}`);
+		const thinking = resolveThinking(agent, match, settings, models, catalog, parent.level, one("--effort"));
+		const tools = grants(agent, settings, restricted, mcp, opts.has("--caller-schema"));
+		const prewalk = tools.prewalk;
+		const c = Object.hasOwn(contracts, agent.name) ? contracts[agent.name] : undefined;
 		if (c) {
+			if (gate(settings, "task.disabledAgents").includes(agent.name)) errors.push(`RUNTIME ${agent.name} disabled by task.disabledAgents`);
 			const model = match?.model ?? "";
 			if (c.model.startsWith("^") ? !new RegExp(c.model).test(model) : c.model !== model) errors.push(`MODEL ${agent.name} expected ${c.model} resolved ${match?.model ?? "none"} via ${via}`);
 			else if (via === "parent") errors.push(`MODEL ${agent.name} resolves only through the parent session model (not fixed by policy)`);
 			if (c.thinking !== thinking.level) errors.push(`EFFORT ${agent.name} expected ${c.thinking} resolved ${thinking.level} via ${thinking.layer} (${pattern ?? "none"})`);
 			else if (thinking.clamp === "unverified" && thinking.level !== null)
-				errors.push(`UNVERIFIED ${agent.name} thinking ${thinking.level} unclamped: ${model || "the model"} needs native catalog evidence (--catalog)`);
+				errors.push(`UNSUPPORTED UNVERIFIED ${agent.name} thinking ${thinking.level} unclamped: ${model || "the model"} needs native catalog evidence (--catalog)`);
 			if (profile === "default" && gate(settings, "task.structured") !== true)
-				errors.push(`RUNTIME ${agent.name} task.structured is off: caller output schemas are dropped${agent.structured === true ? " (frontmatter structured: true keeps only yield and the agent's own schema)" : ""}`);
-			if (profile === "default" && prewalkAuto === "on")
-				errors.push(`RUNTIME ${agent.name} automatic prewalk is on (prewalk.autoTarget ${gate(settings, "prewalk.autoTarget")})`);
+				errors.push(`RUNTIME ${agent.name} task.structured is off: caller output schemas are dropped${agent.structured === true ? " (frontmatter structured: true keeps only the agent's own schema and its yield)" : ""}`);
 			if (c.models && JSON.stringify(agent.model ?? null) !== JSON.stringify(c.models)) errors.push(`MODEL ${agent.name} declares [${(agent.model ?? []).join(", ")}] expected [${c.models.join(", ")}] (no reserve candidates)`);
 			if (c.tools && JSON.stringify(agent.tools ?? null) !== JSON.stringify(c.tools)) errors.push(`TOOLS ${agent.name} declared [${(agent.tools ?? ["<all>"]).join(", ")}] expected [${c.tools.join(", ")}]`);
 			if (prewalk) errors.push(`RUNTIME ${agent.name} prewalk armed (${prewalk}): hands off model and thinking at the first edit`);
@@ -1644,7 +1775,10 @@ function main(): number {
 			source: agent.source,
 			path: agent.file,
 			output: agent.output ?? null,
-			structured: gate(settings, "task.structured") === true || agent.structured === true,
+			structured: tools.structured,
+			mounted: tools.mounted,
+			conditionalMounted: tools.conditionalMounted,
+			specialCommands: tools.specialCommands,
 			declared: tools.declared,
 			callable: tools.callable,
 			conditional: tools.conditional,
@@ -1657,13 +1791,13 @@ function main(): number {
 			auth: "runtime-deferred",
 			prewalk: prewalk ?? null,
 			mcp: tools.mcp,
-			disabled: settings.task.disabledAgents.includes(agent.name),
+			disabled: gate(settings, "task.disabledAgents").includes(agent.name),
 		};
 	});
 	checkInert(agentDir, !!live);
 
 	// The static policy is certified only for a fresh depth-1 task dispatch from an ordinary top-level session;
-	// the serving model (auth fallback, config/model-resolver.ts:1741-1764) and MCP proxy names are runtime-deferred to
+	// the serving model (auth fallback, config/model-resolver.ts:2070-2131) and MCP proxy names are runtime-deferred to
 	// omp-agent-smoke, which checks both against this prediction.
 	const deferredMcp = reports.filter(r => r.mcp.length).length;
 	const summary = `POLICY static ${errors.length ? `FAIL (${errors.length})` : "certified"} for depth-1 dispatch; runtime-deferred to omp-agent-smoke: serving model of ${reports.length} agents (auth fallback)${deferredMcp ? `, MCP proxies [${mcp.join(", ")}] for ${deferredMcp} agents` : ""}`;
@@ -1672,8 +1806,10 @@ function main(): number {
 		for (const r of reports) {
 			console.log(`AGENT ${r.name} ${r.model ?? "none"}:${r.thinking} via ${r.thinkingLayer} source=${r.source} ${r.path}${r.disabled ? " (disabled)" : ""} serving=runtime-deferred`);
 			const conditional = r.conditional.length ? ` conditional [${r.conditional.join(", ")}]` : "";
+			const commands = [...r.mounted, ...r.specialCommands];
+			const mounts = commands.length ? ` bash-commands [${commands.join(", ")}]` : "";
 			const proxies = r.mcp.length ? ` mcp-proxies runtime-deferred [${r.mcp.join(", ")}]` : "";
-			console.log(`GRANTS ${r.name} declared [${(r.declared ?? ["<all>"]).join(", ")}] callable [${r.callable.join(", ")}]${conditional}${proxies}`);
+			console.log(`GRANTS ${r.name} declared [${(r.declared ?? ["<all>"]).join(", ")}] callable [${r.callable.join(", ")}]${mounts}${conditional}${proxies}`);
 		}
 		console.log(summary);
 		for (const e of errors) console.error(e);

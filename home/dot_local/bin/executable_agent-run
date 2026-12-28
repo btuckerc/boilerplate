@@ -141,9 +141,9 @@ AGY_TOOLS = {"ask": {"read_file", "run_command", "manage_task", "search_web", "f
 AGY_TOOLS["neon"] = AGY_TOOLS["ask"] | {"edit_file", "write_file"}
 AGY_PROMPT_LIMIT = 120 * 1024  # agy takes the prompt only as an argument; Linux caps one at 128 KiB
 OMP_TOOLS = {"local": ("read", "edit", "write", "grep", "glob"), "ask": ("read", "grep", "glob", "bash")}
-# Every OMP 18.16 capability provider: disabled, so nothing in a repository or home is discovered or started.
+# Every OMP 19.8 capability provider (and the retired ones): disabled, so nothing in a repository or home is discovered or started.
 OMP_PROVIDERS = ("native agents agents-md agent-plugins builtin-defaults claude claude-md claude-plugins cline codex "
-                 "cursor custom-context gemini github mcp-json omp-managed omp-plugins opencode skillshare ssh-json "
+                 "cursor custom-context gemini github mcp-json omp-managed omp-plugins opencode skillshare ssh-config ssh-json "
                  "vscode windsurf").split()
 OMP_ROLES = "default slow plan vision task commit smol tiny".split()
 RELAY_PORT = 61481
@@ -1033,7 +1033,7 @@ def start_local(run, meta, job):
     meta["model"], endpoint, address = local_model()
     selector = f"vllm/{meta['model']}"
     write(run / "local.yml", "retry: {modelFallback: false, enabled: false}\nweb_search: {enabled: false}\n"
-          "fetch: {enabled: false}\nmcp: {enableProjectConfig: false}\ntools: {xdev: false}\n"
+          "fetch: {enabled: false}\nmcp: {enableProjectConfig: false}\ntools: {commands: false}\n"
           f"disabledProviders: [{', '.join(OMP_PROVIDERS)}]\nmodelRoles:\n"
           + "".join(f"  {role}: {selector}:{meta['effort']}\n" for role in OMP_ROLES))
     relay = job.folder / "model.sock"
@@ -1101,7 +1101,8 @@ def local_sandbox(run, job, relay, endpoint):
             command += ["--symlink", str(path), str(given)]
     env = {key: value for key, value in child_env("/tmp").items()
            if key in ("HOME", "USER", "LOGNAME", "LANG", "TERM", "TZ", "TMPDIR") or key.startswith(("LC_", "XDG_"))}
-    env |= {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "AGENT_RUN_CHILD": "1", "AGENT_LOCAL_ONLY": "1"}
+    env |= {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "AGENT_RUN_CHILD": "1", "AGENT_LOCAL_ONLY": "1",
+            "PI_AUTO_QA": "0"}  # a project .env could otherwise add the report_issue tool
     for key, value in env.items():
         command += ["--setenv", key, value]
     return [*command, "--chdir", str(job.cwd), "--", str(python), "-I", str(tools / "agent-run"), "_relay",

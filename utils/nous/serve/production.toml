@@ -1,5 +1,5 @@
-# Production inference on nous: installed to /etc/nous-inference/serve.toml, served by
-# llama.service as `nous-serve run /etc/nous-inference/serve.toml --port 8080`.
+# The fast model on nous: installed to /etc/nous-inference/models/Qwen4-35B-A3B.toml, served by
+# llama.service (`nous-model use Qwen4-35B-A3B`) as `nous-serve run /etc/nous-inference/serve.toml --port 8080`.
 #
 # Qwen4-35B-A3B on vllm-rdna4 (since 2026-12-04 evening): upstream vLLM PR #71659 (image
 # vllm/vllm-openai-rocm:qwen4) with its compiled extensions rebuilt for gfx1201 plus the RDNA4 overlay

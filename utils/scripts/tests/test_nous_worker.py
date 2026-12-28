@@ -74,10 +74,10 @@ def test_compact_result_preserves_full_trace_and_scoped_invocation(fixture):
     assert invocation["exa"] == "1"
     config = invocation["config"]
     assert config["enabled_providers"] == ["nous"]
-    assert config["small_model"] == config["model"] == config["agent"]["compaction"]["model"] == "nous/Qwen4-35B-A3B"
+    assert config["small_model"] == config["model"] == config["agent"]["compaction"]["model"] == "nous/nous"
     assert invocation["args"][-3:] == ["old-session", "--", "Read input"]
     worker = invocation["config"]["agent"]["nous-worker"]
-    assert worker["steps"] == 5 and worker["model"] == "nous/Qwen4-35B-A3B"
+    assert worker["steps"] == 5 and worker["model"] == "nous/nous"
     assert worker["permission"].get("edit", "deny") == "deny"
     assert worker["permission"] == config["permission"] == {
         "*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow",

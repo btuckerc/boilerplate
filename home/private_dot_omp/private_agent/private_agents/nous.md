@@ -2,7 +2,7 @@
 name: nous
 description: Bounded implementation with clear contract and parent-run acceptance, mechanical edits, extraction or supplied-log summary. Uses medium reasoning. Run at most 4 local children at once.
 tools: [read, grep, glob, edit, write, web_search, yield]
-model: ["vllm/Qwen4-35B-A3B"]
+model: ["vllm/nous"]
 thinkingLevel: medium
 readSummarize: true
 blocking: false

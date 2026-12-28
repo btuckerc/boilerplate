@@ -75,7 +75,11 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
   `http://100.83.125.83:8080/v1`, configured in
   `~/.omp/agent/models.yml` and `~/.omp/agent/config.yml` (chezmoi sources
   `private_models.yml` and `private_config.yml` under
-  `home/private_dot_omp/private_agent/`). It serves only `Qwen4-35B-A3B` on
+  `home/private_dot_omp/private_agent/`). That address is `nous-router`, which
+  loads the model a request names: `Swift-1.5-Flash-Next` (smart, default),
+  `Qwen4-35B-A3B` (fast), or `nous` for whichever is loaded. `nous-model` lists
+  and swaps them (`docs/nous-inference.md` § Two models behind one address).
+  `llama.service` itself answers on loopback 8080. The fast model runs on
   vLLM (`vllm-rdna4`) through `nous-serve`. The model takes text and image
   input and has a 262,144-token context. `utils/nous/serve/production.toml`
   pins the rootfs, GPTQ INT4 dense checkpoint, cache home and sampling. The
@@ -290,17 +294,17 @@ do not install a second copy.
 
 Bonsai is retired from the active catalog and launcher. Historical weights and
 evaluation records remain on the host/repository, but ordinary clients must
-not start or select `bonsai.service`; the active endpoint is the single vLLM
-model on port 8080. Do not authorize new service-switching paths.
+not start or select `bonsai.service`; the active endpoint is the
+address on port 8080. Swap models only with `nous-model`.
 
 The root-owned service-control policy remains historical host state; broad sudo
 requires the user. Preserve the existing manager rather than reinstalling it.
 
 The MacBook T3 Nous instance uses `~/.local/bin/opencode-baseline` (mise-pinned
-OpenCode) and managed `~/.config/opencode/opencode.json`. It targets the single
-`Qwen4-35B-A3B` model with text and image input. See `opencode.json` for client
+OpenCode) and managed `~/.config/opencode/opencode.json`. It offers both nous
+models with text and image input. See `opencode.json` for client
 limits and `utils/nous/serve/production.toml` for the server spec. Selecting a T3
-model does not switch the host service.
+model that is not loaded swaps it in (1-2 minutes).
 
 For tested harness compatibility, measured tool calls, and the Pokémon
 experiment integration plan, read
@@ -312,13 +316,13 @@ Expanded results and established-benchmark research:
 is too large for practical local inference on this host. Keep the distinction
 between model screening and verified project performance.
 
-`omp-local` (profile `local`) runs all model inference on local Qwen4-35B-A3B
+`omp-local` (profile `local`) runs all model inference on nous (Swift 1.5 by default)
 with cloud model providers disabled, while web search uses the profile's
 third-party web providers. It shares the built-in vLLM endpoint.
 
 Local models are opt-in: the managed OpenCode config does not force a model,
 restrict other providers or tune global build/plan agents. `nous-worker`
-launches the single Qwen4-35B-A3B model with per-process settings, JSON events and
+launches the loaded nous model with per-process settings, JSON events and
 resumable session IDs. This works from a T3 terminal-capable main thread as a
 subprocess; it is not native Codex `spawn_agent` support. Read
 `docs/nous-inference.md` for invocation and tested limits. The `local-workers`

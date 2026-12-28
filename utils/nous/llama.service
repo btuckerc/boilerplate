@@ -18,13 +18,17 @@ WorkingDirectory=/srv/models
 # which systemd removes at every stop: llama-speedcheck and nous-eval judge that
 # file, not the one in /etc, which may have changed since (ledger M60).
 RuntimeDirectory=nous-inference
+# The spec's `cpus`, if it names any, for as long as it runs. "-": a failure here costs speed, not service.
+ExecStartPre=-+/usr/local/bin/nous-model cpus
+ExecStopPost=-+/usr/local/bin/nous-model cpus reset
 ExecStart=/usr/local/bin/nous-serve run /etc/nous-inference/serve.toml --port 8080 --record /run/nous-inference/serve.toml
 # vLLM binds the port only once weights, kernels and graphs are ready (warm
 # cache ~1 min, cold compile ~10 min); until then the unit stays activating, which
 # the watchdog and llama-speedcheck leave alone. A start that never gets ready is a
 # failed start, which Restart=on-failure retries. Start limits are left at the
-# default because lease hand-backs restart this unit many times an hour.
-ExecStartPost=/bin/sh -c 'until curl -sf -o /dev/null http://127.0.0.1:8080/health; do sleep 2; done'
+# default because lease hand-backs restart this unit many times an hour. Strata
+# already answers /health while it loads, with "loaded": false.
+ExecStartPost=/bin/sh -c 'until h=$$(curl -sf http://127.0.0.1:8080/health) && ! echo "$$h" | grep -q "loaded.: *false"; do sleep 2; done'
 TimeoutStartSec=30min
 Restart=on-failure
 RestartSec=5
@@ -35,6 +39,8 @@ RestartSec=5
 KillMode=mixed
 TimeoutStopSec=180
 LimitNOFILE=1048576
+# Strata locks its experts in RAM (serve/swift-1.5-flash-next.toml).
+LimitMEMLOCK=infinity
 
 [Install]
 WantedBy=multi-user.target

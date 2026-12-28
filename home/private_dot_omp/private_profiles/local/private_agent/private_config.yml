@@ -1,15 +1,15 @@
 # Managed by chezmoi. `omp-local` (omp --profile local): all inference runs on
-# the local Qwen4-35B-A3B model on nous. No cloud provider has
+# nous: Swift 1.5 for the work, whichever model is loaded for small jobs. No cloud provider has
 # credentials or is enabled here, so nothing in this profile can reach paid inference.
 modelRoles:
-  default: vllm/Qwen4-35B-A3B:medium
-  slow: vllm/Qwen4-35B-A3B:xhigh
-  plan: vllm/Qwen4-35B-A3B:xhigh
-  vision: vllm/Qwen4-35B-A3B:medium
-  task: vllm/Qwen4-35B-A3B:medium
-  commit: vllm/Qwen4-35B-A3B:low
-  smol: vllm/Qwen4-35B-A3B:low
-  tiny: vllm/Qwen4-35B-A3B:low
+  default: vllm/Swift-1.5-Flash-Next:medium
+  slow: vllm/Swift-1.5-Flash-Next:xhigh
+  plan: vllm/Swift-1.5-Flash-Next:xhigh
+  vision: vllm/Swift-1.5-Flash-Next:medium
+  task: vllm/Swift-1.5-Flash-Next:medium
+  commit: vllm/nous:low
+  smol: vllm/nous:low
+  tiny: vllm/nous:low
   # Web searches contact third parties, using keyless APIs rather than scrapers.
   # Exa first, then the exact fallbacks under retry.fallbackChains.web.
   web: web/exa

@@ -1,5 +1,5 @@
 #!/bin/sh
-# All model inference in this OMP profile runs on nous Qwen4-35B-A3B.
+# All model inference in this OMP profile runs on nous.
 # Run at most 4 local children at once (utils/nous/serve/production.toml).
 # Drop the default profile's broker/overlay settings when started from inside
 # another OMP session; this profile needs no credentials.

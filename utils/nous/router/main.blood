@@ -1,0 +1,101 @@
+namespace router
+// One address for two models that cannot share the card. Requests name a model; the front door loads it when needed.
+//   router CONFIG.json     {"listen":8079,"backend":8080,"spec":"/etc/nous-inference/serve.toml","switch":["sudo","-n","..."],
+//                           "quiet_s":20,"patience_s":120,"wait_s":900,"models":[{"id":"...","context":131072}]}
+// The model "nous" means whichever is loaded. One request per connection; replies stream through untouched.
+
+@derive(std.Json) pub struct Model { pub id: str, pub context: u64 }
+@derive(std.Json) pub struct Config { pub listen: u64, pub backend: u64, pub spec: str, pub switch: Vec<str>, pub quiet_s: u64, pub patience_s: u64, pub wait_s: u64, pub models: Vec<Model> }
+
+/// What the front door knows between requests. Times are nanoseconds on the monotonic clock.
+pub struct State { pub running: u64, pub switching: bool, pub idle_since: u64, pub wanted: u64, pub wanted_since: u64 }
+@derive(Copy, std.Eq, std.Show) pub enum Step { Go, Wait, Switch }
+
+/// Whether a request for `same` (the loaded model) or the other one may run now. A swap waits for running replies, then for
+/// `quiet` without traffic; after `patience` of waiting, new requests for the loaded model queue behind it so it cannot starve.
+pub fn step(s: State, same: bool, now: u64, quiet: u64, patience: u64) -> Step {
+    if s.switching { return .Wait }
+    let overdue = s.wanted > 0 && now >= s.wanted_since + patience
+    if same { return if overdue { Step.Wait } else { Step.Go } }
+    if s.running > 0 { return .Wait }
+    if overdue || now >= s.idle_since + quiet { Step.Switch } else { Step.Wait }
+}
+
+/// The byte after the blank line that ends a request head, or 0 when it has not all arrived.
+pub fn head_end(b: [u8]) -> u64 {
+    let i = 0u64
+    while i + 4 <= b.len() {
+        if b[i] == 13u8 && b[i + 1] == 10u8 && b[i + 2] == 13u8 && b[i + 3] == 10u8 { return i + 4 }
+        i = i + 1
+    }
+    0
+}
+
+/// The value of header `name` (lower case) in a request head.
+pub fn header(head: str, name: str) -> Option<str> {
+    for line in head.lines() {
+        let at = try { line.find(":")? } catch { std.NotFound { .. } => { continue } }
+        if line[0..at].lower() == name { return .Some(line[at + 1..].trim()) }
+    }
+    .None
+}
+
+/// The request head sent on: same request, one reply per connection, and the length of the body that follows.
+pub fn forward_head(head: str, body_len: u64) -> str {
+    let out = ""
+    let first = true
+    for line in head.lines() {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        if first { out.push(l); out.push("\r\n"); first = false; continue }
+        let at = l.find(":") ?? 0
+        let key = l[0..at].lower()
+        if key == "connection" || key == "content-length" || key == "expect" || key == "keep-alive" { continue }
+        out.push(l); out.push("\r\n")
+    }
+    out.push("Connection: close\r\nContent-Length: ${body_len}\r\n\r\n")
+    out
+}
+
+/// `body` with its model name `from` replaced by `to`.
+pub fn rename(body: str, from: str, to: str) -> str {
+    let at = 0u64
+    while true {
+        let k = try { body.find_from("\"model\"", at)? } catch { std.NotFound { .. } => { return body.clone() } }
+        let rest = body[k + 7..].trim_start()
+        if rest.starts_with(":") {
+            let v = rest[1..].trim_start()
+            let old = "\"${from}\""
+            if v.starts_with(old) { return "${body[0..k]}\"model\": \"${to}\"${v[old.len()..]}" }
+        }
+        at = k + 7
+    }
+    body.clone()
+}
+
+@derive(std.Json) struct Named { model: Option<str> = .None }
+/// The model a request body names.
+pub fn named(body: str) -> Option<str> { try { std.json.decode<Named>(body)?.model } catch { std.json.Bad { .. } => .None } }
+
+/// Which configured model the installed spec serves.
+pub fn loaded(spec: str, models: Vec<Model>) -> Option<u64> {
+    let i = 0u64
+    while i < models.len() {
+        if spec.contains("served_model_name = \"${models[i].id}\"") { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn listing(models: Vec<Model>, now: Option<u64>) -> str {
+    let out = "{\"object\":\"list\",\"data\":["
+    let i = 0u64
+    while i < models.len() {
+        if i > 0 { out.push(",") }
+        let on = now == .Some(i)
+        out.push("{\"id\":\"${models[i].id}\",\"object\":\"model\",\"owned_by\":\"nous\",\"max_model_len\":${models[i].context},\"loaded\":${on}}")
+        i = i + 1
+    }
+    out.push("]}")
+    out
+}

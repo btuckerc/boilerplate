@@ -150,7 +150,7 @@ class PolicyTests(unittest.TestCase):
             shutil.copy(AGENTS / (name + ".md"), self.agent / "private_agents")
         # The real nous selector is a concrete local model.
         nous = self.agent / "private_agents/nous.md"
-        nous.write_text(nous.read_text().replace("vllm/Qwen4-35B-A3B", "vllm/test"))
+        nous.write_text(nous.read_text().replace("vllm/nous", "vllm/test"))
         result = self.run_checker("--json", "--catalog", self.evidence())
         self.assertEqual(result.returncode, 0, result.stderr)
         for name in ("architect", "astra", "scout", "nous", "sonic", "sol", "task", "browser"):

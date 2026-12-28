@@ -1,6 +1,6 @@
 # OpenCode launcher
 
-`nous-worker` runs `Qwen4-35B-A3B` on nous vLLM as a subprocess, not a native Codex `spawn_agent` or OMP task child. It has no smaller-model alias and can run from terminal-capable T3, Codex or OMP threads without changing their main model.
+`nous-worker` runs the model nous has loaded as a subprocess, not a native Codex `spawn_agent` or OMP task child. `--model smart` or `fast` names one and may swap it in first (1-2 minutes). It can run from terminal-capable T3, Codex or OMP threads without changing their main model.
 
 ```sh
 nous-worker --dir /absolute/task-directory 'Task, allowed files, constraints, expected output and acceptance checks.'

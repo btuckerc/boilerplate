@@ -19,7 +19,7 @@ skill produces the decision and its evidence.
 | Consults | `agent-run ask --model <by question>` | per model | Astra 6.3 first, Neon for validation and input, Opus or Fable only by request |
 | Release audit | `agent-run audit` | Codex | GPT-6.3 Astra high |
 | Extraction | `agent-run ask --model luna` | Codex | Luna low |
-| Local worker | `agent-run local`, `ask --model local`, `omp-local` | nous GPU, no quota | Qwen4-35B-A3B (vllm-rdna4; llama.cpp and DaisyRose-27B archived) |
+| Local worker | `agent-run local`, `ask --model local`, `omp-local` | nous GPU, no quota | Swift-1.5-Flash-Next on Strata, or Qwen4-35B-A3B for speed (vllm-rdna4; llama.cpp and DaisyRose-27B archived) |
 | Legacy OMP roles | `config.yml` roles | Codex | GPT-6.1 Sol high (OMP cannot discover Astra 6.3 yet), Luna `task`/`vision` |
 
 A candidate must beat the incumbent for one lane on quality per unit of that

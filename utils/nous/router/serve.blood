@@ -1,0 +1,155 @@
+namespace router
+
+const MAX_BODY: u64 = 256 << 20
+priv fn secs(n: u64) -> u64 { n * 1_000_000_000 }
+priv fn local(port: u64) -> std.sys.SocketAddr { .V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port: port.to_u16() } }
+
+priv fn reply(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    let head = "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    try { std.sys.Net.send(fd, std.bytes.of_str(head))?; std.sys.Net.send(fd, std.bytes.of_str(body))? } catch { std.sys.IoError { .. } => { return } }
+}
+priv fn refuse(fd: std.os.Fd, status: str, why: str) needs { std.sys.Net } { reply(fd, status, "{\"error\":{\"message\":\"${why}\",\"type\":\"router\"}}") }
+
+/// The model the installed spec names now, so a swap made by hand is seen too.
+priv fn current(c: Config) -> Option<u64> needs { std.sys.Fs } { loaded(try { std.sys.Fs.read_text(c.spec)? } catch { _ => "" }, c.models) }
+
+/// Copies the reply back as it arrives. A client that goes away ends the copy, which closes the engine's side and stops its work.
+priv fn relay(client: std.os.Fd, engine: std.os.Fd, mut started: bool) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register_fd(mut p, client.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut p, engine.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready = Vec.new<std.sys.PollEvent>()
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    while true {
+        let _ = std.sys.Poll.wait(mut p, mut ready, .None)?
+        for e in ready {
+            buf.clear()
+            if e.token.raw == 0 {
+                if std.sys.Net.recv_upto(client, mut buf, 4096)? == 0 { return }
+            } else {
+                if std.sys.Net.recv_upto(engine, mut buf, 65536)? == 0 { return }
+                started = true
+                std.sys.Net.send(client, buf.view_of())?
+            }
+        }
+    }
+}
+
+/// Waits until a request for model `want` may run, swapping models when it is time. True when it may run (and is counted as running).
+priv fn admit(c: Config, s: Mutex<State>, want: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    let queued = false
+    while true {
+        let now = std.sys.Clock.now()
+        let same = current(c) == .Some(want)
+        let late = now >= start + secs(c.wait_s)
+        let was = queued
+        let next = s.with { mut v =>
+            let n = step(v, same, now, secs(c.quiet_s), secs(c.patience_s))
+            if n == .Go { v.running = v.running + 1 }
+            if n == .Switch { v.switching = true }
+            if !same && !was && n != .Go { if v.wanted == 0 { v.wanted_since = now }; v.wanted = v.wanted + 1 }
+            if was && (same || late) { v.wanted = v.wanted - 1 }
+            n
+        }
+        queued = if same || late { false } else { true }
+        if next == .Go { return true }
+        if next == .Switch {
+            let cmd = std.sys.command(c.switch[0])
+            let i = 1u64
+            while i < c.switch.len() { cmd.args.push(c.switch[i].clone()); i = i + 1 }
+            cmd.args.push(c.models[want].id.clone())
+            cmd.timeout_ns = secs(c.wait_s)
+            std.sys.Stdio.eprintln("router: loading ${c.models[want].id}")
+            let ok = try { let _ = std.sys.Process.run(cmd)?; true } catch { e => { std.sys.Stdio.eprintln("router: could not load ${c.models[want].id}"); false } }
+            let done = std.sys.Clock.now()
+            let still = queued
+            s.with { mut v => v.switching = false; v.idle_since = done; if !ok && still { v.wanted = v.wanted - 1 } }
+            std.sys.Stdio.eprintln("router: ready after ${(done - now) / 1_000_000_000} s")
+            if !ok { return false }
+        } else if late { return false } else { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+    false
+}
+
+priv fn exchange(fd: std.os.Fd, c: Config, s: Mutex<State>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(65536)
+    let end = 0u64
+    while end == 0 {
+        if b.len() > 65536 { refuse(fd, "431 Request Header Fields Too Large", "request head too long"); return }
+        if std.sys.Net.recv_upto(fd, mut b, 65536)? == 0 { return }
+        end = head_end(b.view_of())
+    }
+    let head = std.text.from_utf8_slice(b.view_of()[0..end])?
+    if header(head, "transfer-encoding").is_some() { refuse(fd, "411 Length Required", "send Content-Length"); return }
+    let need = std.num.parse_u64(header(head, "content-length") ?? "0") ?? 0
+    if need > MAX_BODY { refuse(fd, "413 Content Too Large", "request too large"); return }
+    if header(head, "expect").is_some() { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
+    while b.len() < end + need { if std.sys.Net.recv_upto(fd, mut b, 1 << 20)? == 0 { return } }
+    if head.starts_with("GET /v1/models ") { reply(fd, "200 OK", listing(c.models, current(c))); return }
+    let body = std.text.from_utf8_slice(b.view_of()[end..end + need])?
+    let post = head.starts_with("POST ")
+    let ask = if post { named(body) } else { Option<str>.None }
+    let now = current(c)
+    let want = now
+    if ask is .Some(name) {
+        if name != "nous" {
+            let i = 0u64
+            want = .None
+            while i < c.models.len() { if c.models[i].id == name { want = .Some(i) }; i = i + 1 }
+            if want.is_none() { refuse(fd, "404 Not Found", "unknown model; GET /v1/models lists them"); return }
+        }
+        let .Some(w) = want else { refuse(fd, "503 Service Unavailable", "no model is installed"); return }
+        if !admit(c, s, w) { refuse(fd, "503 Service Unavailable", "the model could not be loaded now; try again"); return }
+        if name == "nous" { body = rename(body, "nous", c.models[w].id) }
+    } else { s.with { mut v => v.running = v.running + 1 } }
+    defer { let t = std.sys.Clock.now(); s.with { mut v => v.running = v.running - 1; v.idle_since = t } }
+    let engine = try { std.sys.Net.connect(local(c.backend), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { std.sys.IoError { .. } => { refuse(fd, "503 Service Unavailable", "the model is starting; try again"); return } }
+    defer std.sys.Net.close_quiet(move engine)
+    let started = false
+    let broke = try {
+        std.sys.Net.send(engine, std.bytes.of_str(forward_head(head, body.len())))?
+        std.sys.Net.send(engine, std.bytes.of_str(body))?
+        relay(fd, engine, mut started)?
+        false
+    } catch { std.sys.IoError { .. } => true }
+    if broke && !started { refuse(fd, "502 Bad Gateway", "the engine closed the connection before answering; try again") }
+}
+
+priv fn serve_one(move fd: std.os.Fd, c: Config, s: Mutex<State>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    try { exchange(fd, c, s)? } catch { std.sys.IoError { .. } => { () }, std.Malformed { .. } => { refuse(fd, "400 Bad Request", "request is not valid UTF-8") } }
+    std.sys.Net.close_quiet(move fd)
+}
+
+const WORKERS: u64 = 64
+priv fn worker(q: std.sync.Channel<std.os.Fd>, c: Config, s: Mutex<State>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    while true { let fd = try { q.recv()? } catch { _ => { return } }; serve_one(move fd, c, s) }
+}
+
+/// Hands each new connection to a worker until the listener fails.
+priv fn greet(l: std.os.Fd, q: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    while true {
+        let fd = try { std.sys.Net.accept(l)? } catch { std.sys.IoError { .. } => { q.close(); return } }
+        match q.send(move fd) { .Ok(_) => (), .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); return }, .Err(.Full { item }) => { std.sys.Net.close_quiet(move item) } }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            if args.len() != 1 { std.sys.Stdio.eprintln("usage: router CONFIG.json"); return 2 }
+            let c = std.json.decode<Config>(std.sys.Fs.read_text(args[0])?)?
+            let s = Mutex.new(State { running: 0, switching: false, idle_since: 0, wanted: 0, wanted_since: 0 })
+            defer { let _ = Mutex.into_inner(move s) }
+            let l = std.sys.Net.listen(local(c.listen), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l)
+            std.sys.Stdio.eprintln("router: listening on 127.0.0.1:${c.listen}")
+            let q = std.sync.Channel.new<std.os.Fd>(1)
+            defer std.sync.Channel.close_drain(move q) { move fd => std.sys.Net.close_quiet(move fd) }
+            let _ = std.tasks.for_n_bounded(WORKERS + 1, WORKERS + 1, |i: u64| -> u8 { if i == 0 { greet(l, q) } else { worker(q, c, s) }; 0u8 })
+            1
+        } catch { _ => { std.sys.Stdio.eprintln("router: cannot start (config or port)"); 1 } }
+    }
+}

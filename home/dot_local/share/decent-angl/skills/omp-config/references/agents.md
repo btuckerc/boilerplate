@@ -24,8 +24,9 @@
   Keep `task.structured: true` on both profiles or OMP drops `yield` and output
   schemas unless an agent opts in. Keep `task.perCallModel: off` or
   `omp-agent-policy` fails closed.
-- The native `vllm` provider uses an OpenAI-compatible API. Nous serves only
-  `Qwen4-35B-A3B` on vLLM, with llama.cpp reserved for rollback. Run at most 4
+- The native `vllm` provider uses an OpenAI-compatible API. Nous serves
+  `Swift-1.5-Flash-Next` or `Qwen4-35B-A3B`, one at a time; the id `nous` is
+  whichever is loaded, so small roles use it and never cause a swap. Run at most 4
   local children at once, per `utils/nous/serve/production.toml`. Keep
   `retry.modelFallback: false` to prevent silent cloud fallback. Native `nous`
   and OpenCode `nous-worker` are separate bounded lanes under `local-workers`.
@@ -33,7 +34,7 @@
   downloads.
 - `omp-local` (`omp --profile local`, source
   `home/private_dot_omp/private_profiles/local/`) is the zero-cloud local lane:
-  all model inference uses Qwen4-35B-A3B, every cloud provider is disabled, and it
+  all model inference runs on nous, every cloud provider is disabled, and it
   has its own `RULES.md`. Skills, extensions and themes symlink from the
   default profile, but `local-workers` does not apply to the local lane.
   Its bundled `scout` can use `ast_grep`.

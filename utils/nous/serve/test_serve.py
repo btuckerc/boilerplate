@@ -433,3 +433,63 @@ def test_an_unreadable_budget_refuses_restarts_instead_of_resetting(host):
     speedcheck.STATE.write_text("[1.0, ")
     assert speedcheck.restart(PROBED, "slow") == 1
     assert host["calls"] == [] and speedcheck.STATE.read_text() == "[1.0, "
+
+
+# nous-model: swapping the served model
+switch = module("nous-model")
+
+
+@pytest.fixture
+def two(tmp_path, monkeypatch):
+    """Two installed models, `fast` served; `calls` records systemctl, `fails` names specs that do not start."""
+    (tmp_path / "models").mkdir()
+    for m in ("fast", "smart"):
+        (tmp_path / "models" / f"{m}.toml").write_text(f'served_model_name = "{m}"\n')
+    spec = tmp_path / "serve.toml"
+    spec.write_text('served_model_name = "fast"\n')
+    calls, fails, enabled = [], set(), ["enabled"]
+
+    def systemctl(*args):
+        calls.append(args)
+        bad = args[0] == "restart" and switch.name(spec.read_text()) in fails
+        return subprocess.CompletedProcess(args, int(bad), enabled[0], "it broke" if bad else "")
+
+    for key, value in {"SPEC": spec, "MODELS": tmp_path / "models", "LOCK": tmp_path / "lock", "systemctl": systemctl}.items():
+        monkeypatch.setattr(switch, key, value)
+    monkeypatch.setattr(switch.os, "geteuid", lambda: 0)
+    return type("Two", (), dict(spec=spec, calls=calls, fails=fails, enabled=enabled, lock=tmp_path / "lock",
+                                restarts=lambda self: calls.count(("restart", switch.UNIT))))()
+
+
+def test_switch_installs_the_spec_and_restarts(two):
+    assert switch.main(["use", "smart"]) == 0
+    assert switch.name(two.spec.read_text()) == "smart" and two.restarts() == 1
+
+
+def test_switch_to_the_served_model_does_nothing(two):
+    assert switch.main(["use", "fast"]) == 0 and two.restarts() == 0
+
+
+def test_a_model_that_does_not_start_gives_the_old_one_back(two):
+    two.fails.add("smart")
+    assert switch.main(["use", "smart"]) == 1
+    assert switch.name(two.spec.read_text()) == "fast" and two.restarts() == 2
+
+
+def test_switch_refuses_a_lease_an_intentional_stop_and_an_unknown_model(two):
+    assert switch.main(["use", "other"]) == 1
+    two.enabled[0] = "disabled"
+    assert switch.main(["use", "smart"]) == 1
+    two.enabled[0] = "enabled"
+    with open(two.lock, "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert switch.main(["use", "smart"]) == 75
+    assert switch.name(two.spec.read_text()) == "fast" and two.restarts() == 0
+
+
+def test_cpus_follow_the_spec_and_reset(two):
+    slice_cpus = lambda: two.calls[-1][-1]
+    assert switch.main(["cpus"]) == 0 and slice_cpus() == "AllowedCPUs=8-11"
+    two.spec.write_text('served_model_name = "smart"\ncpus = "0-31"\n')
+    assert switch.main(["cpus"]) == 0 and slice_cpus() == "AllowedCPUs=0-31"
+    assert switch.main(["cpus", "reset"]) == 0 and slice_cpus() == "AllowedCPUs=8-11"

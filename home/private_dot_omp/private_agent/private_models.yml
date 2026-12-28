@@ -6,20 +6,39 @@ providers:
     api: openai-completions
     auth: none
     models:
-      - id: Qwen4-35B-A3B
-        name: Nous Qwen4 35B-A3B
+      - id: Swift-1.5-Flash-Next
+        name: Nous Swift 1.5 (smart)
         reasoning: true
         input: [text, image]
         contextWindow: 262144
         maxTokens: 65536
         cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
-        thinking:
+        thinking: &thinking
           mode: effort
           defaultLevel: medium
           efforts: [low, medium, xhigh]
-        compat:
+        compat: &compat
           supportsStore: false
           supportsDeveloperRole: false
           maxTokensField: max_tokens
           extraBody:
             min_p: 0
+      - id: Qwen4-35B-A3B
+        name: Nous Qwen4 35B-A3B (fast)
+        reasoning: true
+        input: [text, image]
+        contextWindow: 262144
+        maxTokens: 65536
+        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
+        thinking: *thinking
+        compat: *compat
+      # Whichever of the two is loaded: small jobs never cause a swap.
+      - id: nous
+        name: Nous (loaded model)
+        reasoning: true
+        input: [text, image]
+        contextWindow: 262144
+        maxTokens: 65536
+        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
+        thinking: *thinking
+        compat: *compat

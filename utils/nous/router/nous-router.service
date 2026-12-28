@@ -1,0 +1,15 @@
+[Unit]
+Description=One address for the models production can serve (127.0.0.1:8079, Tailscale 8080)
+After=network.target
+
+[Service]
+User=tux
+Group=tux
+# Swaps the served model with `sudo -n nous-model use ID` when a request names the other one.
+ExecStart=/usr/local/bin/nous-router /etc/nous-inference/router.json
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

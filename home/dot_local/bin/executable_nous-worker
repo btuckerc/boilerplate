@@ -13,9 +13,13 @@ import tempfile
 import time
 import urllib.request
 
+# nous holds one model at a time; naming one that is not loaded swaps them (1-2 minutes).
 MODELS = {
-    "qwen4": "nous/Qwen4-35B-A3B",
-    "qwen": "nous/Qwen4-35B-A3B",  # compatibility alias
+    "loaded": "nous/nous",
+    "smart": "nous/Swift-1.5-Flash-Next",
+    "fast": "nous/Qwen4-35B-A3B",
+    "qwen4": "nous/Qwen4-35B-A3B",  # compatibility aliases
+    "qwen": "nous/Qwen4-35B-A3B",
 }
 # vLLM batches 4 sequences in one VRAM KV pool that other clients share; at most this many
 # workers from this workstation at once (the local profile's task.maxConcurrency).
@@ -64,7 +68,7 @@ def stop_worker(process):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=MODELS, default="qwen4", help="Model: qwen4 (default; qwen alias)")
+    parser.add_argument("--model", choices=MODELS, default="loaded", help="Model: loaded (default, whichever nous holds), smart or fast")
     parser.add_argument("--dir", type=Path, required=True)
     parser.add_argument("--session", help="Resume the exact worker session ID")
     parser.add_argument("--read-only", action="store_true")

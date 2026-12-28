@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""strata-serve ENGINE_ARGS... --served-model-name NAME --host H --port P [--set key=json]...
+nous-serve's flags to a Strata run config: everything not listed here goes to the engine unchanged."""
+import json, os, sys
+a, own, sets, rest, srv = sys.argv[1:], {}, {}, [], []
+while a:
+    x = a.pop(0)
+    if x in ("--served-model-name", "--host", "--port", "--tokenizer"): own[x[2:]] = a.pop(0)
+    elif x == "--shutdown-timeout": srv += [x, a.pop(0)]
+    elif x == "--set": k, v = a.pop(0).split("=", 1); sets[k] = json.loads(v)
+    else: rest.append(x)
+c = {"exe": "/opt/strata/engine/strata", "lib_dirs": ["/opt/strata/engine"], "backend": "hip", "cwd": "/opt/strata/terminal", "args": rest,
+     "tokenizer": own["tokenizer"], "model_name": own["served-model-name"], "open_browser": False, "log": "/root/strata-engine.log",
+     "env": {"LD_PRELOAD": "/opt/strata/lockmem.so"}, "state_epoch": 2, **sets}
+json.dump(c, open("/tmp/strata.json", "w"))
+os.execv(sys.executable, [sys.executable, "/opt/strata/terminal/serve/server.py", "--engine", "strata", "--config", "/tmp/strata.json",
+                          "--host", own["host"], "--port", own["port"], "--no-api-key", *srv])

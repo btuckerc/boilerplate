@@ -1,0 +1,21 @@
+namespace router
+const S: u64 = 1_000_000_000
+fn st(running: u64, idle: u64, wanted: u64, since: u64) -> State { State { running: running, switching: false, idle_since: idle * S, wanted: wanted, wanted_since: since * S } }
+fn at(s: State, same: bool, t: u64) -> Step { step(s, same, t * S, 20 * S, 120 * S) }
+test "same model runs at once" { assert at(st(3, 0, 0, 0), true, 5) == .Go }
+test "other model waits for running replies" { assert at(st(1, 0, 1, 0), false, 500) == .Wait }
+test "other model waits for quiet, then swaps" { assert at(st(0, 10, 1, 10), false, 29) == .Wait; assert at(st(0, 10, 1, 10), false, 30) == .Switch }
+test "a waiting swap cannot starve" { assert at(st(2, 0, 1, 0), true, 119) == .Go; assert at(st(2, 0, 1, 0), true, 120) == .Wait; assert at(st(0, 119, 1, 0), false, 120) == .Switch }
+test "nothing runs during a swap" { let s = st(0, 0, 1, 0); s.switching = true; assert at(s, true, 9) == .Wait; assert at(s, false, 999) == .Wait }
+test "head parsing" {
+    let h = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: keep-alive\r\nAuthorization: Bearer a:b\r\n\r\n"
+    assert head_end(std.bytes.of_str(h)) == h.len()
+    assert head_end(std.bytes.of_str("GET / HTTP/1.1\r\nHost")) == 0
+    assert header(h, "content-length") == .Some("5")
+    assert forward_head(h, 9) == "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a:b\r\nConnection: close\r\nContent-Length: 9\r\n\r\n"
+}
+test "model names" {
+    assert named("{\"messages\":[{\"content\":\"\\\"model\\\": \\\"nous\\\"\"}],\"model\":\"a\",\"x\":{\"model\":3}}") == .Some("a")
+    assert named("[]") == .None
+    assert rename("{\"t\":{\"model\":{}},\"model\" : \"nous\",\"n\":1}", "nous", "big") == "{\"t\":{\"model\":{}},\"model\": \"big\",\"n\":1}"
+}

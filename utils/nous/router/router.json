@@ -1,0 +1,13 @@
+{
+  "listen": 8079,
+  "backend": 8080,
+  "spec": "/etc/nous-inference/serve.toml",
+  "switch": ["/usr/bin/sudo", "-n", "/usr/local/bin/nous-model", "use"],
+  "quiet_s": 20,
+  "patience_s": 120,
+  "wait_s": 900,
+  "models": [
+    {"id": "Swift-1.5-Flash-Next", "context": 262144},
+    {"id": "Qwen4-35B-A3B", "context": 262144}
+  ]
+}

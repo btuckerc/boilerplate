@@ -335,6 +335,48 @@ unrelated systemctl operation were denied without authentication. Normal
 Since 2026-09-25 `utils/nous/91-tux-nopasswd.sudoers` grants tux full
 passwordless sudo, which supersedes this allowlist for agents.
 
+## Two models behind one address
+
+Since 2026-12-28 nous can serve either of two models. The card holds one at a time.
+
+| Model id | What for | Engine and spec |
+| --- | --- | --- |
+| `Swift-1.5-Flash-Next` | Smart, the default for local work: LCB 70.9% | Strata 0.1.94, `serve/swift-1.5-flash-next.toml` |
+| `Qwen4-35B-A3B` | Fast, and 4 clients at once: LCB 41-48% | vLLM, `serve/production.toml` |
+| `nous` | Whichever is loaded; small jobs use it so they never cause a swap | |
+
+Clients keep `http://100.83.125.83:8080/v1`. Tailscale forwards it to `nous-router` (127.0.0.1:8079, written in
+Blood, `utils/nous/router/`), which passes requests to `llama.service` on 8080 and streams replies back. A request
+that names the other model waits for running replies and 20 s of quiet (at most 2 minutes of steady traffic), then
+the router runs `sudo -n nous-model use ID`. A swap takes 1-2 minutes. Local tools that must not trigger a swap
+(health checks, nous-eval, speed check) use 8080 directly.
+
+`nous-model` lists the models (`*` is loaded). `sudo nous-model use ID` swaps by hand. A model that does not start
+is replaced by the previous one, and swaps are refused during a GPU lease. The choice survives a reboot.
+
+Install, from `utils/nous` (the router needs Blood 0.0.24):
+
+```sh
+blood build router.main --release -o /tmp/nous-router   # in utils/nous/router
+sudo install -m 0755 /tmp/nous-router serve/nous-serve serve/nous-model /usr/local/bin/
+sudo install -D -m 0644 serve/production.toml /etc/nous-inference/models/Qwen4-35B-A3B.toml
+sudo install -D -m 0644 serve/swift-1.5-flash-next.toml /etc/nous-inference/models/Swift-1.5-Flash-Next.toml
+sudo install -m 0644 router/router.json /etc/nous-inference/router.json
+sudo install -m 0644 serve/91-nous-strata.conf /etc/sysctl.d/ && sudo sysctl --system
+sudo install -m 0644 llama.service router/nous-router.service /etc/systemd/system/
+sudo install -D -m 0644 gpu-lease/llama-yield-gpu.service.d/memlock.conf /etc/systemd/system/llama-yield-gpu.service.d/memlock.conf
+sudo install -m 0644 memory-guard/earlyoom /etc/default/earlyoom && sudo systemctl restart earlyoom
+sudo systemctl daemon-reload && sudo systemctl enable --now nous-router
+tailscale serve --bg --tcp 8080 tcp://127.0.0.1:8079
+```
+
+Undo: `tailscale serve --bg --tcp 8080 tcp://127.0.0.1:8080`, `sudo nous-model use Qwen4-35B-A3B`, then
+`sudo systemctl disable --now nous-router`. A knob change edits both the spec in `models/` and, when that model is
+loaded, `serve.toml` (`sudo nous-model use ID` does the second and restarts).
+
+The Strata image is built from `serve/strata/` plus the 0.1.94 HIP release (engine and terminal folders):
+`docker build -t nous/strata:0.1.94-2 .` then `nous-serve export --local nous/strata:0.1.94-2`.
+
 ## Serving: vLLM via nous-serve
 
 Production is vLLM "radiance", an RDNA4 fork

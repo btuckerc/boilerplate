@@ -22,12 +22,14 @@ vLLM's --shutdown-timeout drains in-flight requests. A SIGTERM to bwrap itself
 kills the sandbox at once (ledger M57): llama.service signals only this process
 (KillMode=mixed); a process-group signal still stops everything at once.
 
-Spec keys (all required except env and mounts):
+Spec keys (all required except command, cpus, env and mounts):
     rootfs             an `export`ed directory under ENGINES
     served_model_name  the one model id clients send
     home               writable directory mounted at /root (compile caches)
     args               engine arguments after the image's command; --host, --port, --served-model-name are added here
     command            optional argv replacing the image's entrypoint (for images whose CMD is e.g. `vllm --help`)
+    cpus               optional CPUs llama.service opens to the engine while it serves this spec (`nous-model cpus`;
+                       default: the 8-11 reservation). A lease keeps its own CPUs.
     [mounts]           "/path/inside" = "/path/on/host", read-only
     [env]              added to the image's environment (spec wins over image and ROOT_RO_ENV)
 """
@@ -48,7 +50,7 @@ from pathlib import Path
 ENGINES = Path("/srv/models/engines")
 SIDECAR = ".nous-serve-image.json"
 REQUIRED = {"rootfs", "served_model_name", "home", "args"}
-OPTIONAL = {"mounts", "env", "command"}
+OPTIONAL = {"mounts", "env", "command", "cpus"}
 OWNED_FLAGS = ("--host", "--port", "--served-model-name")
 # Engines that JIT-build into their package directory, redirected to the writable
 # home because the root is read-only. aiter builds into AITER_JIT_DIR when set but

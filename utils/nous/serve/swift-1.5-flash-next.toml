@@ -1,0 +1,43 @@
+# Swift 1.5 Flash-Next on nous: the smart model. Installed as /etc/nous-inference/models/Swift-1.5-Flash-Next.toml;
+# `nous-model use Swift-1.5-Flash-Next` serves it.
+#
+# UkisAI's fine-tune of Qwen3.8-Flash-Next (125B MoE, GSQ-RCO IQ3_S, 78 GiB; Swift Open License 1.0) on Strata 0.1.94
+# (HIP release build). About half the experts sit on the card; the CPU computes the rest from RAM (~63 GB locked).
+# LCB, 258 problems, same prompts and grader as nous-eval t3: 70.9% vs 41.1% (2026-12-27) and 47.7% (2026-12-05) for
+# Qwen4-35B-A3B; paired 88 gained / 11 lost. ~80-100 tok/s decode, prompts ~3,000-3,900 tok/s from 18K tokens.
+#
+# Two failures found here (reports/2026-12-26-strata), and what stops them:
+# - Linux moving the experts' pages made the driver pause the GPU (206 s in 30 requests) and the engine hang. lockmem.so
+#   in the image locks its memory; that needs LimitMEMLOCK=infinity and vm.compact_unevictable_allowed=0 (91-nous-strata.conf).
+# - STRATA_R9700_Q4_PF_SEL_H16, see [env].
+#
+# --prefill 16384: `auto` picks 4096 with batching, which halves prompt speed. parallel=4: the engine runs 2 at once and
+# queues the rest. --ple-io direct reads the n-gram table from the SSD: 28 GB less RAM for a few percent of speed.
+# Images are read on the CPU: a GPU reader leaves the card too full.
+rootfs = "/srv/models/engines/strata-0.1.94-2"
+served_model_name = "Swift-1.5-Flash-Next"
+home = "/srv/workspaces/vllm-cache/home-strata"
+# The CPU half of the experts is a third slower on the reserved 8-11.
+cpus = "0-31"
+args = [
+  "--tokenizer", "/packs/swift-iq3_s/tokenizer", "--set", "parallel=4", "--batch-mtp",
+  "--pack", "/packs/swift-iq3_s",
+  "--native", "/m/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+  "--ple-gguf", "/m/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+  "--expert-profile", "/opt/strata/terminal/data/expert-profile.bin", "--expert-cache", "auto",
+  "--prefill", "16384", "--spec", "4", "--spec-min-p", "0.5", "--mtp", "/mtp/rt",
+  "--max-context", "262144", "--kv", "int8", "--ple-io", "direct", "--kv-resident", "32768", "--pool-workers", "10",
+  "--set", 'vision={"exe":"/opt/strata/engine/strata-vision","mmproj":"/v/mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf","model":"/m/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf","gpu":false,"threads":12,"max_tokens":1024}',
+  # A stop drains in-flight replies for up to 120 s; llama.service allows 180 s.
+  "--shutdown-timeout", "120",
+]
+[mounts]
+"/packs" = "/srv/models/strata-lab/flash-data/packs"
+"/mtp" = "/srv/models/strata-lab/flash-data/mtp"
+"/v" = "/srv/models/strata-lab/swift-mmproj"
+"/m/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf" = "/srv/models/strata-lab/swift-flash-next/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+"/m/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf" = "/srv/workspaces/strata-lab/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"
+[env]
+# Engine bug on this card (Strata #11475): the FP16 block selection picks wrong cells in long prompts, which damages
+# answers and now and then faults the GPU. Off costs ~3% prompt speed. Drop this once a release holds PR #11448.
+STRATA_R9700_Q4_PF_SEL_H16 = "0"

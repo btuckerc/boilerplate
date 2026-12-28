@@ -1,0 +1,108 @@
+#!/usr/bin/python3 -I
+"""nous-model [list | use ID | cpus [reset]]: which model production serves. The card holds one at a time.
+
+Each model is a nous-serve spec, /etc/nous-inference/models/ID.toml, named by its served_model_name.
+`use ID` (root) installs that spec as serve.toml, restarts llama.service (which drains running
+replies) and returns once the model answers. A model that does not come up is replaced by the one
+before it. It holds the GPU lease lock meanwhile, so it refuses during a lease and the watchdog and
+speed check leave the restart alone. nous-router calls it when a request names the other model.
+
+`cpus` (root; llama.service calls it at start and stop) opens llama.slice to the CPUs the installed
+spec asks for, or with `reset` back to the reservation: Strata computes half its experts on the
+CPU and loses a third of its speed on the reserved 8-11, which is all vLLM needs.
+"""
+import fcntl
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+SPEC = Path("/etc/nous-inference/serve.toml")
+MODELS = Path("/etc/nous-inference/models")
+LOCK = Path("/run/llama-yield.lock")
+UNIT = "llama.service"
+RESERVED = "8-11"  # cpu-reserve/llama.slice
+
+
+def name(text: str) -> str:
+    return tomllib.loads(text)["served_model_name"]
+
+
+def models() -> dict[str, str]:
+    """ID to spec text."""
+    return {name(text): text for text in (p.read_text() for p in sorted(MODELS.glob("*.toml")))}
+
+
+def install(text: str) -> None:
+    tmp = SPEC.with_name(".serve.toml.tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fchmod(f.fileno(), 0o644)
+        os.fsync(f.fileno())
+    os.replace(tmp, SPEC)
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["/usr/bin/systemctl", *args], capture_output=True, text=True)
+
+
+def use(want: str) -> str | None:
+    """Serve `want`; None when it does, else why not."""
+    specs = models()
+    if want not in specs:
+        return f"unknown model {want}; installed: {', '.join(specs)}"
+    if systemctl("is-enabled", UNIT).stdout.strip() not in {"enabled", "enabled-runtime"}:
+        return f"{UNIT} is disabled (intentional stop)"
+    before = SPEC.read_text()
+    if before == specs[want] and systemctl("is-active", UNIT).returncode == 0:
+        return None
+    install(specs[want])
+    done = systemctl("restart", UNIT)
+    if done.returncode == 0:
+        return None
+    if before != specs[want]:
+        install(before)
+        systemctl("restart", UNIT)
+    return f"{want} did not start, {name(before)} restored: {done.stderr.strip()}"
+
+
+def cpus(argv: list[str]) -> int:
+    want = RESERVED if argv == ["reset"] else tomllib.loads(SPEC.read_text()).get("cpus", RESERVED)
+    done = systemctl("set-property", "--runtime", "llama.slice", f"AllowedCPUs={want}")
+    if done.returncode:
+        print(f"nous-model: llama.slice keeps its CPUs: {done.stderr.strip()}", file=sys.stderr)
+    return done.returncode
+
+
+def main(argv: list[str]) -> int:
+    if argv in ([], ["list"]):
+        now = name(SPEC.read_text())
+        for model in models():
+            print(("* " if model == now else "  ") + model)
+        return 0
+    if argv in (["cpus"], ["cpus", "reset"]):
+        return cpus(argv[1:])
+    if len(argv) != 2 or argv[0] != "use":
+        print("usage: nous-model [list | use ID | cpus [reset]]", file=sys.stderr)
+        return 2
+    if os.geteuid() != 0:
+        print("nous-model: use needs root (sudo -n)", file=sys.stderr)
+        return 1
+    with open(LOCK, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("nous-model: the GPU is leased or another switch is running", file=sys.stderr)
+            return 75
+        why = use(argv[1])
+    if why:
+        print(f"nous-model: {why}", file=sys.stderr)
+        return 1
+    print(f"serving {argv[1]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

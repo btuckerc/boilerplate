@@ -5,21 +5,64 @@
   "provider": {
     "nous": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Nous vLLM",
+      "name": "Nous",
       "options": {
         "baseURL": "http://100.83.125.83:8080/v1"
       },
       "models": {
-        "Qwen4-35B-A3B": {
-          "name": "Nous Qwen4 35B-A3B",
+        "Swift-1.5-Flash-Next": {
+          "name": "Nous Swift 1.5 (smart)",
           "limit": {
             "context": 262144,
             "output": 65536
           },
           "attachment": true,
           "modalities": {
-            "input": ["text", "image"],
-            "output": ["text"]
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "reasoning": true,
+          "tool_call": true
+        },
+        "Qwen4-35B-A3B": {
+          "name": "Nous Qwen4 35B-A3B (fast)",
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          },
+          "attachment": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "reasoning": true,
+          "tool_call": true
+        },
+        "nous": {
+          "name": "Nous (loaded model)",
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          },
+          "attachment": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
           },
           "reasoning": true,
           "tool_call": true

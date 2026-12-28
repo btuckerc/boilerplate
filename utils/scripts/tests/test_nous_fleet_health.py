@@ -119,10 +119,10 @@ def test_failed_probe_does_not_renew_evidence_or_hide_faults(setup, capsys):
     assert cache.stat().st_ino == before
     units["nous-git-mirror.service"]["Result"] = "exit-code"
     units["nous-disk-hygiene.timer"]["ActiveState"] = "inactive"
-    units["vision-offsite-backup.service"]["ExecMainExitTimestamp"] = "Mon 2026-01-05 10:00:00 UTC"
+    units["vision-backup-check.service"]["ExecMainExitTimestamp"] = "Mon 2026-01-05 10:00:00 UTC"
     assert main(["--live", "--check"]) == 1
     output = capsys.readouterr().out
-    assert all(s in output for s in ["mirror failed", "hygiene.timer inactive", "backup overdue", "UNKNOWN"])
+    assert all(s in output for s in ["mirror failed", "hygiene.timer inactive", "check overdue", "UNKNOWN"])
 
 
 def test_required_host_and_malformed_live_records_never_pass(setup):
@@ -143,12 +143,7 @@ def test_only_successful_self_update_can_be_advisory(setup, change):
     assert main(["--check"]) == 1
 
 
-def test_local_probes_and_thresholds(tmp_path, monkeypatch):
-    (tmp_path / "latest/vision-db").mkdir(parents=True)
-    (tmp_path / "last-ok").write_text(stamp(26))
-    source = tmp_path / "latest/vision-db/last-ok"
-    source.write_text(stamp(27))
-    monkeypatch.setitem(env, "VISION", tmp_path)
+def test_local_probes_and_thresholds(monkeypatch):
     monkeypatch.setattr(env["os"].path, "ismount", lambda p: True)
     monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=110 * 2**30))
     state = SimpleNamespace(stdout="active\ninactive\ninactive\n")
@@ -161,20 +156,18 @@ def test_local_probes_and_thresholds(tmp_path, monkeypatch):
     bad, missing = [], []
     health["local_checks"](NOW, bad, missing)
     assert not bad and not missing
-    source.write_text(stamp(28))
     monkeypatch.setattr(env["os"].path, "ismount", lambda p: p != "/srv/workspaces")
     monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: SimpleNamespace(free=109 * 2**30))
     state.stdout = "inactive\nactive\ninactive\n"
     fetch = Mock(side_effect=OSError)
     monkeypatch.setitem(env, "urlopen", fetch)
     health["local_checks"](NOW, bad, missing)
-    assert len(bad) == 3 and not missing
-    assert any("database" in f for f in bad) and any("unmounted" in f for f in bad)
+    assert len(bad) == 2 and not missing
+    assert any("unmounted" in f for f in bad)
     fetch.assert_not_called()
     state.stdout = "active\ninactive\ninactive\n"
-    source.unlink()
     health["local_checks"](NOW, [], missing)
-    assert len(missing) == 2 and "inference" in missing[-1]
+    assert len(missing) == 1 and "inference" in missing[-1]
 
 @pytest.mark.parametrize("outcome", ["healthy", "http", "ssh", "both"])
 def test_remote_inference_preserves_coverage_and_uses_cache(setup, outcome, capsys):

@@ -18,8 +18,7 @@ from urllib.request import urlopen
 INVENTORY = Path.home() / ".config/decent-angl/fleet.json"
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "nous-fleet"
 CACHE = STATE / "health.json"
-JOBS = ("nous-git-mirror", "nous-disk-hygiene", "vision-offsite-backup")
-VISION = Path("/srv/models/backups/vision")
+JOBS = ("nous-git-mirror", "nous-disk-hygiene", "vision-backup-check")
 MAX_AGE = 2 * 3600
 AGY = "antigravity source/applied/binary differ or binary unavailable"
 ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, subprocess.SubprocessError)
@@ -193,12 +192,6 @@ def local_checks(now, faults, unknown):
                 faults.append(f"{mount} below {limit} GiB free")
         except OSError:
             unknown.append(f"{mount} capacity unavailable")
-    for name, relative, hours in (("copy", "last-ok", 26), ("database", "latest/vision-db/last-ok", 27)):
-        try:
-            if not 0 <= now - timestamp((VISION / relative).read_text().strip()) <= hours * 3600:
-                faults.append(f"Vision {name} timestamp out of range")
-        except ERRORS:
-            unknown.append(f"Vision {name} timestamp unavailable")
     try:
         active = subprocess.run(["systemctl", "is-active", "llama.service", "llama-yield-gpu.service",
                                  "llama-placeholder.service"], text=True, capture_output=True, timeout=5)

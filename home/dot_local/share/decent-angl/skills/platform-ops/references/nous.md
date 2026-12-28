@@ -193,7 +193,7 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
 ## Disk and retention
 
 - **Partitions**: `/` 160G ext4 (`/dev/nvme0n1p2`); `/srv/models` 1T xfs
-  (`/dev/nvme0n1p3`, keep ≥100 GiB free reserve for `vision-offsite-backup.timer`);
+  (`/dev/nvme0n1p3`, keep ≥100 GiB free);
   `/srv/workspaces` 678G btrfs (`/dev/nvme0n1p4`, keep ≥50 GiB free reserve).
   `/tmp` is ext4 on `/` (`tmp.mount` masked), not tmpfs.
 - **Automated cleanup and caps**:

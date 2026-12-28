@@ -36,7 +36,7 @@ args = [
 "/mtp" = "/srv/models/strata-lab/flash-data/mtp"
 "/v" = "/srv/models/strata-lab/swift-mmproj"
 "/m/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf" = "/srv/models/strata-lab/swift-flash-next/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
-"/m/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf" = "/srv/workspaces/strata-lab/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"
+"/m/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf" = "/srv/models/strata-lab/swift-flash-next/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"
 [env]
 # Engine bug on this card (Strata #11475): the FP16 block selection picks wrong cells in long prompts, which damages
 # answers and now and then faults the GPU. Off costs ~3% prompt speed. Drop this once a release holds PR #11448.

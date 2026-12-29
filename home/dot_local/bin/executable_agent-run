@@ -1875,9 +1875,8 @@ def own_transcripts(run, meta):
     if meta.get("state") not in ANSWERED or not verified or not UUID.fullmatch(session):
         return []
     harness, files = child.get("harness"), []
-    if harness == "codex" and path.name.startswith("rollout-") and path.name.endswith(f"-{session}.jsonl"):
-        files, base = [path], codex_home() / "sessions"
-    elif harness == "claude" and path.name == f"{session}.jsonl":
+    # Codex records are absent on purpose: only nous-codex-history removes those, once Vision has them.
+    if harness == "claude" and path.name == f"{session}.jsonl":
         base = run / "child/claude-projects" if path.is_relative_to(run) else claude_home() / "projects"
         files = [path, path.with_suffix("")]
     elif harness == "agy" and path.is_relative_to(agy_home().resolve() / "brain" / session):

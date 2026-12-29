@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-"""Daily disk hygiene for nous (agent scratch, council trees, idle Cargo output, uv cache).
+"""Daily disk hygiene for nous (agent scratch, council trees, idle Cargo output, Blood and uv caches,
+old redapp releases).
 
 Runs independent cleanup steps with --dry-run support, skip-if-open protection
 (via /proc/*/fd, /proc/*/cwd, /proc/*/exe, /proc/*/root, and /proc/*/maps),
@@ -46,6 +47,10 @@ SUBPROCESS_TIMEOUT_SEC = 600
 AGENT_RUN_GC_TIMEOUT_SEC: float | None = None
 UV_LOCK_TIMEOUT_SEC = 60
 MAX_ITEM_LOGS = 500
+BLOOD_CACHE_GB = 6  # The everyday cache. Each lab cache gets BLOOD_LAB_CACHE_GB.
+BLOOD_LAB_CACHE_GB = 2
+BLOOD_LAB_MAX_IDLE_DAYS = 14
+REDAPP_KEEP = 5
 
 
 def fmt_bytes(n: int) -> str:
@@ -675,6 +680,79 @@ def step_uv_cache(
     return res
 
 
+def remove_idle_dirs(res: StepResult, parent: Path, names: list[str], cutoff: float, in_use: InUseIndex,
+                     dry_run: bool) -> None:
+    """Remove the named folders in parent that nothing uses and nothing wrote to since cutoff."""
+    with open_dir_nofollow(parent) as (parent_fd, root_dev):
+        for name in names:
+            path = parent / name
+            newest, size, cross_dev = tree_stats_fd(parent_fd, name, root_dev)
+            if cross_dev or newest >= cutoff:
+                continue
+            if in_use.any_in_use_live(path):
+                res.skipped_open += 1
+                continue
+            if not dry_run:
+                try:
+                    shutil.rmtree(name, dir_fd=parent_fd)
+                except OSError as exc:
+                    res.failed = True
+                    print(f"[{res.name}] failed to remove {path}: {exc}", file=sys.stderr)
+                    continue
+            record_item(res, str(path), size, dry_run)
+
+
+def real_dirs(parent: Path) -> list[Path]:
+    try:
+        return [Path(e.path) for e in os.scandir(parent) if e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+
+
+def step_blood(cache_home: Path, now: float, in_use: InUseIndex, dry_run: bool) -> StepResult:
+    """Cap each Blood cache with Blood's own pruner, then drop lab stores nobody used for two weeks."""
+    res = StepResult("blood")
+    labs = [cache_home / "blood-lab", cache_home / "blood-lab-suite"]
+    caches = [(cache_home, BLOOD_CACHE_GB)]
+    caches += [(d, BLOOD_LAB_CACHE_GB) for lab in labs for d in real_dirs(lab) if (d / "blood").is_dir()]
+    binary = shutil.which("blood")
+    notes = []
+    for home, limit in caches if binary else []:
+        if not (home / "blood").is_dir():
+            continue
+        try:
+            proc = subprocess.run(
+                [binary, "cache", "prune", "--max-gb", str(limit), *(["--dry-run"] if dry_run else [])],
+                env={**os.environ, "XDG_CACHE_HOME": str(home)}, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT_SEC)
+        except (OSError, subprocess.SubprocessError) as exc:
+            res.failed = True
+            notes.append(f"{home.name}: {exc}")
+            continue
+        res.failed |= proc.returncode != 0
+        notes.append(f"{home.name}: {(proc.stdout.strip() or proc.stderr.strip()).splitlines()[-1:]}")
+    for lab in labs:
+        if stores := [d.name for d in real_dirs(lab)]:
+            remove_idle_dirs(res, lab, sorted(stores), now - BLOOD_LAB_MAX_IDLE_DAYS * DAY, in_use, dry_run)
+    if notes:
+        print("\n".join(f"[blood] {n}" for n in notes))
+    return res
+
+
+def step_redapp(releases: Path, in_use: InUseIndex, dry_run: bool, now: float) -> StepResult:
+    """Keep the live redapp release, the newest few and anything from the last day."""
+    res = StepResult("redapp-releases")
+    live = os.path.realpath(releases.parent / "current")
+    if not releases.is_dir() or os.path.dirname(live) != os.path.realpath(releases):
+        res.note = "skipped (no live release found)"
+        return res
+    found = sorted((d for d in real_dirs(releases) if d.name.startswith("web.")),
+                   key=lambda d: d.lstat().st_mtime, reverse=True)
+    old = [d.name for d in found[REDAPP_KEEP:] if d.name != os.path.basename(live)]
+    remove_idle_dirs(res, releases, old, now - DAY, in_use, dry_run)
+    return res
+
+
 def log_step(res: StepResult, dry_run: bool) -> None:
     for line in res.items:
         print(f"[{res.name}] {line}")
@@ -728,6 +806,9 @@ def run_all(
         ("scratch-builds", lambda: step_builds(
             "scratch-builds", scratch, now - SCRATCH_BUILD_MAX_IDLE_SEC,
             InUseIndex.scan(proc_root), dry_run, release_lock, busy, now - SHARED_BUILD_MAX_IDLE_SEC)),
+        ("blood", lambda: step_blood(cache_home, now, InUseIndex.scan(proc_root), dry_run)),
+        ("redapp-releases", lambda: step_redapp(
+            home / ".local/lib/redapp/releases", InUseIndex.scan(proc_root), dry_run, now)),
         ("uv-cache", lambda: step_uv_cache(home, cache_home, stamp_dir, now, dry_run)),
     ]
 

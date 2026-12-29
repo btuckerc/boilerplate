@@ -1,0 +1,213 @@
+#!/usr/bin/python3
+"""Keep all Codex history on Vision and the last 7 days on nous.
+
+  nous-codex-history sync [--dry-run]   copy everything, then remove local records idle for 7 days
+  nous-codex-history restore ID         bring one session back (it stays another 7 days)
+  nous-codex-history list [TEXT]        sessions stored on Vision
+
+A local record goes only after Vision's copy has the same checksum and nothing has the file open.
+Nothing is ever deleted on Vision. Its daily ZFS snapshots cover a bad overwrite for 14 days.
+"""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+KEEP_DAYS = 7
+CODEX = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+DEST = os.environ.get("NOUS_CODEX_DEST", "vision:/mnt/SSDs/backup/nous-codex")
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "nous-codex-history"
+TREES = ("sessions", "archived_sessions")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+SSH = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30"
+RSYNC = ["rsync", "-rt", "--zc=zstd", "-z", "-e", SSH]
+
+
+def split(dest):
+    host, sep, path = dest.partition(":")
+    return (host, path) if sep else (None, dest)
+
+
+def remote(*argv, **kw):
+    host, _ = split(DEST)
+    command = [*SSH.split(), host, " ".join(argv)] if host else ["sh", "-c", " ".join(argv)]
+    return subprocess.run(command, text=True, check=True, stdout=subprocess.PIPE, **kw).stdout
+
+
+def open_files():
+    """Records any process holds open. Runs as root: Codex can hide its open files from other processes of ours."""
+    root = os.path.realpath(CODEX)
+    done = subprocess.run(["sudo", "-n", "sh", "-c", 'test "$(id -u)" = 0 || exit 9\n'
+                           "find /proc -maxdepth 3 -path '/proc/[0-9]*/fd/*' -printf '%l\\n' 2>/dev/null; exit 0"],
+                          text=True, stdout=subprocess.PIPE)
+    links = done.stdout.splitlines()
+    if done.returncode or not links:
+        raise SystemExit("cannot see which records are open; nothing removed")
+    return {os.path.relpath(link, root) for link in links if link.startswith(root + "/")}
+
+
+def bases(path):
+    """IDs of the sessions this one was forked from, whose records Codex reads to show it."""
+    found = set()
+
+    def walk(value, wanted):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                walk(item, wanted or "fork" in key or "history_base" in key)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, wanted)
+        elif wanted and isinstance(value, str):
+            found.update(UUID.findall(value.lower()))
+
+    with open(path) as lines:
+        walk(json.loads(lines.readline() or "{}"), False)
+    return found
+
+
+def needed(old, busy):
+    """The old records that a newer or open local fork, or one of its own bases, still reads."""
+    local = [str(p.relative_to(CODEX)) for tree in TREES for p in (CODEX / tree).rglob("rollout-*")]
+    keep, todo = set(), [name for name in local if name not in old or name in busy]
+    while todo:
+        try:
+            wanted = bases(CODEX / todo.pop())
+        except FileNotFoundError:
+            continue
+        more = [n for n in old if n not in keep and any(i in n for i in wanted)]
+        keep.update(more)
+        todo += more
+    return keep
+
+
+def idle_records(cutoff):
+    """Relative path -> stat of each session record last written before cutoff."""
+    found = {}
+    for tree in TREES:
+        for here, _, files in os.walk(CODEX / tree):
+            for name in files:
+                path = Path(here, name)
+                if name.startswith("rollout-") and ".jsonl" in name and not path.is_symlink():
+                    st = path.stat()
+                    if st.st_mtime < cutoff:
+                        found[str(path.relative_to(CODEX))] = st
+    return found
+
+
+def same_on_vision(names):
+    """The names whose checksum on Vision equals the local one."""
+    if not names:
+        return set()
+    done = subprocess.run([*RSYNC, "-c", "-n", "--out-format=%n", "--files-from=-", f"{CODEX}/", f"{DEST}/"],
+                          input="\n".join(names) + "\n", text=True, stdout=subprocess.PIPE)
+    if done.returncode not in (0, 24):  # 24: a file was archived or removed meanwhile.
+        raise SystemExit(f"comparison with Vision failed (rsync {done.returncode}); nothing removed")
+    return set(names) - set(done.stdout.splitlines())
+
+
+def sync(dry_run):
+    _, path = split(DEST)
+    remote("test", "-f", f"{path}/.nous-codex")  # The dataset is mounted, not an empty folder.
+    trees = [f"{CODEX}/./{t}" for t in TREES if (CODEX / t).is_dir()]
+    if not dry_run:
+        # 24: a file vanished meanwhile, as when a session is archived. The checksums below decide what may go.
+        code = subprocess.run([*RSYNC, "-R", *trees, f"{DEST}/"]).returncode
+        if code not in (0, 24):
+            raise SystemExit(f"copy to Vision failed (rsync {code}); nothing removed")
+        with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+            for name in ("state_5.sqlite", "history.jsonl", "session_index.jsonl"):
+                source = CODEX / name
+                if source.suffix == ".sqlite" and source.exists():
+                    with contextlib.closing(sqlite3.connect(f"file:{source}?mode=ro", uri=True)) as a, \
+                         contextlib.closing(sqlite3.connect(Path(tmp, name))) as b:
+                        a.backup(b)
+                elif source.exists():
+                    Path(tmp, name).write_bytes(source.read_bytes())
+            subprocess.run([*RSYNC, f"{tmp}/", f"{DEST}/state/"], check=True)
+    old = idle_records(time.time() - KEEP_DAYS * 86400)
+    same, busy = same_on_vision(sorted(old)), open_files()
+    keep = needed(old, busy)
+    removed = freed = 0
+    for name in sorted(same - keep - busy):
+        path, before = CODEX / name, old[name]
+        try:
+            now = path.lstat()
+        except FileNotFoundError:
+            continue
+        if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            continue
+        if not dry_run:
+            path.unlink()
+        removed, freed = removed + 1, freed + now.st_blocks * 512
+    print(f"{'would remove' if dry_run else 'removed'} {removed} of {len(old)} records idle over {KEEP_DAYS} days, "
+          f"{freed / 2**30:.2f} GiB; kept {len(keep | (busy & set(old)))} open or needed by a newer fork; {len(old) - len(same)} not yet identical on Vision")
+    if not dry_run and len(same) < len(old):
+        raise SystemExit("some old records differ from Vision's copy after the copy; they were kept")
+
+
+def stored():
+    """Relative path -> bytes of every session on Vision."""
+    _, path = split(DEST)
+    rows = remote("cd", path, "&&", "find", *TREES, "-type", "f", "-name", "'rollout-*'", "-printf", "'%s %p\\n'",
+                  "2>/dev/null", "||", "true").splitlines()
+    return {name: int(size) for size, _, name in (row.partition(" ") for row in rows)}
+
+
+def restore(session):
+    """Bring back every record of a session and of the sessions it was forked from."""
+    if not UUID.fullmatch(session.lower()):
+        raise SystemExit("give a full session ID")
+    there, todo, done = stored(), [session.lower()], set()
+    while todo:
+        wanted = todo.pop()
+        done.add(wanted)
+        copies = {}
+        for name, size in there.items():
+            if wanted in name:
+                copies.setdefault(name.rsplit("/", 1)[-1], []).append((size, name))
+        if not copies:
+            message = f"no session {wanted} on Vision"
+            if wanted == session.lower():
+                raise SystemExit(message)
+            print(message, file=sys.stderr)
+        for same_name in copies.values():
+            here = [CODEX / name for _, name in same_name if (CODEX / name).exists()]
+            # Records only grow, so the largest copy is the latest. Archiving moves one, so it wins a tie.
+            name = max(same_name, key=lambda copy: (copy[0], copy[1].startswith("archived_")))[1]
+            target = here[0] if here else CODEX / name
+            if not here:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run([*RSYNC, f"{DEST}/{name}", str(target)], check=True)
+                os.utime(target)
+            print(f"{'already here' if here else 'restored'}: {target}")
+            todo += bases(target) - done - set(todo)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("sync").add_argument("--dry-run", action="store_true")
+    commands.add_parser("restore").add_argument("session")
+    commands.add_parser("list").add_argument("text", nargs="?", default="")
+    args = parser.parse_args()
+    if args.command == "restore":
+        return restore(args.session)
+    if args.command == "list":
+        return print("\n".join(sorted(n for n in stored() if args.text in n)))
+    os.umask(0o077)
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sync(args.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

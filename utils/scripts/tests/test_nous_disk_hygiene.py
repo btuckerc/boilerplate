@@ -116,7 +116,8 @@ def test_shebang_is_system_python3_and_removed_steps_are_absent(tmp_path, monkey
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     results = mod.run_all(dry_run=False, home=home, now=NOW, proc_root=proc)
-    assert [r.name for r in results] == ["agent-run-gc", "council", "builds", "scratch-builds", "uv-cache"]
+    assert [r.name for r in results] == [
+        "agent-run-gc", "council", "builds", "scratch-builds", "blood", "redapp-releases", "uv-cache"]
     assert omp_old.exists() and omp_blob.exists() and codex_old.exists() and claude_old.exists()
 
 
@@ -341,14 +342,14 @@ if Path(sys.argv[0]).name == "uv" and os.environ.get("FAIL_UV") == "1":
     print("uv boom", file=sys.stderr)
     sys.exit(1)
 """
-    # Even if go and mise are on PATH, nous-disk-hygiene must never invoke them.
-    for tool in ("uv", "go", "mise"):
+    # Even if go is on PATH, nous-disk-hygiene must never invoke it.
+    for tool in ("uv", "go"):
         make_stub(bin_dir, tool, stub_body)
 
     home = tmp_path / "home"
     touch(home / ".cache/go-build/blob", b"g" * 4096, age_days=0, now=time.time())
 
-    # 1) Failing uv does not write uv stamp; go and mise are never called.
+    # 1) Failing uv does not write uv stamp; go is never called.
     env_fail = make_env(tmp_path, bin_dir, proc_dir, FAIL_UV="1")
     r1 = subprocess.run([sys.executable, str(SCRIPT)], env=env_fail, capture_output=True, text=True)
     assert r1.returncode == 1
@@ -548,7 +549,8 @@ print("gc --scratch-only: 0 runs, 0 B freed")
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
 
     results = {r.name: r for r in mod.run_all(dry_run=False, home=home, now=NOW, proc_root=proc)}
-    assert set(results) == {"agent-run-gc", "council", "builds", "scratch-builds", "uv-cache"}
+    assert set(results) == {
+        "agent-run-gc", "council", "builds", "scratch-builds", "blood", "redapp-releases", "uv-cache"}
     assert not any(r.failed for r in results.values())
     assert council_r1.exists() and council_r2.exists()
     assert results["council"].skipped_open == 2 and results["council"].removed == 0
@@ -937,3 +939,43 @@ def test_unreadable_queue_clears_nothing(tmp_path, monkeypatch):
     monkeypatch.setenv("NOUS_DISK_HYGIENE_QUEUE", str(tmp_path / "missing"))
     results = {r.name: r for r in mod.run_all(home=tmp_path / "home", now=NOW, proc_root=proc)}
     assert results["scratch-builds"].failed and (idle / "debug/deps/x").exists()
+
+
+def test_blood_caps_each_cache_and_drops_only_idle_lab_stores(tmp_path, monkeypatch):
+    mod, cache = load_module(), tmp_path / "cache"
+    calls = tmp_path / "calls"
+    make_stub(tmp_path / "bin", "blood",
+              f"import os, sys; open({str(calls)!r}, 'a').write(os.environ['XDG_CACHE_HOME'] + ' ' + ' '.join(sys.argv[1:]) + '\\n')")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.path.dirname(sys.executable)}:/usr/bin:/bin")
+    touch(cache / "blood/objs/a.o")
+    touch(cache / "blood-lab-suite/pack-cache/blood/objs/a.o")
+    for name, age in (("old-store", 15), ("new-store", 13), ("busy-store", 15)):
+        touch(cache / "blood-lab" / name / "x", age_days=age)
+        set_dir_age(cache / "blood-lab" / name, age)
+    in_use = mod.InUseIndex({str(cache / "blood-lab/busy-store")})
+    assert mod.step_blood(cache, NOW, in_use, True).removed == 1
+    assert (cache / "blood-lab/old-store").exists()
+    res = mod.step_blood(cache, NOW, in_use, False)
+    assert (res.removed, res.skipped_open, res.failed) == (1, 1, False)
+    assert sorted(p.name for p in (cache / "blood-lab").iterdir()) == ["busy-store", "new-store"]
+    assert calls.read_text().splitlines()[2:] == [
+        f"{cache} cache prune --max-gb 6", f"{cache}/blood-lab-suite/pack-cache cache prune --max-gb 2"]
+
+
+def test_redapp_keeps_live_newest_and_todays_releases(tmp_path):
+    mod, releases = load_module(), tmp_path / "releases"
+    ages = {"web.live": 20, "web.a": 2, "web.b": 3, "web.c": 4, "web.d": 5, "web.e": 6, "web.f": 7, "notes": 30}
+    for name, age in ages.items():
+        touch(releases / name / "server.js")
+        set_dir_age(releases / name, age)
+    nothing = mod.InUseIndex(set())
+    assert mod.step_redapp(releases, nothing, False, NOW).removed == 0  # No live release: touch nothing.
+    (tmp_path / "current").symlink_to(releases / "web.live")
+    assert mod.step_redapp(releases, nothing, False, NOW).removed == 1
+    assert {p.name for p in releases.iterdir()} == set(ages) - {"web.f"}
+    for name in ("web.x", "web.y", "web.z"):  # A burst of releases today pushes nothing out before a day passes.
+        touch(releases / name / "server.js")
+        set_dir_age(releases / name, 0.5)
+    set_dir_age(releases / "web.c", 0.9)
+    mod.step_redapp(releases, nothing, False, NOW)
+    assert (releases / "web.c").exists() and (releases / "web.live").exists()

@@ -18,7 +18,9 @@ from urllib.request import urlopen
 INVENTORY = Path.home() / ".config/decent-angl/fleet.json"
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "nous-fleet"
 CACHE = STATE / "health.json"
-JOBS = ("nous-git-mirror", "nous-disk-hygiene", "vision-backup-check")
+TREND = STATE / "disk.json"
+DROP_GIB = 10
+JOBS = ("nous-git-mirror", "nous-disk-hygiene", "nous-codex-history", "vision-backup-check")
 MAX_AGE = 2 * 3600
 AGY = "antigravity source/applied/binary differ or binary unavailable"
 ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, subprocess.SubprocessError)
@@ -29,13 +31,14 @@ def collect():
         [Path.home() / ".local/bin/decent-angl-doctor", "--fleet", "--json"], timeout=110))
 
 
-def store(snapshot):
-    CACHE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=CACHE.parent, delete=False, mode="w") as f:
+def store(snapshot, path=None):
+    path = path or CACHE
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as f:
         try:
             json.dump(snapshot, f, allow_nan=False)
             f.close()
-            os.replace(f.name, CACHE)
+            os.replace(f.name, path)
         finally:
             Path(f.name).unlink(missing_ok=True)
 
@@ -184,7 +187,7 @@ def job_checks(records, now, faults, unknown):
 
 
 def local_checks(now, faults, unknown):
-    for mount, limit in (("/", 25), ("/srv/models", 110), ("/srv/workspaces", 60)):
+    for mount, limit in (("/", 40), ("/srv/models", 110), ("/srv/workspaces", 60)):
         try:
             if not os.path.ismount(mount):
                 faults.append(f"{mount} unmounted")
@@ -214,8 +217,56 @@ def local_checks(now, faults, unknown):
         unknown.append("inference service or model inventory unavailable")
 
 
-def alert(faults):
-    """Email each full disk at most once a day while it stays full."""
+def folder_sizes():
+    """KiB used by each larger folder on the main disk."""
+    out = subprocess.run(["sudo", "-n", "du", "-xk", "--max-depth=5", "/"], text=True, timeout=60,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout  # Exit 1 is a file that vanished.
+    rows = (line.split("\t", 1) for line in out.splitlines())
+    return {path: int(size) for size, path in rows if int(size) >= 50 * 1024}
+
+
+def growers(old, new):
+    """What grew most, naming the deepest folder that explains the growth."""
+    grown = {p: size - old.get(p, 0) for p, size in new.items() if size - old.get(p, 0) >= 200 * 1024}
+    deepest = {p: n for p, n in grown.items()
+               if not any(q != p and q.startswith(p.rstrip("/") + "/") and m >= 0.8 * n for q, m in grown.items())}
+    return sorted(deepest.items(), key=lambda item: -item[1])[:10]
+
+
+def disk_trend(now):
+    """Keep a day of free-space samples. Return (GiB lost from the day's peak, text naming what grew)."""
+    try:
+        state = json.loads(TREND.read_text())
+        free = [s for s in state["free"] if 0 <= now - s[0] <= 86400]
+        sizes = [s for s in state["sizes"] if 0 <= now - s[0] <= 36 * 3600]
+    except ERRORS:
+        free, sizes = [], []
+    left = shutil.disk_usage("/").free / 2**30
+    free.append([now, left])
+    lost = max(s[1] for s in free) - left
+    current = None
+    if not sizes or now - sizes[-1][0] >= 12 * 3600 or left < 40 or lost >= DROP_GIB:
+        current = folder_sizes()
+    text = ""
+    if current and sizes:
+        base = min(sizes, key=lambda s: abs(now - s[0] - 86400))
+        rows = [f"  +{kib / 2**20:.1f} GiB  {path}" for path, kib in growers(base[1], current)]
+        text = f"\nGrew most in the last {(now - base[0]) / 3600:.0f} h:\n" + "\n".join(rows or ["  nothing over 0.2 GiB"]) + "\n"
+    if current and (not sizes or now - sizes[-1][0] >= 12 * 3600):
+        sizes.append([now, current])
+    store({"free": free, "sizes": sizes}, TREND)
+    return lost, text
+
+
+def alert(faults, lost=0, grew=""):
+    """Email each full disk, and a fast drop on the main one, at most once a day."""
+    if lost >= DROP_GIB:
+        drop = f"/ lost {lost:.0f} GiB in a day"
+        try:
+            subprocess.run([Path.home() / ".local/bin/alert-mail", "--once-per", "disk-drop:1d", f"nous disk: {drop}"],
+                           text=True, check=True, timeout=40, capture_output=True, input=f"{drop}.\n{grew}")
+        except ERRORS as exc:
+            print(f"disk alert not sent: {type(exc).__name__}", file=sys.stderr)
     for fault in faults:
         if not re.fullmatch(r"/\S* below \d+ GiB free", fault):
             continue
@@ -228,7 +279,7 @@ def alert(faults):
             subprocess.run([Path.home() / ".local/bin/alert-mail", "--once-per", f"disk-low{mount.replace('/', '-')}:1d",
                             f"nous disk low: {fault}"], text=True, check=True, timeout=40, capture_output=True,
                            input=f"{mount} has {free:.0f} GiB free.\nWhat was cleared before, and what can go next: "
-                                 "~/hearth/inbox/2026-12-25-nous-disk-space.md\n")
+                                 "~/hearth/inbox/2026-12-25-nous-disk-space.md\n" + (grew if mount == "/" else ""))
         except ERRORS as exc:
             print(f"disk alert not sent: {type(exc).__name__}", file=sys.stderr)
 
@@ -265,7 +316,12 @@ def main(argv=None):
         unknown.append("fleet probe unavailable or invalid")
     local_checks(time.time(), faults, unknown)
     if args.refresh:
-        alert(faults)
+        lost, grew = 0, ""
+        try:
+            lost, grew = disk_trend(time.time())
+        except ERRORS as exc:
+            print(f"disk trend unavailable: {type(exc).__name__}", file=sys.stderr)
+        alert(faults, lost, grew)
     for group, title in ((faults, "FAULT"), (unknown, "UNKNOWN"), ([] if quiet else notes, "INFO")):
         for entry in group:
             print(title, "".join(c if c.isprintable() else " " for c in entry)[:500])

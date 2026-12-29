@@ -202,12 +202,15 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     `/tmp` entries owned by `tux` (uid 1000) after 12 h unmodified (2 h when
     `MemAvailable < 25%`), skipping live process refs, sockets/FIFOs, foreign
     mounts, and `.`/`tmux-`/`ssh-`/`systemd-private-`/`snap-private-tmp`.
-    `/tmp/claude-*` is aged out per file by `systemd-tmpfiles` (10 d), not by
-    `nous-tmp-clean`.
+    `/tmp/claude-1000` is a bind mount (fstab) of `/srv/models/.from-root/claude-scratch`.
+    The `/tmp` rule skips mounts, so `/etc/tmpfiles.d/claude-scratch.conf` ages it per file (10 d).
+  - Also bind mounts from `/srv/models/.from-root/`: `~/.cache/{kinfolio-check,blood,blood-lab,blood-lab-suite}`.
+    Undo: unmount, copy back, remove the fstab line.
+  - `/srv/models/.scratch`: the place for large downloads, SDKs, builds and new caches (same file, 10 d).
   - `agent-run`: removes `child/tmp`, audit `tree/` and leftover `candidate.tar`
     when a run ends. `agent-run gc --scratch-only [--older-than DAYS] [--dry-run]` removes
     what is left of them and, for verified runs that ended >7 d ago, that run's
-    own harness transcripts (Codex rollout, Claude `<uuid>.jsonl` + `<uuid>/`,
+    own harness transcripts (Claude `<uuid>.jsonl` + `<uuid>/`,
     Antigravity `conversations/<uuid>.db*` + `brain/<uuid>`), recording
     `transcripts_pruned_at` in `meta.json`. A run is alive exactly while its
     `runner.lock` is held; `gc` skips those. `events.jsonl` is kept.
@@ -234,17 +237,24 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     4. The same for target folders idle >1 d in agent scratch (`/tmp/claude-1000`),
        `~/.t3/worktrees`, `/srv/workspaces` (its top-level checkouts, not `repos`),
        `/srv/workspaces/repos/worktrees` and `/srv/workspaces/media/kinfolio`.
-    5. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
+    5. Blood: `blood cache prune` to 6 GB (2 GB per lab cache). Lab stores idle >14 d go.
+    6. `~/.local/lib/redapp/releases`: keeps the live one, the newest 5 and the last day.
+    7. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
        stamp in `~/.local/state/nous-disk-hygiene/`; skips without stamping if
        the cache lock is busy so it retries next day)
   - Low space: hourly `nous-fleet-health --refresh` mails once a day per part
-    below its limit (`/` 25, `/srv/models` 110, `/srv/workspaces` 60 GiB).
-    Under 25 GiB on `/` or 100 on `/srv/models` it also starts
+    below its limit (`/` 40, `/srv/models` 110, `/srv/workspaces` 60 GiB), and when `/`
+    loses 10 GiB in a day. Mail about `/` lists what grew (samples in `~/.local/state/nous-fleet/disk.json`).
+    Under 40 GiB on `/` or 100 on `/srv/models` it also starts
     `nous-disk-hygiene` at once.
   - Agent session records (grow up to 20 GB a day, screenshots are stored as
     text): `~/.claude/projects` is a bind mount (fstab) of
     `/srv/workspaces/home-tux/.claude/projects`, zstd-compressed.
     `~/.omp/agent/sessions` and `~/.local/state/agent-runs` are links to the same place.
+  - Codex history: `nous-codex-history.timer` (05:00) copies every session to
+    `vision:/mnt/SSDs/backup/nous-codex`, then removes local records idle >7 d whose checksum
+    matches there, that nothing has open and that no newer fork reads. Nothing else removes them. Vision is then the only copy (daily snapshots, 14 d).
+    `nous-codex-history list|restore ID`. Codex's own SQLite files stay on nous.
   - Cold folders: `nous-cold put|get|list` (host-local) keeps encrypted copies
     in the private R2 bucket `nous-cold`. A `MOVED-TO-R2.md` marks each one.
   - journald (`/etc/systemd/journald.conf.d/99-nous-disk-guard.conf`):
@@ -253,7 +263,7 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
     `APT::Periodic::AutocleanInterval "7"`, `MaxAge "14"`, `MaxSize "300"`
     (rsyslog logrotate stays distro-owned).
 - **Never auto-removed (and remaining manual items)**: interactive harness
-  sessions (`~/.omp`, `~/.codex/sessions`, `~/.claude/projects`,
+  sessions (`~/.omp`, `~/.claude/projects`,
   `~/.gemini/antigravity-cli`, `cleanupPeriodDays` 3650 stays) and top-level
   harness files (tokens, settings, non-conversation DBs, history); unverified or
   failed `agent-run` transcripts; `agent-run`

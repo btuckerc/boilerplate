@@ -1,0 +1,6 @@
+[Unit]
+Description=Mail that the Codex history copy failed
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'journalctl --user -u nous-codex-history -n 20 --no-pager -o cat | "$HOME/.local/bin/alert-mail" --once-per codex-history:1d "nous: Codex history copy to Vision failed"'

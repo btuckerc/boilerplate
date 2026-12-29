@@ -54,7 +54,7 @@ def setup(tmp_path, monkeypatch):
     for job in env["JOBS"]:
         units[job + ".service"]["ExecMainExitTimestamp"] = datetime.fromtimestamp(
             NOW-86400, timezone.utc).strftime("%a %Y-%m-%d %H:%M:%S UTC")
-    for key, value in dict(INVENTORY=inv, CACHE=cache, collect=collect, units=lambda: units,
+    for key, value in dict(INVENTORY=inv, CACHE=cache, disk_trend=lambda now: (0, ""), collect=collect, units=lambda: units,
                            time=SimpleNamespace(time=lambda: NOW), local_checks=lambda *a: None).items():
         monkeypatch.setitem(env, key, value)
     return cache, inv, collect, units
@@ -238,3 +238,25 @@ def test_models_disk_starts_the_cleanup_below_100(setup, monkeypatch, free, star
     monkeypatch.setattr(env["subprocess"], "run", run)
     main(["--refresh"])
     assert (run.call_args_list[0].args[0][0] == "systemctl") is starts
+
+
+def test_fast_drop_mails_what_grew(tmp_path, monkeypatch):
+    monkeypatch.setitem(env, "TREND", tmp_path / "disk.json")
+    free = SimpleNamespace(free=90 * 2**30)
+    monkeypatch.setattr(env["shutil"], "disk_usage", lambda p: free)
+    gib = 2**20
+    monkeypatch.setitem(env, "folder_sizes", lambda: {"/": 60 * gib, "/tmp": gib})
+    assert health["disk_trend"](NOW) == (0, "")
+    free.free = 78 * 2**30
+    monkeypatch.setitem(env, "folder_sizes", lambda: {"/": 72 * gib, "/tmp": 13 * gib, "/tmp/sdk": 12 * gib})
+    lost, grew = health["disk_trend"](NOW + 3600)
+    assert lost == 12 and "+12.0 GiB  /tmp/sdk" in grew and "GiB  /tmp\n" not in grew
+    run = Mock()
+    monkeypatch.setattr(env["subprocess"], "run", run)
+    health["alert"]([], lost, grew)
+    assert run.call_args.args[0][1:] == ["--once-per", "disk-drop:1d", "nous disk: / lost 12 GiB in a day"]
+    assert "/tmp/sdk" in run.call_args.kwargs["input"]
+    assert health["disk_trend"](NOW + 86400 + 7200)[0] == 0  # The old peak ages out.
+    run.reset_mock()
+    health["alert"]([], 9, "")
+    run.assert_not_called()

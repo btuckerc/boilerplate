@@ -1055,22 +1055,24 @@ def test_gc_sweeps_finished_runs_by_age(world):
 
 
 def test_scratch_sweep_prunes_old_transcripts_and_reports_a_total(world):
-    old, fresh = worker(world), world.launch("ask luna", {}).meta["run"]
+    codex, old = worker(world), world.launch("ask opus", {}).meta["run"]
+    fresh = world.launch("ask opus", {}).meta["run"]
     failed = world.launch("ask neon", {"model": "other"}).meta["run"]
-    for name in (old, failed):
+    for name in (codex, old, failed):
         world.edit(name, ended_at="2026-01-01T00:00:00+00:00")
-    (world.runs / old / "child/tmp").mkdir()
+    (world.runs / old / "child/tmp").mkdir(exist_ok=True)
     (world.runs / old / "child/tmp/f").write_bytes(b"x" * 100)
-    transcript = {name: Path(world.edit(name)["child"]["transcript_path"]) for name in (old, fresh, failed)}
+    transcript = {name: Path(world.edit(name)["child"]["transcript_path"]) for name in (codex, old, fresh, failed)}
     size = transcript[old].stat().st_size + 100
     dry = world.run("gc", "--scratch-only", "--older-than", "1", "--dry-run")
     assert dry.stdout.splitlines()[-1].startswith("gc --scratch-only (dry-run): 1 run, ") and transcript[old].exists()
     done = world.run("gc", "--scratch-only", "--older-than", "1")
     assert done.returncode == 0
     assert re.fullmatch(rf"gc --scratch-only: 1 run, (.* \()?{size} B\)? freed", done.stdout.splitlines()[-1])
-    assert [transcript[name].exists() for name in (old, fresh, failed)] == [False, True, True]
-    meta = world.edit(old)
-    assert meta["transcripts_pruned_at"] and Path(meta["worktree"]).exists() and not meta.get("gc_at")
+    # Codex records are left to nous-codex-history, which checks Vision's copy first.
+    assert [transcript[name].exists() for name in (codex, old, fresh, failed)] == [True, False, True, True]
+    assert world.edit(old)["transcripts_pruned_at"] and not world.edit(old).get("gc_at")
+    assert Path(world.edit(codex)["worktree"]).exists() and not world.edit(codex).get("transcripts_pruned_at")
     assert world.run("gc", "--scratch-only", "--older-than", "1").stdout == "gc --scratch-only: 0 runs, 0 B freed\n"
 
 

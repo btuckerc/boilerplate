@@ -1,0 +1,12 @@
+[Unit]
+Description=Copy Codex history to Vision and keep 7 days on nous
+OnFailure=nous-codex-history-failed.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=6h
+ExecStart=%h/.local/bin/nous-codex-history sync
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+Nice=19
+IOSchedulingClass=idle
+UMask=0077

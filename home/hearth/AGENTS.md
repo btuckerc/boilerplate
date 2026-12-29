@@ -14,6 +14,9 @@ Tucker's starting point on nous for ideas, new projects and stack questions.
 - Shared config (agent rules, skills, dotfiles) lives in `boilerplate/home`:
   change it only through the `decent-angl-config` skill, never by editing
   `src/boilerplate` itself.
+- nous's main disk is small. Put large downloads, SDKs, build output and new
+  caches in `/srv/models/.scratch/<task>` (cleared after 10 idle days), not in
+  `/tmp` or `~/.cache`.
 - `sudo -n` works for anything on nous (passwordless); don't hand root steps to
   Tucker.
 - Tucker starts zero-cloud sessions with `omp-local`. Mac GUI work from nous:

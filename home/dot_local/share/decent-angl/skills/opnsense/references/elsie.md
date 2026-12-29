@@ -189,6 +189,11 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Change log
 
+- 2026-12-29 Retested upload at 118, 200, 118, 119 and 118 Mbit/s with
+  four 64 MB HTTPS uploads from Vision per run. At 118, throughput was
+  105.1–106.2 Mbps and mini ping peaked at 22–24 ms. At 200, throughput
+  was 106.7 Mbps and ping peaked at 73 ms. Kept 118. Removed the 20 Mbps
+  limit on the Jellyfin adult invite profile and verified a new user policy.
 - 2026-12-29 Raised upload shaping from 105 to 118 Mbit/s. A 144 MB pair
   of HTTPS uploads from Vision measured 89.4 then 94.0 Mbps. Four uploads
   totaling 208 MB delivered 105.3 Mbps at 118 with 15.4 ms median ping

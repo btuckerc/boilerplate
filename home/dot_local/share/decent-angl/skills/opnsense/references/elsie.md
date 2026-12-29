@@ -11,7 +11,7 @@ the user's go-ahead first. Router hardware matches clt (GMKtec NucBox M8, Ryzen 
 
 | Device | Role | IP | MAC | Where | Switch port | Access from nous | Secret | Writes |
 |---|---|---|---|---|---|---|---|---|
-| Cox gateway | Cable router, separate Wi-Fi | gateway `192.168.0.1` | - | - | (M8 WAN) | web UI from mini | - | leave routing and Wi-Fi on |
+| Cox Technicolor CGM4981COM | Cable gateway in bridge mode | management `192.168.0.1` | - | - | port 1 to M8 WAN | local admin UI via mini | nous local secret `cox-elsie-admin.txt` | keep in bridge mode |
 | elsie (M8) | OPNsense 26.7.9_1 router | `10.77.78.1` `elsie.home.arpa` | re0 `70:70:fc:09:0d:2d` | - | 1 (2.5G) | `opnsense-api`, tunnel below | `opnsense-api-elsie` (user `agent-api`) | API |
 | xmg1915 | Zyxel XMG1915-10EP switch | `10.77.78.112` | `70:49:a2:21:1e:f5` | - | - | SSH CLI (read), HTTPS forms (write) via mini | `zyxel-elsie` (`admin`) | `zyxel-xmg1915.md` |
 | be9700 | house AP, TP-Link (reports Archer BE600 v1.0) | `10.77.78.111` | `68:7f:f0:75:f4:5b` | house | 7 (2.5G) | `tplinkrouterc6u` via mini tunnel | `be9700-elsie` | verified `write_spf`, `tplink-archer.md` |
@@ -43,7 +43,7 @@ the user's go-ahead first. Router hardware matches clt (GMKtec NucBox M8, Ryzen 
 ## Topology
 
 ```
-Cox coax -> Cox gateway (router, 192.168.0.1) -> M8 re1 WAN (right port, power side), DHCP 192.168.0.28 at last check
+Cox coax -> CGM4981COM (bridge, port 1 at 1 Gb/s) -> M8 re1 WAN (right port, power side), public DHCP
 M8 re0 LAN (left port, HDMI side) -> xmg1915 port 1
   port 2 -> vision (2.5G)
   port 6 -> glkvm (KVM; HDMI-in + USB-C to vision)
@@ -67,9 +67,10 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
   boot out the Mini launch agent. Leave the separate Tailscale Serve listener intact.
 - LAN `10.77.78.1/24`, dnsmasq DHCP pool `.41-.245`, domain `home.arpa`. Host entries:
   barn-ap .110, be9700 .111, xmg1915 .112, glkvm .114, winbox .120, macmini .121, vision .122, vision-ingress .124, samsung-tv .173.
-- The M8 has a private WAN behind the Cox gateway. Inbound IPv4 forwards
-  such as Plex need matching upstream forwards. Outbound WireGuard to clt
-  and OCI works in router mode. Leave Cox Wi-Fi enabled as a separate network.
+- The M8 receives the public IPv4 lease directly. The Cox private Wi-Fi network
+  is off. Port 1 limits the WAN to 1 Gb/s. For 2 Gig service move the Cox end
+  to the orange 2.5 Gb/s port 4, check re1 media and DHCP, then retest from
+  Vision and tune the download shaper. The mini has a 1 Gb/s Ethernet link.
 - Public DNS uses verified TLS to Cloudflare (`1.1.1.1`, `cloudflare-dns.com`) and
   Quad9 (`9.9.9.10`, `dns10.quad9.net`), DNSSEC on. On nous, `site-dns@elsie.timer`
   checks each minute. See `~/src/homenet/recovery` and its parent README for checks,
@@ -104,7 +105,7 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
     enables direct Tailscale WireGuard from `clt` and cellular CGNAT without DERP).
   - *(WAN TCP/UDP `443` DNAT retired 2026-11-28: `photos`/`drive` HTTPS now arrives via outbound
     kernel WireGuard `wg1` from OCI Always Free relay `193.122.213.33` to `10.77.78.124:443`.)*
-- Shaper: FQ-CoDel pipes 800 down / 90 up Mbit, quantum 300, ECN, one maskless queue
+- Shaper: FQ-CoDel pipes 920 down / 105 up Mbit, quantum 300, ECN, one maskless queue
   each, rules WAN in/out. Pipe UUIDs: down `596234c5-83d3-46b4-b2b4-646109c2d361`, up
   `42d53d14-a647-4f92-9029-c0c3685a2d2c`. Interactive queues and rules 10-15 exist,
   disabled. clt's per-host WFQ recipe made upload latency worse here (376 ms).
@@ -167,8 +168,9 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Gotchas
 
-- Craig WiFi comes from the house and barn APs behind the M8. Keep the Cox
-  network name distinct so devices stay on the intended LAN.
+- Craig WiFi comes from the house and barn APs behind the M8. To undo bridge
+  mode, use Gateway > At a Glance with local help. Expect the M8 to get a
+  private lease again and direct Plex to need forwarding on the Cox gateway.
 - A TP-Link AP in Router mode with its uplink in a LAN port runs a second DHCP server.
 - The Orbi satellite left powered on beacons a hidden network on 2.4 GHz ch 5 and 5 GHz
   ch 157 next to barn-ap. Keep it unplugged.
@@ -188,6 +190,12 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Change log
 
+- 2026-12-29 Enabled Cox bridge mode once. WAN DHCP 192.168.0.28 to public,
+  LAN stayed up, both tunnels recovered. Public Plex went from three timeouts
+  to verified HTTPS on TCP 18721 with the local server identity. On port 1,
+  FQ-CoDel 800/90 to 920/105 Mbit/s improved wired mini throughput from
+  731/92 to 842/97 Mbps. Peak concurrent ping was 44 ms vs 136 ms with
+  250 Mbit/s upload setting. Vision measured 722 Mbps to Cloudflare.
 - 2026-12-29 Cox gateway replaced the Orbi. M8 WAN DHCP changed from
   192.168.1.2 to 192.168.0.28 at 1 Gb/s. Both tunnels recovered after
   intermittent connectivity. Confirmed two-way internet traffic on both APs

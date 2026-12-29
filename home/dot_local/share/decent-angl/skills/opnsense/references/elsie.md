@@ -11,7 +11,7 @@ the user's go-ahead first. Router hardware matches clt (GMKtec NucBox M8, Ryzen 
 
 | Device | Role | IP | MAC | Where | Switch port | Access from nous | Secret | Writes |
 |---|---|---|---|---|---|---|---|---|
-| Orbi CBR750 | Cox cable gateway, router mode after reset | gateway `192.168.1.1` | - | - | (M8 WAN) | browser on the LAN | user only | user only; every Apply drops the site 2-5 min |
+| Cox gateway | Cable router, separate Wi-Fi | gateway `192.168.0.1` | - | - | (M8 WAN) | web UI from mini | - | leave routing and Wi-Fi on |
 | elsie (M8) | OPNsense 26.7.9_1 router | `10.77.78.1` `elsie.home.arpa` | re0 `70:70:fc:09:0d:2d` | - | 1 (2.5G) | `opnsense-api`, tunnel below | `opnsense-api-elsie` (user `agent-api`) | API |
 | xmg1915 | Zyxel XMG1915-10EP switch | `10.77.78.112` | `70:49:a2:21:1e:f5` | - | - | SSH CLI (read), HTTPS forms (write) via mini | `zyxel-elsie` (`admin`) | `zyxel-xmg1915.md` |
 | be9700 | house AP, TP-Link (reports Archer BE600 v1.0) | `10.77.78.111` | `68:7f:f0:75:f4:5b` | house | 7 (2.5G) | `tplinkrouterc6u` via mini tunnel | `be9700-elsie` | verified `write_spf`, `tplink-archer.md` |
@@ -43,7 +43,7 @@ the user's go-ahead first. Router hardware matches clt (GMKtec NucBox M8, Ryzen 
 ## Topology
 
 ```
-Cox coax -> Orbi CBR750 (router, 192.168.1.1) -> M8 re1 WAN (right port, power side), DHCP 192.168.1.2 at last check
+Cox coax -> Cox gateway (router, 192.168.0.1) -> M8 re1 WAN (right port, power side), DHCP 192.168.0.28 at last check
 M8 re0 LAN (left port, HDMI side) -> xmg1915 port 1
   port 2 -> vision (2.5G)
   port 6 -> glkvm (KVM; HDMI-in + USB-C to vision)
@@ -67,10 +67,9 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
   boot out the Mini launch agent. Leave the separate Tailscale Serve listener intact.
 - LAN `10.77.78.1/24`, dnsmasq DHCP pool `.41-.245`, domain `home.arpa`. Host entries:
   barn-ap .110, be9700 .111, xmg1915 .112, glkvm .114, winbox .120, macmini .121, vision .122, vision-ingress .124, samsung-tv .173.
-- After the Orbi factory reset, the M8 has a private WAN. Its inbound forwards
-  (including Plex and WireGuard) need bridge mode or matching upstream forwards.
-  Outbound WireGuard to clt and OCI recovered. Verify bridge mode with the owner
-  before assuming a public lease. Do not factory reset for a DNS fault.
+- The M8 has a private WAN behind the Cox gateway. Inbound IPv4 forwards
+  such as Plex need matching upstream forwards. Outbound WireGuard to clt
+  and OCI works in router mode. Leave Cox Wi-Fi enabled as a separate network.
 - Public DNS uses verified TLS to Cloudflare (`1.1.1.1`, `cloudflare-dns.com`) and
   Quad9 (`9.9.9.10`, `dns10.quad9.net`), DNSSEC on. On nous, `site-dns@elsie.timer`
   checks each minute. See `~/src/homenet/recovery` and its parent README for checks,
@@ -168,8 +167,8 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Gotchas
 
-- Any Orbi Apply restarts it: the site loses internet for 2-5 min. Never stack it with an AP change.
-- The CBR750 has no radio switch; only bridge mode ("Router Mode: NO") turns its Wi-Fi off.
+- Craig WiFi comes from the house and barn APs behind the M8. Keep the Cox
+  network name distinct so devices stay on the intended LAN.
 - A TP-Link AP in Router mode with its uplink in a LAN port runs a second DHCP server.
 - The Orbi satellite left powered on beacons a hidden network on 2.4 GHz ch 5 and 5 GHz
   ch 157 next to barn-ap. Keep it unplugged.
@@ -189,6 +188,10 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Change log
 
+- 2026-12-29 Cox gateway replaced the Orbi. M8 WAN DHCP changed from
+  192.168.1.2 to 192.168.0.28 at 1 Gb/s. Both tunnels recovered after
+  intermittent connectivity. Confirmed two-way internet traffic on both APs
+  and onsite internet on both SSIDs. No router or AP settings changed.
 - 2026-12-27 Added Redapp LAN override `efe7a631-ab96-489e-86d7-ed709de378f8`. This resolver changed from NXDOMAIN to `10.77.78.121`. From CLT the returned address served HTTP/2 200 with a valid certificate.
 - 2026-12-15 Orbi factory reset changed the M8 WAN from public to 192.168.1.2.
   Public recursion failed on 3/3 names even after Unbound restart. Added two TLS

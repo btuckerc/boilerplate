@@ -239,7 +239,8 @@ independent auth and sessions. Read `~/src/omp-serve/README.md` and
        `/srv/workspaces/repos/worktrees` and `/srv/workspaces/media/kinfolio`.
     5. Blood: `blood cache prune` to 6 GB (2 GB per lab cache). Lab stores idle >14 d go.
     6. `~/.local/lib/redapp/releases`: keeps the live one, the newest 5 and the last day.
-    7. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
+    7. Superseded versions of the agent CLIs, except the highest one of each and running ones.
+    8. Caches: `uv cache prune` weekly (`UV_LOCK_TIMEOUT=60`, never `--force`,
        stamp in `~/.local/state/nous-disk-hygiene/`; skips without stamping if
        the cache lock is busy so it retries next day)
   - Low space: hourly `nous-fleet-health --refresh` mails once a day per part

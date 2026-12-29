@@ -117,7 +117,7 @@ def test_shebang_is_system_python3_and_removed_steps_are_absent(tmp_path, monkey
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     results = mod.run_all(dry_run=False, home=home, now=NOW, proc_root=proc)
     assert [r.name for r in results] == [
-        "agent-run-gc", "council", "builds", "scratch-builds", "blood", "redapp-releases", "uv-cache"]
+        "agent-run-gc", "council", "builds", "scratch-builds", "blood", "redapp-releases", "tool-versions", "uv-cache"]
     assert omp_old.exists() and omp_blob.exists() and codex_old.exists() and claude_old.exists()
 
 
@@ -550,7 +550,7 @@ print("gc --scratch-only: 0 runs, 0 B freed")
 
     results = {r.name: r for r in mod.run_all(dry_run=False, home=home, now=NOW, proc_root=proc)}
     assert set(results) == {
-        "agent-run-gc", "council", "builds", "scratch-builds", "blood", "redapp-releases", "uv-cache"}
+        "agent-run-gc", "council", "builds", "scratch-builds", "blood", "redapp-releases", "tool-versions", "uv-cache"}
     assert not any(r.failed for r in results.values())
     assert council_r1.exists() and council_r2.exists()
     assert results["council"].skipped_open == 2 and results["council"].removed == 0
@@ -979,3 +979,27 @@ def test_redapp_keeps_live_newest_and_todays_releases(tmp_path):
     set_dir_age(releases / "web.c", 0.9)
     mod.step_redapp(releases, nothing, False, NOW)
     assert (releases / "web.c").exists() and (releases / "web.live").exists()
+
+
+def test_tools_keep_the_newest_old_version_and_running_ones(tmp_path, monkeypatch):
+    mod, installs = load_module(), tmp_path / "installs"
+    calls = tmp_path / "calls"
+    listing = {}
+    for tool, versions in {"codex": {"0.9.0": 3, "0.10.0": 6, "0.8.0": 1, "0.10.0-alpha.1": 2}, "node": {"20.1.0": 90, "22.1.0": 9}}.items():
+        listing[tool] = [dict(version=v, install_path=str(installs / tool / v)) for v in versions]
+        for version, age in versions.items():
+            touch(installs / tool / version / "bin")
+            set_dir_age(installs / tool / version, age)
+    make_stub(tmp_path / "bin", "mise", f"import sys\nif sys.argv[1] == 'ls': print({json.dumps(json.dumps(listing))})\n"
+              f"else: open({str(calls)!r}, 'a').write(sys.argv[2] + '\\n')")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.path.dirname(sys.executable)}:/usr/bin:/bin")
+    monkeypatch.setattr(mod, "running_paths", lambda: f"/usr/bin/x\n{installs}/codex/0.9.0/bin\n")
+    assert mod.step_tools(tmp_path, True).removed == 1 and not calls.exists()
+    res = mod.step_tools(tmp_path, False)
+    assert (res.removed, res.skipped_open) == (1, 1)
+    assert calls.read_text() == "codex@0.8.0\n"  # 0.10.0 is the way back, whenever it was installed.
+    make_stub(tmp_path / "bin", "sudo", "raise SystemExit(1)")
+    monkeypatch.undo()
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
+    with pytest.raises(OSError):
+        mod.running_paths()

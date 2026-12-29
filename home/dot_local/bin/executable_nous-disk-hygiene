@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Daily disk hygiene for nous (agent scratch, council trees, idle Cargo output, Blood and uv caches,
-old redapp releases).
+old tool versions and redapp releases).
 
 Runs independent cleanup steps with --dry-run support, skip-if-open protection
 (via /proc/*/fd, /proc/*/cwd, /proc/*/exe, /proc/*/root, and /proc/*/maps),
@@ -16,6 +16,7 @@ import contextlib
 from dataclasses import dataclass, field
 import datetime as dt
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -51,6 +52,8 @@ BLOOD_CACHE_GB = 6  # The everyday cache. Each lab cache gets BLOOD_LAB_CACHE_GB
 BLOOD_LAB_CACHE_GB = 2
 BLOOD_LAB_MAX_IDLE_DAYS = 14
 REDAPP_KEEP = 5
+# Only the agent tools pinned for the whole host. A forgotten project may still pin an old node or python.
+AGENT_TOOLS = ("npm:@anthropic-ai/claude-code", "codex", "github:can1357/oh-my-pi", "http:antigravity", "herdr")
 
 
 def fmt_bytes(n: int) -> str:
@@ -753,6 +756,47 @@ def step_redapp(releases: Path, in_use: InUseIndex, dry_run: bool, now: float) -
     return res
 
 
+def running_paths() -> str:
+    """Every program, library, folder and argument in use, read as root: Codex can hide its own from us."""
+    done = subprocess.run(
+        ["sudo", "-n", "sh", "-c", 'test "$(id -u)" = 0 || exit 9\n'
+         "find /proc -maxdepth 2 '(' -name exe -o -name cwd ')' -printf '%l\\n' 2>/dev/null\n"
+         "cat /proc/[0-9]*/maps 2>/dev/null\ncat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' '\\n'\nexit 0"],
+        capture_output=True, text=True, errors="replace", timeout=SUBPROCESS_TIMEOUT_SEC)
+    if done.returncode or not done.stdout:
+        raise OSError("cannot see what is running")
+    return done.stdout
+
+
+def step_tools(home: Path, dry_run: bool) -> StepResult:
+    """Uninstall superseded agent tools, keeping the highest unused version of each as the way back."""
+    res = StepResult("tool-versions")
+    binary = shutil.which("mise")
+    if not binary:
+        res.note = "skipped (mise not installed)"
+        return res
+
+    def mise(*argv: str) -> str:
+        return subprocess.run([binary, *argv], cwd=home, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              check=True, timeout=SUBPROCESS_TIMEOUT_SEC).stdout
+
+    for tool, versions in json.loads(mise("ls", "--prunable", "--json") or "{}").items():
+        if tool not in AGENT_TOOLS:
+            continue
+        versions = [v for v in versions if "-" not in v["version"]]  # Leave prereleases alone.
+        versions.sort(key=lambda v: [int(n) for n in re.findall(r"\d+", v["version"])], reverse=True)
+        for version in versions[1:]:
+            path = Path(version["install_path"])
+            if f"{path}/" in running_paths():
+                res.skipped_open += 1
+                continue
+            size = safe_dir_size(path)
+            if not dry_run:
+                mise("uninstall", f"{tool}@{version['version']}")
+            record_item(res, f"{tool}@{version['version']}", size, dry_run)
+    return res
+
+
 def log_step(res: StepResult, dry_run: bool) -> None:
     for line in res.items:
         print(f"[{res.name}] {line}")
@@ -809,6 +853,7 @@ def run_all(
         ("blood", lambda: step_blood(cache_home, now, InUseIndex.scan(proc_root), dry_run)),
         ("redapp-releases", lambda: step_redapp(
             home / ".local/lib/redapp/releases", InUseIndex.scan(proc_root), dry_run, now)),
+        ("tool-versions", lambda: step_tools(home, dry_run)),
         ("uv-cache", lambda: step_uv_cache(home, cache_home, stamp_dir, now, dry_run)),
     ]
 

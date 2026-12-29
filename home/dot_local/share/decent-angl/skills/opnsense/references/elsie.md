@@ -104,7 +104,7 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
     enables direct Tailscale WireGuard from `clt` and cellular CGNAT without DERP).
   - *(WAN TCP/UDP `443` DNAT retired 2026-11-28: `photos`/`drive` HTTPS now arrives via outbound
     kernel WireGuard `wg1` from OCI Always Free relay `193.122.213.33` to `10.77.78.124:443`.)*
-- Shaper: FQ-CoDel pipes 2350 down / 118 up Mbit, quantum 300, ECN, one maskless queue
+- Shaper: FQ-CoDel pipes 2350 down / 119 up Mbit, quantum 300, ECN, one maskless queue
   each, rules WAN in/out. Pipe UUIDs: down `596234c5-83d3-46b4-b2b4-646109c2d361`, up
   `42d53d14-a647-4f92-9029-c0c3685a2d2c`. Interactive queues and rules 10-15 exist,
   disabled. clt's per-host WFQ recipe made upload latency worse here (376 ms).
@@ -189,6 +189,13 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Change log
 
+- 2026-12-29 Raised upload shaping from 118 to 119 Mbit/s after seven mixed
+  load tests. Four 64 MB HTTPS uploads on Vision with a 303 Mbps download
+  during the middle of each run averaged 112.5 and 113.3 Mbps end to end at
+  119 vs 101.3 and 108.5 at 118. Mixed-load peak ping was 25 and 37 ms
+  at 119 vs 42 and 58 ms at 120. Earlier upload-only tests showed no gain
+  at 119. Revert to 118 if responsiveness suffers. Cox downstream counter
+  for ID 160 rose by 32,677 uncorrectable codewords in 308 seconds.
 - 2026-12-29 Retested upload at 118, 200, 118, 119 and 118 Mbit/s with
   four 64 MB HTTPS uploads from Vision per run. At 118, throughput was
   105.1–106.2 Mbps and mini ping peaked at 22–24 ms. At 200, throughput

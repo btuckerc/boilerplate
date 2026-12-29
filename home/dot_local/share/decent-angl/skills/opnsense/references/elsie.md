@@ -104,7 +104,7 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
     enables direct Tailscale WireGuard from `clt` and cellular CGNAT without DERP).
   - *(WAN TCP/UDP `443` DNAT retired 2026-11-28: `photos`/`drive` HTTPS now arrives via outbound
     kernel WireGuard `wg1` from OCI Always Free relay `193.122.213.33` to `10.77.78.124:443`.)*
-- Shaper: FQ-CoDel pipes 2350 down / 105 up Mbit, quantum 300, ECN, one maskless queue
+- Shaper: FQ-CoDel pipes 2350 down / 118 up Mbit, quantum 300, ECN, one maskless queue
   each, rules WAN in/out. Pipe UUIDs: down `596234c5-83d3-46b4-b2b4-646109c2d361`, up
   `42d53d14-a647-4f92-9029-c0c3685a2d2c`. Interactive queues and rules 10-15 exist,
   disabled. clt's per-host WFQ recipe made upload latency worse here (376 ms).
@@ -189,6 +189,12 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
 
 ## Change log
 
+- 2026-12-29 Raised upload shaping from 105 to 118 Mbit/s. A 144 MB pair
+  of HTTPS uploads from Vision measured 89.4 then 94.0 Mbps. Four uploads
+  totaling 208 MB delivered 105.3 Mbps at 118 with 15.4 ms median ping
+  and 21 ms peak. At 250 a separate mini upload test drove Vision ping
+  to 130 ms vs 25.3 ms at 118. Plex total upload limit 80 Mbps to unlimited,
+  per-stream still unlimited. Verified public HTTPS. No client limits added.
 - 2026-12-29 Moved the Cox cable from port 1 to port 4. WAN link 1 to
   2.5 Gb/s, download shaper 920 to 2350 Mbit/s, upload held at 105.
   Wired Vision to Apple measured 2171 Mbps down (8 flows, 7 seconds),

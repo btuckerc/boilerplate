@@ -18,7 +18,7 @@ the user's go-ahead first. Router hardware matches clt (GMKtec NucBox M8, Ryzen 
 | barn-ap | barn AP, NETGEAR R7800 on OpenWrt 25.12.6 | `10.77.78.110` (static) | `b0:b9:8a:73:7a:5c` | barn | 5 (1G, barn cable) | `ssh barn-ap` | root password file on nous (see Open items) | `uci`, `openwrt-ap.md` |
 | winbox | gaming PC, Apollo host; Tailscale `accept-routes=false` | `10.77.78.120` | `10:ff:e0:b9:a8:21` | barn, barn-ap `lan1` (1G) | 5 via barn-ap | `ssh winbox`, MCP `winbox` (Tailscale) | - | `platform-ops` `winbox-streaming.md` |
 | glkvm | GL.iNet KVM, console/BIOS of the host it is cabled to (now vision: HDMI + USB-C) | `10.77.78.114` | `94:83:c4:bb:1f:25` | house | 6 (1G) | `glkvm` (`kvm` skill) | `glkvm-elsie` (`admin`) | `kvm` skill |
-| macmini | Mac mini M4, jump host, wake sender; Tailscale exit node, `accept-routes=false` | `10.77.78.121` | `d0:11:e5:81:01:6b` | - | 8 (1G) | `ssh mini` (Tailscale) | - | - |
+| macmini | Mac mini M4, jump host, wake sender; Tailscale exit node, `accept-routes=false` | `10.77.78.121` | USB en8 `ec:1a:c3:18:cc:91`, built-in en0 `d0:11:e5:81:01:6b` | - | 8 (2.5G) | `ssh mini` (Tailscale) | - | - |
 | vision | LincPlus LincStation N2 all-flash NAS (TrueNAS SCALE 25.10.8 Goldeye + HexOS Local 1.4.10; Immich `:7772`, Nextcloud `:7771`, HexOS `:43705/:43706`, Caddy ingress `.124:443`) | `10.77.78.122` `vision.home.arpa` (mgmt) + `10.77.78.124` (Caddy HTTPS ingress) | `24:97:ed:3a:e5:9b` | house | 2 (2.5G) | `vision-ctl`, `ssh vision` (direct over `wg0`) | `truenas-vision` (`truenas_admin`) | `vision-ctl` / TrueNAS API / `midclt` |
 | samsung-tv | Samsung QN55QN90AAFXZA 55" Neo QLED TV (2021, Tizen 6.0) | `10.77.78.173` (static DHCP) | `10:2b:41:56:53:4c` | house (BE9700 Wi-Fi) | - | `~/tv-tools/` on `mini` (ports 8001/8002, SDB 26101 when Dev Mode on) | - | TV remote / SDB |
 | Arris TM3402 | Cox phone modem | - | - | - | - | - | - | leave alone |
@@ -48,7 +48,7 @@ M8 re0 LAN (left port, HDMI side) -> xmg1915 port 1
   port 2 -> vision (2.5G)
   port 6 -> glkvm (KVM; HDMI-in + USB-C to vision)
   port 7 -> be9700 (house)
-  port 8 -> macmini
+  port 8 -> macmini USB-C Ethernet (2.5G)
   port 5 -> barn cable -> barn-ap wan (yellow); barn-ap lan1 -> winbox
 ```
 
@@ -69,7 +69,10 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
   barn-ap .110, be9700 .111, xmg1915 .112, glkvm .114, winbox .120, macmini .121, vision .122, vision-ingress .124, samsung-tv .173.
 - The M8 receives the public IPv4 lease directly. The Cox private Wi-Fi network
   is off. Use Cox port 4 (orange). Both re1 and re0 run at 2.5 Gb/s. Use
-  Vision for multi-gigabit speed tests. The mini has a 1 Gb/s Ethernet link.
+  Vision for multi-gigabit speed tests. The Mini uses 2.5 Gb/s USB-C Ethernet.
+- The Mini's dnsmasq reservation (`d235ee8d-4288-4c08-880d-213e9e8abeab`) assigns
+  `10.77.78.121` to either wired port. Connect only one at a time. To fall back,
+  move the cable to the built-in 1 Gb/s port. Plex and Redapp rely on this address.
 - Public DNS uses verified TLS to Cloudflare (`1.1.1.1`, `cloudflare-dns.com`) and
   Quad9 (`9.9.9.10`, `dns10.quad9.net`), DNSSEC on. On nous, `site-dns@elsie.timer`
   checks each minute. See `~/src/homenet/recovery` and its parent README for checks,
@@ -188,6 +191,10 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
   Disabled, Wake from LAN Enabled. Wake-on-LAN from off still works as a manual fallback.
 
 ## Change log
+
+- 2026-12-31 Moved macmini from 1 Gb/s en0 to 2.5 Gb/s full-duplex en8.
+  Added the USB adapter to the existing reservation and renewed DHCP from
+  .65 to .121. Verified SSH over Tailscale and HTTP 200 from Plex and Redapp from CLT.
 
 - 2026-12-29 Raised upload shaping from 118 to 119 Mbit/s after seven mixed
   load tests. Four 64 MB HTTPS uploads on Vision with a 303 Mbps download

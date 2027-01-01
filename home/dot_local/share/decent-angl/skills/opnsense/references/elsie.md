@@ -119,6 +119,13 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
 - WAN: block private networks and bogons on. Gateway `WAN_DHCP` monitored (1.1.1.1, host
   route on, failover/failback states off); default gateway switching off and no rule sets a
   gateway, so a down status cannot move routes. Read `routes/gateway/status` (about 19 ms).
+- Wired latency history on nous: `elsie-ping.timer` runs the Blood
+  analyzer in `~/src/homenet/ping-window` every 15 minutes. Vision samples
+  the router, first Cox hop, Cloudflare, Quad9 and a Virginia AWS proxy at
+  1 Hz for 20 seconds. See `~/.local/state/elsie-ping` for 1,344 rotating
+  quarter-hour slots. A missing SSH witness cannot diagnose a WAN outage.
+  The timer never creates bulk traffic. Disable with
+  `systemctl --user disable --now elsie-ping.timer`.
 - Netflow as clt: LAN+WAN capture, WAN egress-only, v9, local collector only.
 - IPv6: re0 gets a Cox PD prefix (track interface), but nothing advertises it, so LAN
   clients have no global IPv6 or IPv6 default route. On purpose until the Realtek IPv6
@@ -191,6 +198,13 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
   Disabled, Wake from LAN Enabled. Wake-on-LAN from off still works as a manual fallback.
 
 ## Change log
+
+- 2027-01-01 Added wired latency history on nous. In four early-morning
+  pairs, a paced 20 Mbit/s Vision → nous TCP stream reduced the median of
+  Virginia block medians from 28.2 to 21.6 ms and p95s from 32.4 to 25.45 ms.
+  No standing transfer. Restored the default upload CoDel target after a
+  2 ms trial (109.1 vs 110.5–111.2 Mbit/s, no consistent TLS latency win).
+  Verified 2350/116 active. Mini ↔ Vision reached 2.35 Gbit/s simultaneously.
 
 - 2027-01-01 Lowered upload shaping from 119 to 116 Mbit/s. During simultaneous
   four-stream uploads and eight-stream downloads on Vision, pooled 1.1.1.1

@@ -6,9 +6,11 @@
   compact briefs, not the full parent transcript or pre-solved implementations.
 - Escalation uses GPT-6.1 Sol (`architect` read-only at xhigh, `sol`
   implementation at high, both from `@plan` without reserve models) and GPT-6
-  Astra (the read-only `astra` agent, in `enabledModels`). OMP's Codex client
-  version does not discover Astra 6.2 or 6.3. Move these pins only once
-  `omp models openai-codex` discovers their replacements. Escalation
+  Astra (the read-only `astra` agent, in `enabledModels`). The broker's mixed-plan catalog
+  can return only Luna. The default profile declares the existing Sol and
+  Astra IDs in `models.yml` using native Codex OAuth. Keep the local profile
+  free of cloud models. Before removing those entries check a fresh catalog
+  without them and verify both IDs serve requests with fallback off. Escalation
   delegates to a child without switching the parent model. See `RULES.md` for
   routing.
 

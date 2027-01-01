@@ -1,6 +1,30 @@
-# Managed by chezmoi. Codex models inherit the native catalog; roles/effort
-# live in config.yml. Only the local provider needs a custom definition.
+# Managed by chezmoi. Model roles and effort live in config.yml.
 providers:
+  # Mixed-plan broker discovery can expose only Luna. Keep the two
+  # existing Pro role models available alongside the discovered list.
+  openai-codex:
+    auth: oauth
+    api: openai-codex-responses
+    baseUrl: https://chatgpt.com/backend-api
+    models:
+      - id: gpt-6.1-sol
+        name: GPT-6.1 Sol
+        reasoning: true
+        input: [text, image]
+        contextWindow: 500000
+        maxTokens: 128000
+        cost: {input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0}
+        thinking: &codex_effort
+          mode: effort
+          efforts: [low, medium, high, xhigh, max]
+      - id: gpt-6-astra
+        name: GPT-6 Astra
+        reasoning: true
+        input: [text, image]
+        contextWindow: 272000
+        maxTokens: 128000
+        cost: {input: 10, output: 50, cacheRead: 1, cacheWrite: 0}
+        thinking: *codex_effort
   vllm:
     baseUrl: http://100.83.125.83:8080/v1
     api: openai-completions

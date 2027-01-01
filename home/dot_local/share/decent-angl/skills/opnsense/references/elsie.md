@@ -107,7 +107,7 @@ winbox <-> uplink is switched in the R7800's switch chip and never touches the A
     enables direct Tailscale WireGuard from `clt` and cellular CGNAT without DERP).
   - *(WAN TCP/UDP `443` DNAT retired 2026-11-28: `photos`/`drive` HTTPS now arrives via outbound
     kernel WireGuard `wg1` from OCI Always Free relay `193.122.213.33` to `10.77.78.124:443`.)*
-- Shaper: FQ-CoDel pipes 2350 down / 119 up Mbit, quantum 300, ECN, one maskless queue
+- Shaper: FQ-CoDel pipes 2350 down / 116 up Mbit, quantum 300, ECN, one maskless queue
   each, rules WAN in/out. Pipe UUIDs: down `596234c5-83d3-46b4-b2b4-646109c2d361`, up
   `42d53d14-a647-4f92-9029-c0c3685a2d2c`. Interactive queues and rules 10-15 exist,
   disabled. clt's per-host WFQ recipe made upload latency worse here (376 ms).
@@ -191,6 +191,15 @@ off; telnet/FTP/HTTP/SNMP off. All counters clean on 2026-11-16 (0 CRC, pause, c
   Disabled, Wake from LAN Enabled. Wake-on-LAN from off still works as a manual fallback.
 
 ## Change log
+
+- 2027-01-01 Lowered upload shaping from 119 to 116 Mbit/s. During simultaneous
+  four-stream uploads and eight-stream downloads on Vision, pooled 1.1.1.1
+  median/p95/peak went from 17.9/36.1/49.5 to 17.7/22.3/32.4 ms. Mean
+  down/up went from 2198/106 to 2176/103 Mbps (2 vs 3 short trials).
+  Tested 117 and 118 as well. Restored download quantum 300 after 1500
+  showed no speed advantage. To undo, restore 119 on Upload and reconfigure.
+  ID 160 added 74,430 uncorrectables in 332s, mirrored on ID 21.
+  See ~/hearth/inbox/2027-01-01-elsie-network.md for methods and limits.
 
 - 2026-12-31 Moved macmini from 1 Gb/s en0 to 2.5 Gb/s full-duplex en8.
   Added the USB adapter to the existing reservation and renewed DHCP from

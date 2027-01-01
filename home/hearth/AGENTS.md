@@ -9,9 +9,10 @@ Tucker's starting point on nous for ideas, new projects and stack questions.
   the reply.
 - Give a project an `AGENTS.md` only for practices an agent cannot infer from
   the code (commands, non-standard conventions), in a few lines. No overviews.
-- For Apple builds and simulator tests, use the `apple-ci` skill. Start with
-  `xcode-fleet plan` in the app checkout on nous. Use Xcode Cloud for
-  eligible CI. Never fall back to ad hoc builds on the personal mini.
+- For Apple builds and simulator tests, use the `apple-ci` skill. On nous use
+  `scripts/work.py verify` for Redapp full verification (Xcode Cloud,
+  `redapp-full`). Use `xcode-fleet plan` for smoke checks. Never fall back
+  to CI on the personal mini.
 - Repos under `src/` are canonical; the MacBook `~/src` copies are frozen
   backups.
 - Shared config (agent rules, skills, dotfiles) lives in `boilerplate/home`:

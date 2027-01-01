@@ -1,5 +1,6 @@
 # Durable Safety Rules
 
+- Use `apple-ci` for Apple CI. No ad hoc Mini CI.
 - Use `relay` for open choices or stalled work. Find references, design, implement and verify.
 - Commit or push only on explicit request. Keep credentials and local state out of Git and chezmoi. Preserve unrelated edits. Resolve destructive targets precisely, never broad roots or unresolved variables.
 - Never launch `agy` or touch Tucker's agy panes. Reach Neon via `agent-run`. Never switch services to delegate or silently use paid fallback.

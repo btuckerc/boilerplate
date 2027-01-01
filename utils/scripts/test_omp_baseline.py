@@ -529,7 +529,10 @@ os._exit(0)
         (agent / "config.yml").write_text("cycleOrder: [default, task]\n")
         cwd = self.root / "cwd"
         cwd.mkdir()
-        subprocess.run([REAL_OMP, "config", "list", "--json"], env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
+        # OMP 19 initializes the auth schema lazily. Reading config alone
+        # creates agent.db without the table this fixture exercises.
+        subprocess.run([REAL_OMP, "usage", "accounts", "--no-extensions", "--json"],
+                       env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
                        cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=True)
         db = sqlite3.connect(agent / "agent.db")
         for provider in ("openrouter", "anthropic", "openai"):
